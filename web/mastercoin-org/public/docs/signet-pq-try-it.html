@@ -23,10 +23,11 @@
   <meta name="twitter:title" content="Try Post-Quantum Signet — Mastercoin Docs" />
   <meta name="twitter:description" content="Step-by-step hands-on guide to testing QSB spends and shielded transfers on public Signet." />
   <meta name="twitter:image" content="https://mastercoin.org/og/docs.png" />
+  <link rel="alternate" type="application/atom+xml" title="Mastercoin Updates" href="/updates/feed.xml" />
   <link rel="apple-touch-icon" href="/logo-256.png" />
   <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
   <link rel="stylesheet" href="/styles.css?v=20270102c" />
-  <link rel="stylesheet" href="/docs/docs.css?v=20270102c" />
+  <link rel="stylesheet" href="/docs/docs.css?v=20270102d" />
 </head>
 <body>
 <header class="nav-wrap">
@@ -81,8 +82,35 @@
     </div>
   </header>
   <main id="top">
-    <div class="container">
+    <div class="container doc-container">
       <div class="doc-layout">
+<aside class="doc-sidebar" aria-label="All documentation"><p class="doc-toc-title">All Docs (27)</p><div class="doc-nav-group"><p class="doc-nav-cat">Protocol &amp; Consensus</p><ul><li><a href="/docs/mastercoin-spec.html">Mastercoin Protocol Specification</a></li>
+<li><a href="/docs/address-formats.html">Address Formats</a></li>
+<li><a href="/docs/unified-msc1.html">Unified msc1 Address Spec</a></li>
+<li><a href="/docs/fees.html">Fee Model &amp; Dust Physics</a></li>
+<li><a href="/docs/feature-gates.html">Feature Gate Inventory</a></li>
+<li><a href="/docs/whitepaper-audit.html">Whitepaper Audit</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Privacy &amp; Post-Quantum</p><ul><li><a href="/docs/privacy-foundation.html">Privacy Foundation</a></li>
+<li><a href="/docs/stark-private-transfer.html">Plonky3 STARK Private Transfers</a></li>
+<li><a href="/docs/qsb-adoption.html">Quantum-Safe Bitcoin (QSB) Adoption</a></li>
+<li><a href="/docs/pqsb-segwit.html">PQSB-SegWit Design</a></li>
+<li><a href="/docs/hash-only-crypto.html">Hash-Only Crypto Resilience</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Roadmap, Pegs &amp; Commerce</p><ul><li><a href="/docs/revival-roadmap.html">Revival Roadmap</a></li>
+<li><a href="/docs/commerce-primitives.html">Commerce Primitives</a></li>
+<li><a href="/docs/peg-design.html">Pegged Currencies Design</a></li>
+<li><a href="/docs/l1-anchor-spec.html">L1 Anchor Specification</a></li>
+<li><a href="/docs/bitvm-bridge.html">BitVM Bridge Profile</a></li>
+<li><a href="/docs/clearinghouse-private-link.html">Clearinghouse &amp; Private Linking</a></li>
+<li><a href="/docs/cost-model.html">Transfer Cost Model</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Guides &amp; Security</p><ul><li><a href="/docs/issuer-quickstart.html">Issuer Quickstart</a></li>
+<li><a href="/docs/desktop-quantum-guide.html">Desktop, Privacy &amp; QSB Guide</a></li>
+<li><a href="/docs/explorer-integration.html">Explorer Integration Guide</a></li>
+<li><a href="/docs/operator-config.html">Operator Configuration Inventory</a></li>
+<li><a href="/docs/signet-pq-try-it.html" aria-current="page">Try Post-Quantum Signet</a></li>
+<li><a href="/docs/verify-milestones.html">Verify Milestones</a></li>
+<li><a href="/docs/reproducible-build.html">Reproducible Builds (Guix)</a></li>
+<li><a href="/docs/security-review-checklist.html">Security Review Checklist</a></li>
+<li><a href="/docs/first-pr.html">Your First PR</a></li></ul></div></aside>
         <article class="doc-article">
           <nav class="doc-crumb" aria-label="Breadcrumb">
             <a href="/">mastercoin.org</a><span>/</span><a href="/docs/">Docs</a><span>/</span><span>Guides &amp; Security</span>
@@ -92,20 +120,55 @@
             <span>~6 min read</span>
             <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/SIGNET-PQ-TRY-IT.md" target="_blank" rel="noopener">Source on GitHub →</a>
           </div>
+<div class="doc-mobile-controls"><details class="doc-mobile-drawer doc-mobile-toc"><summary>On this page (9)</summary><div class="doc-mobile-panel"><ul><li><a href="#honest-framing-read-first">Honest Framing (Read First)</a></li>
+<li><a href="#address-prefix-cheat-sheet-zero-confusion">Address Prefix Cheat Sheet (Zero Confusion)</a></li>
+<li><a href="#one-command-2-minute-rehearsal">One-Command 2-Minute Rehearsal</a></li>
+<li><a href="#step-by-step-manual-walkthrough">Step-by-Step Manual Walkthrough</a></li>
+<li><a href="#step-1-get-free-public-signet-coins" class="doc-toc-h3">Step 1 — Get Free Public Signet Coins</a></li>
+<li><a href="#step-2-generate-verify-two-tmsc1-quantum-shielded-addresses" class="doc-toc-h3">Step 2 — Generate &amp; Verify Two tmsc1... Quantum-Shielded Addresses</a></li>
+<li><a href="#step-3-run-the-full-shield-everyday-pq-transfer-unshield-loop" class="doc-toc-h3">Step 3 — Run the Full Shield -&gt; Everyday PQ Transfer -&gt; Unshield Loop</a></li>
+<li><a href="#step-4-verify-live-on-public-bitcoin-signet-vs-local-regtest" class="doc-toc-h3">Step 4 — Verify Live on Public Bitcoin Signet vs Local Regtest</a></li>
+<li><a href="#related-docs-verifiers">Related Docs &amp; Verifiers</a></li></ul></div></details><details class="doc-mobile-drawer doc-mobile-browse"><summary>Browse all 27 docs</summary><div class="doc-mobile-panel"><div class="doc-nav-group"><p class="doc-nav-cat">Protocol &amp; Consensus</p><ul><li><a href="/docs/mastercoin-spec.html">Mastercoin Protocol Specification</a></li>
+<li><a href="/docs/address-formats.html">Address Formats</a></li>
+<li><a href="/docs/unified-msc1.html">Unified msc1 Address Spec</a></li>
+<li><a href="/docs/fees.html">Fee Model &amp; Dust Physics</a></li>
+<li><a href="/docs/feature-gates.html">Feature Gate Inventory</a></li>
+<li><a href="/docs/whitepaper-audit.html">Whitepaper Audit</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Privacy &amp; Post-Quantum</p><ul><li><a href="/docs/privacy-foundation.html">Privacy Foundation</a></li>
+<li><a href="/docs/stark-private-transfer.html">Plonky3 STARK Private Transfers</a></li>
+<li><a href="/docs/qsb-adoption.html">Quantum-Safe Bitcoin (QSB) Adoption</a></li>
+<li><a href="/docs/pqsb-segwit.html">PQSB-SegWit Design</a></li>
+<li><a href="/docs/hash-only-crypto.html">Hash-Only Crypto Resilience</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Roadmap, Pegs &amp; Commerce</p><ul><li><a href="/docs/revival-roadmap.html">Revival Roadmap</a></li>
+<li><a href="/docs/commerce-primitives.html">Commerce Primitives</a></li>
+<li><a href="/docs/peg-design.html">Pegged Currencies Design</a></li>
+<li><a href="/docs/l1-anchor-spec.html">L1 Anchor Specification</a></li>
+<li><a href="/docs/bitvm-bridge.html">BitVM Bridge Profile</a></li>
+<li><a href="/docs/clearinghouse-private-link.html">Clearinghouse &amp; Private Linking</a></li>
+<li><a href="/docs/cost-model.html">Transfer Cost Model</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Guides &amp; Security</p><ul><li><a href="/docs/issuer-quickstart.html">Issuer Quickstart</a></li>
+<li><a href="/docs/desktop-quantum-guide.html">Desktop, Privacy &amp; QSB Guide</a></li>
+<li><a href="/docs/explorer-integration.html">Explorer Integration Guide</a></li>
+<li><a href="/docs/operator-config.html">Operator Configuration Inventory</a></li>
+<li><a href="/docs/signet-pq-try-it.html" aria-current="page">Try Post-Quantum Signet</a></li>
+<li><a href="/docs/verify-milestones.html">Verify Milestones</a></li>
+<li><a href="/docs/reproducible-build.html">Reproducible Builds (Guix)</a></li>
+<li><a href="/docs/security-review-checklist.html">Security Review Checklist</a></li>
+<li><a href="/docs/first-pr.html">Your First PR</a></li></ul></div></div></details></div>
           <div class="doc-body">
 <h1 id="2-minute-signet-try-it-everyday-mastercoin-layer-pq-shielded-transfers-751">2-Minute Signet Try-It: Everyday Mastercoin-Layer PQ Shielded Transfers (#751)</h1>
 <p>Anyone hearing the Mainnet <strong>#65</strong> (QSB) announcement can use this guide to test <strong>everyday Mastercoin-layer post-quantum shielded transfers</strong> on <strong>public Bitcoin Signet</strong> in under 2 minutes — <strong>instant proving, zero GPU grinding, ordinary Bitcoin transaction cost</strong>, and <strong>zero real BTC at risk</strong>.</p>
 <hr />
-<h2 id="honest-framing-read-first">Honest Framing (Read First)</h2>
+<h2 id="honest-framing-read-first">Honest Framing (Read First) <a class="doc-h-anchor" href="#honest-framing-read-first" aria-label="Permalink to Honest Framing (Read First)">#</a></h2>
 <div class="table-scroll"><table><thead><tr><th>Rail</th><th>Role</th><th>Speed / Cost</th><th>Status Today</th></tr></thead><tbody><tr><td><strong>Native Mastercoin-Layer PQ</strong> (<code>MCQR</code> hash-only L1 recovery + Plonky3 STARK pool-less <code>smsc1...</code> (deferred pool prototype <code>smscpool1...</code>))</td><td><strong>Everyday workhorse</strong> — private, post-quantum transfers inside the Mastercoin layer</td><td>Seconds on CPU (sub-second in <code>--release</code>), <strong>zero GPU grinding</strong>, ordinary transaction cost</td><td><strong>Live on public Bitcoin Signet</strong> (<a href="https://signet.mastercoin.org/" target="_blank" rel="noopener">signet.mastercoin.org</a>); <strong>OFF on Mainnet</strong> (<code>NEVER_ACTIVATED_BLOCK</code>)</td></tr>
 <tr><td><strong>QSB / PQSB-SegWit (#65)</strong> (<code>3...</code> / <code>2...</code> P2SH-P2WSH)</td><td><strong>Narrower Bitcoin L1 cold-vault complement</strong> — protects raw L1 UTXOs behind a hash-based Bitcoin Script</td><td>GPU hash-grinding applies only at this L1 vault boundary</td><td>Public Signet proof confirmed (block <code>336,575</code>); mainnet ceremony tracked in #65</td></tr></tbody></table></div>
 <blockquote><p><strong>Mainnet Activation Gate (#751 / #306):</strong> Mainnet shielded activation (<strong>#751</strong>) remains <strong>parked at <code>NEVER_ACTIVATED_BLOCK</code></strong> and strictly gated on <strong>#306</strong> (independent adversarial audit, canonical spent-registry repair, and guaranteed unilateral exit bar). Running this Signet rehearsal verifies the machinery live on Signet — it does <strong>not</strong> pass #751 and does <strong>not</strong> pre-authorize mainnet activation.</p></blockquote>
 <hr />
-<h2 id="address-prefix-cheat-sheet-zero-confusion">Address Prefix Cheat Sheet (Zero Confusion)</h2>
+<h2 id="address-prefix-cheat-sheet-zero-confusion">Address Prefix Cheat Sheet (Zero Confusion) <a class="doc-h-anchor" href="#address-prefix-cheat-sheet-zero-confusion" aria-label="Permalink to Address Prefix Cheat Sheet (Zero Confusion)">#</a></h2>
 <p>Mastercoin currently has two shielded address formats on Signet (see <a href="/docs/address-formats.html">ADDRESS-FORMATS.md</a> for the full matrix):</p>
 <ul><li><strong><code>smscpool1...</code></strong> (~2,015–2,017 chars, <code>mastercoin-shielded-wallet</code>): Signet <strong>internal / deferred Phase-2 pool prototype</strong> Hybrid-PQ (<code>ML-KEM-768 + X25519 + secp256k1</code>) address used by <code>mastercoin-desktop</code> and the 2-of-3 federation pool (<code>mastercoin-shielded-pool</code>); Testnet is <code>tmscpool1...</code>. Not for everyday use — see <a href="/docs/address-formats.html">ADDRESS-FORMATS.md</a>.</li><li><strong><code>smsc1...</code></strong> (64 chars <code>v0</code> / 117 chars <code>v1</code>, <code>mastercoin-private-sender</code>): Signet <strong>pool-less</strong> on-chain Plonky3 STARK private transfer address verified natively by <code>omnicored</code> (#767) via standard Taproot commit/reveal — no central pool server needed (<code>tmsc1...</code> is the Testnet twin; Mainnet is <code>msc1...</code>, 63 chars <code>v0</code> / 116 chars <code>v1</code>, refused by CLI until activated).</li><li><strong><code>tb1...</code> / <code>m...</code> / <code>n...</code> / <code>2...</code></strong>: Public Bitcoin Signet L1 addresses used for faucet claims, Taproot carrier funding, and #65 PQSB vaults.</li></ul>
 <hr />
-<h2 id="one-command-2-minute-rehearsal">One-Command 2-Minute Rehearsal</h2>
+<h2 id="one-command-2-minute-rehearsal">One-Command 2-Minute Rehearsal <a class="doc-h-anchor" href="#one-command-2-minute-rehearsal" aria-label="Permalink to One-Command 2-Minute Rehearsal">#</a></h2>
 <p>Run the zero-dependency Python 3 script (aligned with <code>contrib/mastercoin/tools/skeptic_verify.py</code>):</p>
 <div class="doc-code-wrap"><div class="doc-code-lang">sh</div><pre><code># Local rehearsal (builds binaries if needed, generates 2 tmsc1... Signet addresses,
 # runs offline Signet Plonky3 Shield -&gt; Transfer -&gt; Unshield loop, and runs the
@@ -120,10 +183,10 @@ python3 contrib/mastercoin/tools/signet_pq_try_it.py --online --json
 python3 contrib/mastercoin/tools/signet_pq_try_it.py --verify-txid &lt;64_HEX_SIGNET_TXID&gt;</code></pre></div>
 <blockquote><p><strong>Build speed tip:</strong> <code>signet_pq_try_it.py</code> uses the default <code>dev</code> profile when building missing binaries (skipping slow LTO linking; each STARK proof takes a few seconds on CPU). Pass <code>--release</code> if you want sub-second LTO-optimized proving, or <code>--no-cargo</code> if binaries are already built.</p></blockquote>
 <hr />
-<h2 id="step-by-step-manual-walkthrough">Step-by-Step Manual Walkthrough</h2>
-<h3 id="step-1-get-free-public-signet-coins">Step 1 — Get Free Public Signet Coins</h3>
+<h2 id="step-by-step-manual-walkthrough">Step-by-Step Manual Walkthrough <a class="doc-h-anchor" href="#step-by-step-manual-walkthrough" aria-label="Permalink to Step-by-Step Manual Walkthrough">#</a></h2>
+<h3 id="step-1-get-free-public-signet-coins">Step 1 — Get Free Public Signet Coins <a class="doc-h-anchor" href="#step-1-get-free-public-signet-coins" aria-label="Permalink to Step 1 — Get Free Public Signet Coins">#</a></h3>
 <ol><li>Open the <strong>Mastercoin Public Signet Faucet</strong>: <strong>https://faucet.mastercoin.org/</strong></li><li>Paste any Signet <code>tb1...</code> address (for example, your <code>carrier_address</code> from Step 3 below) and claim <strong>50,000 Signet sats</strong> (drip limit: 50,000 sats per address/IP per 24h; zero real value). - <em>Tip for live Taproot STARK carriers:</em> A single ~239 KB Plonky3 Taproot commit/reveal pair needs ~160k–230k Signet sats (including 100k sats recycled back to your wallet as reveal change). If you are broadcasting multiple live Taproot pairs in one day, you can supplement with a public Signet faucet such as <code>https://signetfaucet.com/</code> or <code>https://alt.signetfaucet.com/</code>. - <em>Getting Test MSC (Property <code>#1</code>) on Signet:</em> Send a small amount of Signet sBTC (e.g. <code>0.002 sBTC</code>) from your P2PKH <code>shield_address</code> to the Signet/Testnet Exodus address <code>mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv</code> (100 Test MSC per 1 sBTC).</li></ol>
-<h3 id="step-2-generate-verify-two-tmsc1-quantum-shielded-addresses">Step 2 — Generate &amp; Verify Two <code>tmsc1...</code> Quantum-Shielded Addresses</h3>
+<h3 id="step-2-generate-verify-two-tmsc1-quantum-shielded-addresses">Step 2 — Generate &amp; Verify Two <code>tmsc1...</code> Quantum-Shielded Addresses <a class="doc-h-anchor" href="#step-2-generate-verify-two-tmsc1-quantum-shielded-addresses" aria-label="Permalink to Step 2 — Generate &amp; Verify Two tmsc1... Quantum-Shielded Addresses">#</a></h3>
 <p>Build <code>mastercoin-shielded-wallet</code> (zero external <code>crates.io</code> dependencies):</p>
 <div class="doc-code-wrap"><div class="doc-code-lang">sh</div><pre><code>cargo build --manifest-path rust/Cargo.toml -p mastercoin-shielded --bin mastercoin-shielded-wallet</code></pre></div>
 <p>Generate two Signet <code>tmsc1...</code> subaddresses (use encrypted <code>--wallet-file</code> for any persistent wallet; <code>--seed-hex</code> below is strictly for throwaway Signet testing):</p>
@@ -141,7 +204,7 @@ BOB_TMSC1=&quot;$(&quot;$WALLET&quot; subaddress --seed-hex &quot;$BOB_SEED&quot
 &quot;$WALLET&quot; subaddress-verify --address &quot;$BOB_TMSC1&quot; --network signet</code></pre></div>
 <p>To run the full local 3-operator + pool + 2-wallet <code>tmsc1...</code> daemon transfer stack (peg-in -&gt; batched M2 Triptych transfer -&gt; 48-byte <code>MSC1</code> checkpoint), run the existing end-to-end harness:</p>
 <div class="doc-code-wrap"><div class="doc-code-lang">sh</div><pre><code>python3 contrib/mastercoin/tools/regtest_shielded_e2e.py --pool-only</code></pre></div>
-<h3 id="step-3-run-the-full-shield-everyday-pq-transfer-unshield-loop">Step 3 — Run the Full Shield -&gt; Everyday PQ Transfer -&gt; Unshield Loop</h3>
+<h3 id="step-3-run-the-full-shield-everyday-pq-transfer-unshield-loop">Step 3 — Run the Full Shield -&gt; Everyday PQ Transfer -&gt; Unshield Loop <a class="doc-h-anchor" href="#step-3-run-the-full-shield-everyday-pq-transfer-unshield-loop" aria-label="Permalink to Step 3 — Run the Full Shield -&gt; Everyday PQ Transfer -&gt; Unshield Loop">#</a></h3>
 <p>Build <code>mastercoin-private-sender</code> (pool-less Plonky3 STARK CLI — refuses mainnet, never broadcasts):</p>
 <div class="doc-code-wrap"><div class="doc-code-lang">sh</div><pre><code>cargo build --manifest-path rust/Cargo.toml -p mastercoin-private-sender --bin mastercoin-private-sender
 SENDER=./rust/target/debug/mastercoin-private-sender</code></pre></div>
@@ -150,14 +213,14 @@ SENDER=./rust/target/debug/mastercoin-private-sender</code></pre></div>
 <ol><li><strong>Everyday PQ Shielded Transfer (Alice -&gt; Bob, 0.6 MSC, zero grinding):</strong> ```sh &quot;$SENDER&quot; pq-shielded-send --wallet alice.wallet --network signet \ --asset 1 --amount 60000000 --to &quot;&lt;BOB_SMSC1_ADDRESS&gt;&quot; \ --utxos alice.utxos --fee-rate 1 --out bob_note.pctx --out-tx transfer.tx</li></ol>
 <p># Bob imports the private note packet and confirms receipt &quot;$SENDER&quot; pq-shielded-import-note --wallet bob.wallet --packet bob_note.pctx &quot;$SENDER&quot; pq-shielded-notes --wallet bob.wallet ```</p>
 <ol><li><strong>Unshield (Bob -&gt; public 33-byte compressed pubkey, 0.6 MSC):</strong> ``<code>sh &quot;$SENDER&quot; pq-shielded-send --wallet bob.wallet --network signet \ --asset 1 --amount 60000000 --unshield-to &quot;&lt;PUBKEY33_HEX&gt;&quot; \ --utxos bob.utxos --fee-rate 1 --out-tx unshield.tx </code>``</li></ol>
-<h3 id="step-4-verify-live-on-public-bitcoin-signet-vs-local-regtest">Step 4 — Verify Live on Public Bitcoin Signet vs Local Regtest</h3>
+<h3 id="step-4-verify-live-on-public-bitcoin-signet-vs-local-regtest">Step 4 — Verify Live on Public Bitcoin Signet vs Local Regtest <a class="doc-h-anchor" href="#step-4-verify-live-on-public-bitcoin-signet-vs-local-regtest" aria-label="Permalink to Step 4 — Verify Live on Public Bitcoin Signet vs Local Regtest">#</a></h3>
 <ul><li><strong>Live Public Signet Verifier:</strong> Open <strong>https://signet.mastercoin.org/</strong> (JSON API: <code>https://signet-api.mastercoin.org/summary</code> and <code>/tx/&lt;txid&gt;</code>).</li><li>Paste any broadcast Signet reveal <code>txid</code> to inspect the <code>#767</code> Mastercoin consensus verdict (<code>valid: applied by Mastercoin Core #767 consensus</code>), Taproot envelope slice count, and independent cross-check link to <code>https://mempool.space/signet</code>.</li><li>The verifier home page already lists a live confirmed public Signet <code>#767</code> Shield -&gt; Private Transfer -&gt; Unshield sequence that <code>signet_pq_try_it.py --online</code> checks automatically.</li><li><strong>Local Regtest Fallback (no Signet coins or network needed):</strong></li><li>Fast in-process consensus pool verification (exact <code>mastercoin-consensus-ffi::Pool</code> code linked into <code>omnicored</code>): ``<code>sh cargo test --manifest-path rust/Cargo.toml -p mastercoin-private-sender \ shield_transfer_unshield_accepted_by_consensus_pool </code>``</li><li>Full <code>omnicored -regtest</code> consensus replay functional test (when <code>omnicored</code> is built): ``<code>sh python3 test/functional/omni_privatetransfer.py </code>``</li></ul>
 <hr />
-<h2 id="related-docs-verifiers">Related Docs &amp; Verifiers</h2>
-<ul><li><a href="/docs/address-formats.html">ADDRESS-FORMATS.md</a> — Complete prefix matrix (<code>1...</code>/<code>3...</code>, <code>qs1...</code>, <code>smsc1...</code>/<code>msc1...</code>, <code>tmsc1...</code>)</li><li><a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/SIGNET-QSB-PRIVACY-PLAYBOOK.md" target="_blank" rel="noopener">SIGNET-QSB-PRIVACY-PLAYBOOK.md</a> — Two-person light-mode GUI &amp; GPU QSB playbook</li><li><a href="/docs/stark-private-transfer.html">STARK-PRIVATE-TRANSFER-SPEC.md</a> — Frozen Plonky3 STARK private transfer specification</li><li><a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/HASH-ONLY-CRYPTO-RESILIENCE.md" target="_blank" rel="noopener">HASH-ONLY-CRYPTO-RESILIENCE.md</a> — <code>MCQR</code> hash-only L1 emergency recovery binding &amp; Tier 0–3 threat model</li><li><a href="/docs/privacy-foundation.html">PRIVACY-FOUNDATION.md</a> — Hybrid-PQ <code>mastercoin-shielded</code> architecture</li><li><a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/design/FORCE-EXIT.md" target="_blank" rel="noopener">design/FORCE-EXIT.md</a> — #306 unilateral exit design gating mainnet shielded activation</li></ul>
+<h2 id="related-docs-verifiers">Related Docs &amp; Verifiers <a class="doc-h-anchor" href="#related-docs-verifiers" aria-label="Permalink to Related Docs &amp; Verifiers">#</a></h2>
+<ul><li><a href="/docs/address-formats.html">ADDRESS-FORMATS.md</a> — Complete prefix matrix (<code>1...</code>/<code>3...</code>, <code>qs1...</code>, <code>smsc1...</code>/<code>msc1...</code>, <code>tmsc1...</code>)</li><li><a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/SIGNET-QSB-PRIVACY-PLAYBOOK.md" target="_blank" rel="noopener">SIGNET-QSB-PRIVACY-PLAYBOOK.md</a> — Two-person light-mode GUI &amp; GPU QSB playbook</li><li><a href="/docs/stark-private-transfer.html">STARK-PRIVATE-TRANSFER-SPEC.md</a> — Frozen Plonky3 STARK private transfer specification</li><li><a href="/docs/hash-only-crypto.html">HASH-ONLY-CRYPTO-RESILIENCE.md</a> — <code>MCQR</code> hash-only L1 emergency recovery binding &amp; Tier 0–3 threat model</li><li><a href="/docs/privacy-foundation.html">PRIVACY-FOUNDATION.md</a> — Hybrid-PQ <code>mastercoin-shielded</code> architecture</li><li><a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/design/FORCE-EXIT.md" target="_blank" rel="noopener">design/FORCE-EXIT.md</a> — #306 unilateral exit design gating mainnet shielded activation</li></ul>
           </div>
 <nav class="doc-pager" aria-label="Adjacent documents">
-      <a class="doc-pager-link" href="/docs/explorer-integration.html"><span class="doc-pager-label">← Previous</span><span class="doc-pager-title">Explorer Integration Guide</span></a>
+      <a class="doc-pager-link" href="/docs/operator-config.html"><span class="doc-pager-label">← Previous</span><span class="doc-pager-title">Operator Configuration Inventory</span></a>
       <a class="doc-pager-link doc-pager-next" href="/docs/verify-milestones.html"><span class="doc-pager-label">Next →</span><span class="doc-pager-title">Verify Milestones</span></a>
     </nav>
         </article>
@@ -227,7 +290,7 @@ SENDER=./rust/target/debug/mastercoin-private-sender</code></pre></div>
     </div>
   </footer>
   <script src="/updates/theme.js?v=20270102c"></script>
-  <script src="/ux.js?v=20270102c"></script>
-  <script src="/docs/docs.js?v=20270102c"></script>
+  <script src="/ux.js?v=20270102d"></script>
+  <script src="/docs/docs.js?v=20270102d"></script>
 </body>
 </html>

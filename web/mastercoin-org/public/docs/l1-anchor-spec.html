@@ -23,10 +23,11 @@
   <meta name="twitter:title" content="L1 Anchor Specification — Mastercoin Docs" />
   <meta name="twitter:description" content="Compact Bitcoin OP_RETURN anchor envelope for verifiable off-chain records and checkpoints." />
   <meta name="twitter:image" content="https://mastercoin.org/og/docs.png" />
+  <link rel="alternate" type="application/atom+xml" title="Mastercoin Updates" href="/updates/feed.xml" />
   <link rel="apple-touch-icon" href="/logo-256.png" />
   <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
   <link rel="stylesheet" href="/styles.css?v=20270102c" />
-  <link rel="stylesheet" href="/docs/docs.css?v=20270102c" />
+  <link rel="stylesheet" href="/docs/docs.css?v=20270102d" />
 </head>
 <body>
 <header class="nav-wrap">
@@ -81,8 +82,35 @@
     </div>
   </header>
   <main id="top">
-    <div class="container">
+    <div class="container doc-container">
       <div class="doc-layout">
+<aside class="doc-sidebar" aria-label="All documentation"><p class="doc-toc-title">All Docs (27)</p><div class="doc-nav-group"><p class="doc-nav-cat">Protocol &amp; Consensus</p><ul><li><a href="/docs/mastercoin-spec.html">Mastercoin Protocol Specification</a></li>
+<li><a href="/docs/address-formats.html">Address Formats</a></li>
+<li><a href="/docs/unified-msc1.html">Unified msc1 Address Spec</a></li>
+<li><a href="/docs/fees.html">Fee Model &amp; Dust Physics</a></li>
+<li><a href="/docs/feature-gates.html">Feature Gate Inventory</a></li>
+<li><a href="/docs/whitepaper-audit.html">Whitepaper Audit</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Privacy &amp; Post-Quantum</p><ul><li><a href="/docs/privacy-foundation.html">Privacy Foundation</a></li>
+<li><a href="/docs/stark-private-transfer.html">Plonky3 STARK Private Transfers</a></li>
+<li><a href="/docs/qsb-adoption.html">Quantum-Safe Bitcoin (QSB) Adoption</a></li>
+<li><a href="/docs/pqsb-segwit.html">PQSB-SegWit Design</a></li>
+<li><a href="/docs/hash-only-crypto.html">Hash-Only Crypto Resilience</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Roadmap, Pegs &amp; Commerce</p><ul><li><a href="/docs/revival-roadmap.html">Revival Roadmap</a></li>
+<li><a href="/docs/commerce-primitives.html">Commerce Primitives</a></li>
+<li><a href="/docs/peg-design.html">Pegged Currencies Design</a></li>
+<li><a href="/docs/l1-anchor-spec.html" aria-current="page">L1 Anchor Specification</a></li>
+<li><a href="/docs/bitvm-bridge.html">BitVM Bridge Profile</a></li>
+<li><a href="/docs/clearinghouse-private-link.html">Clearinghouse &amp; Private Linking</a></li>
+<li><a href="/docs/cost-model.html">Transfer Cost Model</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Guides &amp; Security</p><ul><li><a href="/docs/issuer-quickstart.html">Issuer Quickstart</a></li>
+<li><a href="/docs/desktop-quantum-guide.html">Desktop, Privacy &amp; QSB Guide</a></li>
+<li><a href="/docs/explorer-integration.html">Explorer Integration Guide</a></li>
+<li><a href="/docs/operator-config.html">Operator Configuration Inventory</a></li>
+<li><a href="/docs/signet-pq-try-it.html">Try Post-Quantum Signet</a></li>
+<li><a href="/docs/verify-milestones.html">Verify Milestones</a></li>
+<li><a href="/docs/reproducible-build.html">Reproducible Builds (Guix)</a></li>
+<li><a href="/docs/security-review-checklist.html">Security Review Checklist</a></li>
+<li><a href="/docs/first-pr.html">Your First PR</a></li></ul></div></aside>
         <article class="doc-article">
           <nav class="doc-crumb" aria-label="Breadcrumb">
             <a href="/">mastercoin.org</a><span>/</span><a href="/docs/">Docs</a><span>/</span><span>Roadmap, Pegs &amp; Commerce</span>
@@ -92,12 +120,48 @@
             <span>~5 min read</span>
             <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/L1-ANCHOR-SPEC.md" target="_blank" rel="noopener">Source on GitHub →</a>
           </div>
+<div class="doc-mobile-controls"><details class="doc-mobile-drawer doc-mobile-toc"><summary>On this page (10)</summary><div class="doc-mobile-panel"><ul><li><a href="#1-bitcoin-core-standard-class-c-anydata-envelope">1. Bitcoin Core Standard Class C AnyData Envelope</a></li>
+<li><a href="#2-mcpp1-v1-private-perps-solvency-checkpoint-76-bytes">2. MCPP1 v1 — Private Perps Solvency Checkpoint (76 bytes)</a></li>
+<li><a href="#unilateral-force-exit-halt-evaluation" class="doc-toc-h3">Unilateral Force-Exit Halt Evaluation</a></li>
+<li><a href="#3-mcpr1-v1-issuer-proof-of-reserve-anchor-72-bytes">3. MCPR1 v1 — Issuer Proof-of-Reserve Anchor (72 bytes)</a></li>
+<li><a href="#4-dcan-v1-ductor-rfc-9162-sth-witness-anchor-65-bytes">4. DCAN v1 — Ductor RFC 9162 STH Witness Anchor (65 bytes)</a></li>
+<li><a href="#5-cross-language-golden-test-vectors">5. Cross-Language Golden Test Vectors</a></li>
+<li><a href="#51-mcpp1-raw-payload-76-bytes" class="doc-toc-h3">5.1 MCPP1 Raw Payload (76 bytes)</a></li>
+<li><a href="#52-mcpr1-raw-payload-72-bytes-class-c-opreturn-script-83-bytes" class="doc-toc-h3">5.2 MCPR1 Raw Payload (72 bytes) &amp; Class C OPRETURN Script (83 bytes)</a></li>
+<li><a href="#53-dcan-raw-payload-65-bytes-class-c-opreturn-script-75-bytes" class="doc-toc-h3">5.3 DCAN Raw Payload (65 bytes) &amp; Class C OPRETURN Script (75 bytes)</a></li>
+<li><a href="#6-reference-implementations-across-runtimes">6. Reference Implementations Across Runtimes</a></li></ul></div></details><details class="doc-mobile-drawer doc-mobile-browse"><summary>Browse all 27 docs</summary><div class="doc-mobile-panel"><div class="doc-nav-group"><p class="doc-nav-cat">Protocol &amp; Consensus</p><ul><li><a href="/docs/mastercoin-spec.html">Mastercoin Protocol Specification</a></li>
+<li><a href="/docs/address-formats.html">Address Formats</a></li>
+<li><a href="/docs/unified-msc1.html">Unified msc1 Address Spec</a></li>
+<li><a href="/docs/fees.html">Fee Model &amp; Dust Physics</a></li>
+<li><a href="/docs/feature-gates.html">Feature Gate Inventory</a></li>
+<li><a href="/docs/whitepaper-audit.html">Whitepaper Audit</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Privacy &amp; Post-Quantum</p><ul><li><a href="/docs/privacy-foundation.html">Privacy Foundation</a></li>
+<li><a href="/docs/stark-private-transfer.html">Plonky3 STARK Private Transfers</a></li>
+<li><a href="/docs/qsb-adoption.html">Quantum-Safe Bitcoin (QSB) Adoption</a></li>
+<li><a href="/docs/pqsb-segwit.html">PQSB-SegWit Design</a></li>
+<li><a href="/docs/hash-only-crypto.html">Hash-Only Crypto Resilience</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Roadmap, Pegs &amp; Commerce</p><ul><li><a href="/docs/revival-roadmap.html">Revival Roadmap</a></li>
+<li><a href="/docs/commerce-primitives.html">Commerce Primitives</a></li>
+<li><a href="/docs/peg-design.html">Pegged Currencies Design</a></li>
+<li><a href="/docs/l1-anchor-spec.html" aria-current="page">L1 Anchor Specification</a></li>
+<li><a href="/docs/bitvm-bridge.html">BitVM Bridge Profile</a></li>
+<li><a href="/docs/clearinghouse-private-link.html">Clearinghouse &amp; Private Linking</a></li>
+<li><a href="/docs/cost-model.html">Transfer Cost Model</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Guides &amp; Security</p><ul><li><a href="/docs/issuer-quickstart.html">Issuer Quickstart</a></li>
+<li><a href="/docs/desktop-quantum-guide.html">Desktop, Privacy &amp; QSB Guide</a></li>
+<li><a href="/docs/explorer-integration.html">Explorer Integration Guide</a></li>
+<li><a href="/docs/operator-config.html">Operator Configuration Inventory</a></li>
+<li><a href="/docs/signet-pq-try-it.html">Try Post-Quantum Signet</a></li>
+<li><a href="/docs/verify-milestones.html">Verify Milestones</a></li>
+<li><a href="/docs/reproducible-build.html">Reproducible Builds (Guix)</a></li>
+<li><a href="/docs/security-review-checklist.html">Security Review Checklist</a></li>
+<li><a href="/docs/first-pr.html">Your First PR</a></li></ul></div></div></details></div>
           <div class="doc-body">
 <h1 id="bitcoin-l1-opreturn-anchor-specification-mcpp1-mcpr1-dcan">Bitcoin L1 <code>OP_RETURN</code> Anchor Specification (<code>MCPP1</code>, <code>MCPR1</code>, <code>DCAN</code>)</h1>
 <p>This document specifies the canonical binary wire formats, Bitcoin Core relay standardness envelopes, fail-closed verification invariants, and shared cross-language golden test vectors for Mastercoin's three Bitcoin L1 <code>OP_RETURN</code> anchor commitments.</p>
 <p>All three formats require <strong>zero L1 consensus changes</strong> to Omni Core v0.12.0.1: they ride inside mainnet-live <code>OP_RETURN</code> outputs (or Omni Class C <code>AnyData</code>, Transaction Type <code>200</code>, <code>ver = 0</code>), are excluded from <code>OmniState::state_hash()</code>, and impose <strong>zero mandatory MSC tolling</strong>.</p>
 <hr />
-<h2 id="1-bitcoin-core-standard-class-c-anydata-envelope">1. Bitcoin Core Standard Class C <code>AnyData</code> Envelope</h2>
+<h2 id="1-bitcoin-core-standard-class-c-anydata-envelope">1. Bitcoin Core Standard Class C <code>AnyData</code> Envelope <a class="doc-h-anchor" href="#1-bitcoin-core-standard-class-c-anydata-envelope" aria-label="Permalink to 1. Bitcoin Core Standard Class C AnyData Envelope">#</a></h2>
 <p>When wrapped inside an Omni Class C <code>AnyData</code> (<code>ver = 0</code>, <code>type = 200</code>) <code>OP_RETURN</code> <code>scriptPubKey</code>, the script has the layout:</p>
 <div class="table-scroll"><table><thead><tr><th>Offset</th><th>Size</th><th>Field</th><th>Value / Constraint</th></tr></thead><tbody><tr><td><code>0</code></td><td>1 B</td><td><code>OP_RETURN</code></td><td><code>0x6a</code></td></tr>
 <tr><td><code>1..1+k</code></td><td>1 or 2 B</td><td>Minimal data push</td><td><code>0x01..=0x4b</code> for <code>&lt;= 75 B</code>, or <code>0x4c &lt;len&gt;</code> (<code>OP_PUSHDATA1</code>) for <code>76..=80 B</code>. Non-minimal <code>OP_PUSHDATA1</code> for <code>&lt;= 75 B</code> MUST be rejected.</td></tr>
@@ -109,7 +173,7 @@
 <ul><li><code>DCAN</code> (<code>65 B</code> body) -&gt; <code>73 B</code> push -&gt; <strong><code>75 B</code> <code>scriptPubKey</code></strong> (<code>&lt;= 83 B</code>).</li><li><code>MCPR1</code> (<code>72 B</code> body) -&gt; <code>80 B</code> push -&gt; <strong><code>83 B</code> <code>scriptPubKey</code></strong> (exact <code>MAX_OP_RETURN_RELAY</code> ceiling).</li><li><code>MCPP1</code> (<code>76 B</code> body) -&gt; <code>76 B</code> raw <code>OP_RETURN</code> push -&gt; <strong><code>79 B</code> <code>scriptPubKey</code></strong> (<code>&lt;= 83 B</code>), or <code>84 B</code> push inside <code>AnyData</code> Type <code>200</code> on nodes permitting <code>&gt; 83 B</code> datacarrier relay.</li></ul>
 <p>All verifiers MUST reject non-minimal <code>OP_PUSHDATA1</code>, trailing bytes after the pushed payload, NUL bytes in hex input, and Class C <code>OP_RETURN</code> scripts exceeding <code>83 B</code>.</p>
 <hr />
-<h2 id="2-mcpp1-v1-private-perps-solvency-checkpoint-76-bytes">2. <code>MCPP1</code> v1 — Private Perps Solvency Checkpoint (76 bytes)</h2>
+<h2 id="2-mcpp1-v1-private-perps-solvency-checkpoint-76-bytes">2. <code>MCPP1</code> v1 — Private Perps Solvency Checkpoint (76 bytes) <a class="doc-h-anchor" href="#2-mcpp1-v1-private-perps-solvency-checkpoint-76-bytes" aria-label="Permalink to 2. MCPP1 v1 — Private Perps Solvency Checkpoint (76 bytes)">#</a></h2>
 <p>Published periodically by a Mastercoin Private Perps venue to anchor its merkleized account state, vault reserves, insurance fund, and zero-tollman fee commitment onto Bitcoin L1.</p>
 <div class="table-scroll"><table><thead><tr><th>Offset</th><th>Size</th><th>Type</th><th>Field</th><th>Required Invariant</th></tr></thead><tbody><tr><td><code>0..5</code></td><td>5 B</td><td>ASCII</td><td><code>magic</code></td><td>Exact <code>b&quot;MCPP1&quot;</code> (<code>4d43505031</code>)</td></tr>
 <tr><td><code>5</code></td><td>1 B</td><td><code>u8</code></td><td><code>version</code></td><td>Must equal <code>1</code></td></tr>
@@ -120,11 +184,11 @@
 <tr><td><code>62..70</code></td><td>8 B</td><td><code>u64</code> BE</td><td><code>insurance_fund_atomic</code></td><td>Must satisfy <code>insurance_fund &lt;= vault_reserves</code></td></tr>
 <tr><td><code>70..74</code></td><td>4 B</td><td><code>u32</code> BE</td><td><code>account_count</code></td><td>Number of active margined accounts</td></tr>
 <tr><td><code>74..76</code></td><td>2 B</td><td><code>u16</code> BE</td><td><code>protocol_fee_bps</code></td><td><strong>MUST equal <code>0</code></strong> (zero-tollman invariant)</td></tr></tbody></table></div>
-<h3 id="unilateral-force-exit-halt-evaluation">Unilateral Force-Exit Halt Evaluation</h3>
+<h3 id="unilateral-force-exit-halt-evaluation">Unilateral Force-Exit Halt Evaluation <a class="doc-h-anchor" href="#unilateral-force-exit-halt-evaluation" aria-label="Permalink to Unilateral Force-Exit Halt Evaluation">#</a></h3>
 <p>Given <code>last_checkpoint_height</code>, <code>current_tip_height</code>, <code>equivocation_detected</code>, and <code>halt_threshold_blocks</code> (default <code>144</code> Bitcoin blocks, ~24 hours):</p>
 <ol><li>Reject if <code>current_tip_height &lt; last_checkpoint_height</code> or <code>halt_threshold_blocks == 0</code>.</li><li><code>blocks_since_checkpoint = current_tip_height - last_checkpoint_height</code>.</li><li><code>force_exit_open = equivocation_detected || (blocks_since_checkpoint &gt;= halt_threshold_blocks)</code>.</li><li>Indexers authenticating the <code>vin[0]</code> operator address MUST normalize Bech32/Bech32m prefixes (<code>bc1</code> / <code>tb1</code> / <code>bcrt1</code>) to lowercase before keying <code>(operator, epoch)</code> so mixed-case addresses cannot evade equivocation detection.</li></ol>
 <hr />
-<h2 id="3-mcpr1-v1-issuer-proof-of-reserve-anchor-72-bytes">3. <code>MCPR1</code> v1 — Issuer Proof-of-Reserve Anchor (72 bytes)</h2>
+<h2 id="3-mcpr1-v1-issuer-proof-of-reserve-anchor-72-bytes">3. <code>MCPR1</code> v1 — Issuer Proof-of-Reserve Anchor (72 bytes) <a class="doc-h-anchor" href="#3-mcpr1-v1-issuer-proof-of-reserve-anchor-72-bytes" aria-label="Permalink to 3. MCPR1 v1 — Issuer Proof-of-Reserve Anchor (72 bytes)">#</a></h2>
 <p>Published by a Mastercoin managed-property issuer (dual-signed off-chain by both the Issuer and an independent Auditor via BIP-340 Schnorr over <code>tagged_hash(&quot;MC_ISSUER_POR_V1&quot;, ...)</code>, with <code>issuer_pubkey != auditor_pubkey</code>).</p>
 <div class="table-scroll"><table><thead><tr><th>Offset</th><th>Size</th><th>Type</th><th>Field</th><th>Required Invariant</th></tr></thead><tbody><tr><td><code>0..5</code></td><td>5 B</td><td>ASCII</td><td><code>magic</code></td><td>Exact <code>b&quot;MCPR1&quot;</code> (<code>4d43505231</code>)</td></tr>
 <tr><td><code>5</code></td><td>1 B</td><td><code>u8</code></td><td><code>version</code></td><td>Must equal <code>1</code></td></tr>
@@ -135,7 +199,7 @@
 <tr><td><code>34..40</code></td><td>6 B</td><td><code>u48</code> BE</td><td><code>expiry_unix</code></td><td>Must be <code>&gt;= 1</code>; fail closed if caller supplies <code>now_unix &gt; expiry_unix</code></td></tr>
 <tr><td><code>40..72</code></td><td>32 B</td><td><code>[u8; 32]</code></td><td><code>attestation_digest</code></td><td>Must not be all-zero</td></tr></tbody></table></div>
 <hr />
-<h2 id="4-dcan-v1-ductor-rfc-9162-sth-witness-anchor-65-bytes">4. <code>DCAN</code> v1 — Ductor RFC 9162 STH Witness Anchor (65 bytes)</h2>
+<h2 id="4-dcan-v1-ductor-rfc-9162-sth-witness-anchor-65-bytes">4. <code>DCAN</code> v1 — Ductor RFC 9162 STH Witness Anchor (65 bytes) <a class="doc-h-anchor" href="#4-dcan-v1-ductor-rfc-9162-sth-witness-anchor-65-bytes" aria-label="Permalink to 4. DCAN v1 — Ductor RFC 9162 STH Witness Anchor (65 bytes)">#</a></h2>
 <p>Anchored onto Bitcoin L1 inside <code>MSC_TYPE_ANYDATA</code> (Type <code>200</code>) to timestamp and witness Ductor selective-disclosure and <code>receipt-batch/v1</code> Merkle trees.</p>
 <div class="table-scroll"><table><thead><tr><th>Offset</th><th>Size</th><th>Type</th><th>Field</th><th>Required Invariant</th></tr></thead><tbody><tr><td><code>0..4</code></td><td>4 B</td><td>ASCII</td><td><code>magic</code></td><td>Exact <code>b&quot;DCAN&quot;</code> (<code>4443414e</code>)</td></tr>
 <tr><td><code>4</code></td><td>1 B</td><td><code>u8</code></td><td><code>version</code></td><td>Must equal <code>1</code></td></tr>
@@ -144,25 +208,25 @@
 <tr><td><code>17..49</code></td><td>32 B</td><td><code>[u8; 32]</code></td><td><code>merkle_root</code></td><td>RFC 9162 §2.1 SHA-256 root; must not be all-zero</td></tr>
 <tr><td><code>49..65</code></td><td>16 B</td><td><code>[u8; 16]</code></td><td><code>profile_digest</code></td><td>16-byte SHA-256 prefix of profile/manifest; must not be all-zero</td></tr></tbody></table></div>
 <hr />
-<h2 id="5-cross-language-golden-test-vectors">5. Cross-Language Golden Test Vectors</h2>
+<h2 id="5-cross-language-golden-test-vectors">5. Cross-Language Golden Test Vectors <a class="doc-h-anchor" href="#5-cross-language-golden-test-vectors" aria-label="Permalink to 5. Cross-Language Golden Test Vectors">#</a></h2>
 <p>All 64-bit unsigned fields MUST be parsed without IEEE-754 53-bit truncation (using <code>u64</code> in Rust, <code>BigInt</code> in JavaScript/TypeScript/Dart, and arbitrary-precision <code>int</code> in Python).</p>
-<h3 id="51-mcpp1-raw-payload-76-bytes">5.1 <code>MCPP1</code> Raw Payload (76 bytes)</h3>
+<h3 id="51-mcpp1-raw-payload-76-bytes">5.1 <code>MCPP1</code> Raw Payload (76 bytes) <a class="doc-h-anchor" href="#51-mcpp1-raw-payload-76-bytes" aria-label="Permalink to 5.1 MCPP1 Raw Payload (76 bytes)">#</a></h3>
 <p>Fields: <code>version=1</code>, <code>epoch=42</code>, <code>state_root=aa*32</code>, <code>mark_price=95000000000</code>, <code>vault_reserves=500000000</code>, <code>insurance_fund=25000000</code>, <code>account_count=128</code>, <code>protocol_fee_bps=0</code>.</p>
 <div class="doc-code-wrap"><div class="doc-code-lang">text</div><pre><code>4d4350503101000000000000002aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa000000161e70f600000000001dcd650000000000017d7840000000800000</code></pre></div>
-<h3 id="52-mcpr1-raw-payload-72-bytes-class-c-opreturn-script-83-bytes">5.2 <code>MCPR1</code> Raw Payload (72 bytes) &amp; Class C <code>OP_RETURN</code> Script (83 bytes)</h3>
+<h3 id="52-mcpr1-raw-payload-72-bytes-class-c-opreturn-script-83-bytes">5.2 <code>MCPR1</code> Raw Payload (72 bytes) &amp; Class C <code>OP_RETURN</code> Script (83 bytes) <a class="doc-h-anchor" href="#52-mcpr1-raw-payload-72-bytes-class-c-opreturn-script-83-bytes" aria-label="Permalink to 5.2 MCPR1 Raw Payload (72 bytes) &amp; Class C OPRETURN Script (83 bytes)">#</a></h3>
 <p>Fields: <code>version=1</code>, <code>property_id=31</code>, <code>epoch=7</code>, <code>l1_circulating=1000000000</code>, <code>offchain_reserves=1050000000</code> (<code>reserve_surplus=50000000</code>), <code>expiry_unix=1800000000</code>, <code>attestation_digest=bb*32</code>.</p>
 <p>Raw 72-byte body:</p>
 <div class="doc-code-wrap"><div class="doc-code-lang">text</div><pre><code>4d43505231010000001f0000000000000007000000003b9aca00000000003e95ba8000006b49d200bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb</code></pre></div>
 <p>Exact 83-byte standard Bitcoin Class C <code>OP_RETURN</code> <code>scriptPubKey</code>:</p>
 <div class="doc-code-wrap"><div class="doc-code-lang">text</div><pre><code>6a4c506f6d6e69000000c84d43505231010000001f0000000000000007000000003b9aca00000000003e95ba8000006b49d200bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb</code></pre></div>
-<h3 id="53-dcan-raw-payload-65-bytes-class-c-opreturn-script-75-bytes">5.3 <code>DCAN</code> Raw Payload (65 bytes) &amp; Class C <code>OP_RETURN</code> Script (75 bytes)</h3>
+<h3 id="53-dcan-raw-payload-65-bytes-class-c-opreturn-script-75-bytes">5.3 <code>DCAN</code> Raw Payload (65 bytes) &amp; Class C <code>OP_RETURN</code> Script (75 bytes) <a class="doc-h-anchor" href="#53-dcan-raw-payload-65-bytes-class-c-opreturn-script-75-bytes" aria-label="Permalink to 5.3 DCAN Raw Payload (65 bytes) &amp; Class C OPRETURN Script (75 bytes)">#</a></h3>
 <p>Fields: <code>version=1</code>, <code>epoch_seq=9</code>, <code>entry_count=1024</code>, <code>merkle_root=cc*32</code>, <code>profile_digest=dd*16</code>.</p>
 <p>Raw 65-byte body:</p>
 <div class="doc-code-wrap"><div class="doc-code-lang">text</div><pre><code>4443414e01000000000000000900000400ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccdddddddddddddddddddddddddddddddd</code></pre></div>
 <p>75-byte standard Bitcoin Class C <code>OP_RETURN</code> <code>scriptPubKey</code>:</p>
 <div class="doc-code-wrap"><div class="doc-code-lang">text</div><pre><code>6a496f6d6e69000000c84443414e01000000000000000900000400ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccdddddddddddddddddddddddddddddddd</code></pre></div>
 <hr />
-<h2 id="6-reference-implementations-across-runtimes">6. Reference Implementations Across Runtimes</h2>
+<h2 id="6-reference-implementations-across-runtimes">6. Reference Implementations Across Runtimes <a class="doc-h-anchor" href="#6-reference-implementations-across-runtimes" aria-label="Permalink to 6. Reference Implementations Across Runtimes">#</a></h2>
 <div class="table-scroll"><table><thead><tr><th>Runtime / Surface</th><th>Implementation</th></tr></thead><tbody><tr><td>Rust L1 Wire (<code>DCAN</code>)</td><td><code>rust/crates/mastercoin-wire/src/ductor_anchor.rs</code></td></tr>
 <tr><td>Rust Perps &amp; Indexer (<code>MCPP1</code>)</td><td><code>mastercoin-perps</code> &amp; <code>mastercoin-indexer</code> (<code>perps_checkpoint.rs</code>)</td></tr>
 <tr><td>Rust Issuer PoR (<code>MCPR1</code>)</td><td><code>mastercoin-issuer</code> (<code>proof_of_reserve.rs</code>)</td></tr>
@@ -175,7 +239,7 @@
           </div>
 <nav class="doc-pager" aria-label="Adjacent documents">
       <a class="doc-pager-link" href="/docs/peg-design.html"><span class="doc-pager-label">← Previous</span><span class="doc-pager-title">Pegged Currencies Design</span></a>
-      <a class="doc-pager-link doc-pager-next" href="/docs/issuer-quickstart.html"><span class="doc-pager-label">Next →</span><span class="doc-pager-title">Issuer Quickstart</span></a>
+      <a class="doc-pager-link doc-pager-next" href="/docs/bitvm-bridge.html"><span class="doc-pager-label">Next →</span><span class="doc-pager-title">BitVM Bridge Profile</span></a>
     </nav>
         </article>
 <aside class="doc-toc" aria-label="On this page"><p class="doc-toc-title">On this page</p><ul><li><a href="#1-bitcoin-core-standard-class-c-anydata-envelope">1. Bitcoin Core Standard Class C AnyData Envelope</a></li>
@@ -245,7 +309,7 @@
     </div>
   </footer>
   <script src="/updates/theme.js?v=20270102c"></script>
-  <script src="/ux.js?v=20270102c"></script>
-  <script src="/docs/docs.js?v=20270102c"></script>
+  <script src="/ux.js?v=20270102d"></script>
+  <script src="/docs/docs.js?v=20270102d"></script>
 </body>
 </html>

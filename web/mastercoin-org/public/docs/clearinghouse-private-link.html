@@ -1,0 +1,346 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Clearinghouse &amp; Private Linking — Mastercoin Docs</title>
+  <meta name="description" content="Zero-custodian cross-chain RFQ clearinghouse and encrypted private-link architecture." />
+  <meta name="theme-color" content="#005b99" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="referrer" content="no-referrer" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'" />
+  <script src="/theme-init.js"></script>
+  <link rel="canonical" href="https://mastercoin.org/docs/clearinghouse-private-link.html" />
+  <meta property="og:type" content="article" />
+  <meta property="og:site_name" content="Mastercoin" />
+  <meta property="og:title" content="Clearinghouse &amp; Private Linking — Mastercoin Docs" />
+  <meta property="og:description" content="Zero-custodian cross-chain RFQ clearinghouse and encrypted private-link architecture." />
+  <meta property="og:url" content="https://mastercoin.org/docs/clearinghouse-private-link.html" />
+  <meta property="og:image" content="https://mastercoin.org/og/docs.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Clearinghouse &amp; Private Linking — Mastercoin Docs" />
+  <meta name="twitter:description" content="Zero-custodian cross-chain RFQ clearinghouse and encrypted private-link architecture." />
+  <meta name="twitter:image" content="https://mastercoin.org/og/docs.png" />
+  <link rel="alternate" type="application/atom+xml" title="Mastercoin Updates" href="/updates/feed.xml" />
+  <link rel="apple-touch-icon" href="/logo-256.png" />
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="/styles.css?v=20270102c" />
+  <link rel="stylesheet" href="/docs/docs.css?v=20270102d" />
+</head>
+<body>
+<header class="nav-wrap">
+    <div class="container">
+      <nav class="nav" aria-label="Primary navigation">
+        <a class="brand" href="/">
+          <span class="brand-mark"><img src="/logo.svg" alt="Mastercoin emblem" width="32" height="32" /></span>
+          <span>Mastercoin</span>
+        </a>
+        <div class="nav-links">
+          <a href="/docs/" aria-current="page">Docs</a>
+          <a href="/updates/">Updates</a>
+          <a href="/download.html">Download</a>
+          <a href="/security.html">Security</a>
+          <a href="/contribute.html">Contribute</a>
+          <a href="https://signet.mastercoin.org/">Signet</a>
+        </div>
+        <div class="nav-actions">
+          <button type="button" class="icon-btn" id="btn-theme" aria-label="Switch color theme" title="Switch color theme">
+            <svg class="icon-sun" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4"></circle>
+              <path d="M12 2.5v2M12 19.5v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2.5 12h2M19.5 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+            </svg>
+            <svg class="icon-moon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true">
+              <path d="M15.2 3.2A8.8 8.8 0 1 0 20.8 15 7 7 0 0 1 15.2 3.2z"></path>
+            </svg>
+          </button>
+          <a class="btn btn-primary btn-wallet-nav" href="https://wallet.mastercoin.org/">Open Wallet</a>
+          <button type="button" class="icon-btn menu-toggle" id="btn-menu" aria-label="Toggle menu" aria-expanded="false" aria-controls="mobile-drawer">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+              <path d="M4 7h16M4 12h16M4 17h16"></path>
+            </svg>
+          </button>
+        </div>
+      </nav>
+    </div>
+    <div class="mobile-drawer" id="mobile-drawer">
+      <a href="/">Overview</a>
+      <a href="/docs/">Docs &amp; Specs</a>
+      <a href="/updates/">Updates</a>
+      <a href="/download.html">Download</a>
+      <a href="/security.html">Security &amp; PGP</a>
+      <a href="/integrate.html">Integrate</a>
+      <a href="/contribute.html">Contribute</a>
+      <a href="/contributors.html">Hall of Contributors</a>
+      <a href="/status.html">Live Status</a>
+      <span class="mobile-drawer-sep">Apps &amp; Live Networks</span>
+      <a href="https://wallet.mastercoin.org/">Web Wallet →</a>
+      <a href="https://faucet.mastercoin.org/">Signet Faucet →</a>
+      <a href="https://signet.mastercoin.org/">Signet Verifier →</a>
+      <a href="https://records-demo.mastercoin.org/">Record Vault Demo →</a>
+    </div>
+  </header>
+  <main id="top">
+    <div class="container doc-container">
+      <div class="doc-layout">
+<aside class="doc-sidebar" aria-label="All documentation"><p class="doc-toc-title">All Docs (27)</p><div class="doc-nav-group"><p class="doc-nav-cat">Protocol &amp; Consensus</p><ul><li><a href="/docs/mastercoin-spec.html">Mastercoin Protocol Specification</a></li>
+<li><a href="/docs/address-formats.html">Address Formats</a></li>
+<li><a href="/docs/unified-msc1.html">Unified msc1 Address Spec</a></li>
+<li><a href="/docs/fees.html">Fee Model &amp; Dust Physics</a></li>
+<li><a href="/docs/feature-gates.html">Feature Gate Inventory</a></li>
+<li><a href="/docs/whitepaper-audit.html">Whitepaper Audit</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Privacy &amp; Post-Quantum</p><ul><li><a href="/docs/privacy-foundation.html">Privacy Foundation</a></li>
+<li><a href="/docs/stark-private-transfer.html">Plonky3 STARK Private Transfers</a></li>
+<li><a href="/docs/qsb-adoption.html">Quantum-Safe Bitcoin (QSB) Adoption</a></li>
+<li><a href="/docs/pqsb-segwit.html">PQSB-SegWit Design</a></li>
+<li><a href="/docs/hash-only-crypto.html">Hash-Only Crypto Resilience</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Roadmap, Pegs &amp; Commerce</p><ul><li><a href="/docs/revival-roadmap.html">Revival Roadmap</a></li>
+<li><a href="/docs/commerce-primitives.html">Commerce Primitives</a></li>
+<li><a href="/docs/peg-design.html">Pegged Currencies Design</a></li>
+<li><a href="/docs/l1-anchor-spec.html">L1 Anchor Specification</a></li>
+<li><a href="/docs/bitvm-bridge.html">BitVM Bridge Profile</a></li>
+<li><a href="/docs/clearinghouse-private-link.html" aria-current="page">Clearinghouse &amp; Private Linking</a></li>
+<li><a href="/docs/cost-model.html">Transfer Cost Model</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Guides &amp; Security</p><ul><li><a href="/docs/issuer-quickstart.html">Issuer Quickstart</a></li>
+<li><a href="/docs/desktop-quantum-guide.html">Desktop, Privacy &amp; QSB Guide</a></li>
+<li><a href="/docs/explorer-integration.html">Explorer Integration Guide</a></li>
+<li><a href="/docs/operator-config.html">Operator Configuration Inventory</a></li>
+<li><a href="/docs/signet-pq-try-it.html">Try Post-Quantum Signet</a></li>
+<li><a href="/docs/verify-milestones.html">Verify Milestones</a></li>
+<li><a href="/docs/reproducible-build.html">Reproducible Builds (Guix)</a></li>
+<li><a href="/docs/security-review-checklist.html">Security Review Checklist</a></li>
+<li><a href="/docs/first-pr.html">Your First PR</a></li></ul></div></aside>
+        <article class="doc-article">
+          <nav class="doc-crumb" aria-label="Breadcrumb">
+            <a href="/">mastercoin.org</a><span>/</span><a href="/docs/">Docs</a><span>/</span><span>Roadmap, Pegs &amp; Commerce</span>
+          </nav>
+          <div class="doc-meta-bar">
+            <span><strong>Roadmap, Pegs &amp; Commerce</strong></span>
+            <span>~9 min read</span>
+            <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/CLEARINGHOUSE-AND-PRIVATE-LINK.md" target="_blank" rel="noopener">Source on GitHub →</a>
+          </div>
+<div class="doc-mobile-controls"><details class="doc-mobile-drawer doc-mobile-toc"><summary>On this page (14)</summary><div class="doc-mobile-panel"><ul><li><a href="#1-real-world-use-cases">1. Real-World Use Cases</a></li>
+<li><a href="#2-end-to-end-architecture">2. End-to-End Architecture</a></li>
+<li><a href="#3-supported-settlement-rails-mechanisms">3. Supported Settlement Rails &amp; Mechanisms</a></li>
+<li><a href="#4-private-linking-specification-mastercoinlink-pr-788">4. Private Linking Specification (mastercoin://link — PR #788)</a></li>
+<li><a href="#41-self-authenticating-connect-uri-format" class="doc-toc-h3">4.1 Self-Authenticating Connect URI Format</a></li>
+<li><a href="#42-cryptographic-network-privacy-invariants" class="doc-toc-h3">4.2 Cryptographic &amp; Network Privacy Invariants</a></li>
+<li><a href="#5-operator-user-cli-quickstart">5. Operator &amp; User CLI Quickstart</a></li>
+<li><a href="#51-verify-tor-stream-isolation-fail-closed-onion-blocking-on-main" class="doc-toc-h3">5.1 Verify Tor Stream Isolation &amp; Fail-Closed .onion Blocking (on main)</a></li>
+<li><a href="#52-link-any-local-mastercoin-daemon-privately-over-tor-e2ee-pr-788" class="doc-toc-h3">5.2 Link Any Local Mastercoin Daemon Privately Over Tor + E2EE (PR #788)</a></li>
+<li><a href="#53-crash-recovery-timeout-refunds-on-main" class="doc-toc-h3">5.3 Crash Recovery &amp; Timeout Refunds (on main)</a></li>
+<li><a href="#6-verified-live-public-testnet-proofs">6. Verified Live Public Testnet Proofs</a></li>
+<li><a href="#61-public-ethereum-sepolia-public-monero-stagenet-25-dec-2026-pr-780-issue-779" class="doc-toc-h3">6.1 Public Ethereum Sepolia ↔ Public Monero Stagenet (25 Dec 2026 — PR #780 / Issue #779)</a></li>
+<li><a href="#62-public-bitcoin-signet-regtest-public-monero-stagenet-1319-dec-2026-pr-232-issue-30" class="doc-toc-h3">6.2 Public Bitcoin Signet &amp; Regtest ↔ Public Monero Stagenet (13–19 Dec 2026 — PR #232 / Issue #30)</a></li>
+<li><a href="#7-related-documentation">7. Related Documentation</a></li></ul></div></details><details class="doc-mobile-drawer doc-mobile-browse"><summary>Browse all 27 docs</summary><div class="doc-mobile-panel"><div class="doc-nav-group"><p class="doc-nav-cat">Protocol &amp; Consensus</p><ul><li><a href="/docs/mastercoin-spec.html">Mastercoin Protocol Specification</a></li>
+<li><a href="/docs/address-formats.html">Address Formats</a></li>
+<li><a href="/docs/unified-msc1.html">Unified msc1 Address Spec</a></li>
+<li><a href="/docs/fees.html">Fee Model &amp; Dust Physics</a></li>
+<li><a href="/docs/feature-gates.html">Feature Gate Inventory</a></li>
+<li><a href="/docs/whitepaper-audit.html">Whitepaper Audit</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Privacy &amp; Post-Quantum</p><ul><li><a href="/docs/privacy-foundation.html">Privacy Foundation</a></li>
+<li><a href="/docs/stark-private-transfer.html">Plonky3 STARK Private Transfers</a></li>
+<li><a href="/docs/qsb-adoption.html">Quantum-Safe Bitcoin (QSB) Adoption</a></li>
+<li><a href="/docs/pqsb-segwit.html">PQSB-SegWit Design</a></li>
+<li><a href="/docs/hash-only-crypto.html">Hash-Only Crypto Resilience</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Roadmap, Pegs &amp; Commerce</p><ul><li><a href="/docs/revival-roadmap.html">Revival Roadmap</a></li>
+<li><a href="/docs/commerce-primitives.html">Commerce Primitives</a></li>
+<li><a href="/docs/peg-design.html">Pegged Currencies Design</a></li>
+<li><a href="/docs/l1-anchor-spec.html">L1 Anchor Specification</a></li>
+<li><a href="/docs/bitvm-bridge.html">BitVM Bridge Profile</a></li>
+<li><a href="/docs/clearinghouse-private-link.html" aria-current="page">Clearinghouse &amp; Private Linking</a></li>
+<li><a href="/docs/cost-model.html">Transfer Cost Model</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Guides &amp; Security</p><ul><li><a href="/docs/issuer-quickstart.html">Issuer Quickstart</a></li>
+<li><a href="/docs/desktop-quantum-guide.html">Desktop, Privacy &amp; QSB Guide</a></li>
+<li><a href="/docs/explorer-integration.html">Explorer Integration Guide</a></li>
+<li><a href="/docs/operator-config.html">Operator Configuration Inventory</a></li>
+<li><a href="/docs/signet-pq-try-it.html">Try Post-Quantum Signet</a></li>
+<li><a href="/docs/verify-milestones.html">Verify Milestones</a></li>
+<li><a href="/docs/reproducible-build.html">Reproducible Builds (Guix)</a></li>
+<li><a href="/docs/security-review-checklist.html">Security Review Checklist</a></li>
+<li><a href="/docs/first-pr.html">Your First PR</a></li></ul></div></div></details></div>
+          <div class="doc-body">
+<h1 id="zero-custodian-cross-chain-clearinghouse-private-linking-mastercoin-swap">Zero-Custodian Cross-Chain Clearinghouse &amp; Private Linking (<code>mastercoin-swap</code>)</h1>
+<blockquote><p>[!WARNING]<br /><strong>EXPERIMENTAL &amp; UNAUDITED SOFTWARE — TESTERS WANTED!</strong><br />All cross-chain atomic swap modules (<code>BTC ↔ XMR</code>, <code>EVM / Arbitrum USDT</code>, <code>Solana</code>, <code>Lightning</code>, <code>LTC</code>, <code>DOGE/BCH/DASH</code>, <code>Omni L1</code>, and <code>Shielded</code>) and <code>MastercoinXmrEvmSwap.sol</code> are <strong>experimental</strong> and have <strong>NOT</strong> undergone an independent external cryptographic or Solidity audit yet.<br />- <strong>Test on testnets first</strong> (Bitcoin Signet ↔ Monero Stagenet, Arbitrum Sepolia, Solana Devnet) and <strong>never risk mainnet funds you cannot afford to lose</strong>.<br />- <strong>Help us harden this:</strong> if you run a testnet swap, crash-recovery rehearsal, or security review, please share logs, edge cases, or bug reports at <a href="https://github.com/mastercoin-MSC/mastercoin-core/issues" target="_blank" rel="noopener">mastercoin-MSC/mastercoin-core/issues</a>.</p></blockquote>
+<blockquote><p><strong>Implementation status (26 Dec 2026 — honest <code>main</code> vs. open PR boundary):</strong><br />- <strong>Merged on <code>main</code>:</strong> <code>mastercoin-swap</code> core (<code>dleq.rs</code> 128-round <code>secp256k1 ↔ ed25519</code> DLEQ, <code>secp340.rs</code>, <code>taproot_leg.rs</code>, <code>omni_leg.rs</code>, <code>omni_p2sh_leg.rs</code>, <code>shielded_leg.rs</code>, <code>monero_leg.rs</code>, <code>utxo_leg.rs</code> Litecoin P2TR, <code>btc_rpc.rs</code>, <code>journal.rs</code> atomic <code>0600</code> persistence, <code>live.rs</code>, <code>daemon.rs</code>, <code>watchtower.rs</code>, <code>easy_exchange.rs</code>), <code>contracts/evm/MastercoinXmrEvmSwap.sol</code>, plus all Issue <a href="https://github.com/mastercoin-MSC/mastercoin-core/issues/779" target="_blank" rel="noopener">#779</a> multichain PRs:<br />  - <strong>PR <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/780" target="_blank" rel="noopener">#780</a></strong> (merged) — <code>EvmAdapter</code> Slice 3 (zero-dep RLP, EIP-1559 ECDSA signer, Solidity ABI, JSON-RPC; <strong>live-proven on Public Ethereum Sepolia ↔ Public Monero Stagenet</strong>).<br />  - <strong>PR <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/781" target="_blank" rel="noopener">#781</a></strong> (merged) — <code>SolanaAdapter</code> (<code>SOL</code> + SPL <code>USDC</code>/<code>USDT</code>, native same-curve Ed25519 fixed-<code>R</code> reveal).<br />  - <strong>PR <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/782" target="_blank" rel="noopener">#782</a></strong> (merged) — <code>LightningSwapLeg</code> (zero-dep BOLT-11 parser/builder + LND/CLN hold-invoice submarine swaps).<br />  - <strong>PR <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/783" target="_blank" rel="noopener">#783</a></strong> (merged) — <code>LegacyUtxoHtlcLeg</code> (<code>DOGE</code>, <code>BCH</code>, <code>DASH</code>; <code>ZEC-t</code> intentionally fails closed pending ZIP-244 sighash).<br />  - <strong>PR <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/786" target="_blank" rel="noopener">#786</a></strong> (merged) — Zero-Custodian Cross-Chain Clearinghouse &amp; Decentralized RFQ Engine (<code>src/clearinghouse.rs</code>, BIP-340 signed quotes, 1-hop &amp; 2-hop privacy routing, HTTP/Tor server).<br />  - <strong>PR <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/788" target="_blank" rel="noopener">#788</a></strong> (merged) — Fail-Closed Private Linking (<code>src/private_link.rs</code>, <code>PrivacyTransportPolicy</code>, <code>mastercoin://link?...</code> URI, RFC 8439 ChaCha20-Poly1305 + ephemeral <code>secp256k1</code> ECDH + fixed-bucket padding, encrypted loopback HTTP reverse-tunnel, and 4 CLI commands).<br />- <strong>Open, CI-green PRs awaiting review/merge:</strong><br />  - <strong>PR <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/873" target="_blank" rel="noopener">#873</a></strong> — Crypto/leg/RPC/journal security audit hardening (incl. symmetric taker rogue-key collapse guard).<br />  - <strong>PR <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/879" target="_blank" rel="noopener">#879</a></strong> — Live <code>BTC ↔ XMR</code> daemon/CLI execution (<code>POST /swap/fund_btc</code>, <code>POST /swap/claim_presig</code>, <code>quote</code>, <code>watchtower</code>) and Desktop live swap bridge.<br />  - <strong>PR <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/885" target="_blank" rel="noopener">#885</a></strong> — Direct 1-hop same-curve <code>BTC Taproot ↔ Arbitrum USDT</code> engine, USDT-safe zero-reset <code>approve</code>, L2 gas pricing, and escrow bytecode pin.<br />  - <strong>PR <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/810" target="_blank" rel="noopener">#810</a></strong> &amp; draft <strong>PR <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/762" target="_blank" rel="noopener">#762</a></strong> — Mainnet Omni P2SH-CLTV &amp; live Omni/MSC ↔ XMR driver.<br /><br />All code across <code>rust/crates/mastercoin-swap/</code> is <strong>100% <code>std</code>-only Rust with zero external <code>crates.io</code> dependencies</strong> and <strong>zero <code>src/</code> L1 consensus changes</strong>. Nothing activates on mainnet without independent human security review and maintainer sign-off.</p></blockquote>
+<hr />
+<h2 id="1-real-world-use-cases">1. Real-World Use Cases <a class="doc-h-anchor" href="#1-real-world-use-cases" aria-label="Permalink to 1. Real-World Use Cases">#</a></h2>
+<p>Mastercoin v2 separates <strong>canonical L1 settlement</strong> (Bitcoin + Mastercoin properties) from <strong>trustless cross-chain clearing and private transport</strong>:</p>
+<ol><li><strong>Zero-Custodian Cross-Chain Clearinghouse (No CEX, No Bridge Multisig):</strong> Swap directly between Bitcoin, Mastercoin L1 properties (<code>MSC</code>, <code>USDT</code>, Smart Properties), Mastercoin Shielded assets (<code>sBTC</code>, <code>sMSC</code>, <code>sUSDT</code>), Monero (<code>XMR</code>), EVM chains (Ethereum, Arbitrum, Base, Optimism, Polygon <code>ETH</code>/<code>USDT</code>/<code>USDC</code>/<code>DAI</code>/<code>WBTC</code>), Solana (<code>SOL</code>, SPL <code>USDC</code>/<code>USDT</code>), Bitcoin Lightning (<code>LN-BTC</code>), and legacy UTXO chains (<code>DOGE</code>, <code>BCH</code>, <code>DASH</code>, <code>ZEC-t</code>) — with zero custodians, zero wrapped bridge honeypots, and zero protocol fees.</li><li><strong>Privacy-Preserving 2-Hop Settlement (<code>Chain A → XMR / Shielded Mastercoin → Chain B</code>):</strong> Route value across chains through a privacy hub (<code>XMR</code> or Mastercoin Shielded) using strictly staggered timelocks so on-chain graphs on Chain A and Chain B are cryptographically unlinked while every hop remains atomic.</li><li><strong>Fail-Closed Private Protocol Linking (<code>mastercoin://link?...</code>):</strong> Link wallets, dApps, desktop clients, merchant systems, or AI agents into any Mastercoin daemon (<code>ClearinghouseServer</code>, <code>MakerSwapServer</code>, or Shielded Pool) with <strong>zero clearnet IP/DNS leaks</strong>, pinned <code>secp256k1</code> server identity keys (preventing MITM/phishing), ephemeral ECDH + ChaCha20-Poly1305 AEAD, and fixed-bucket traffic padding (<code>512 B</code> .. <code>128 KiB</code>).</li><li><strong>Sovereign Liquidity Provision Behind Tor:</strong> Anyone running a node at home can expose a Maker or Clearinghouse behind a Tor v3 <code>.onion</code> hidden service using <code>private-link-serve</code> — no public IP address, no clearnet DNS, no KYC, and no central coordinator.</li></ol>
+<hr />
+<h2 id="2-end-to-end-architecture">2. End-to-End Architecture <a class="doc-h-anchor" href="#2-end-to-end-architecture" aria-label="Permalink to 2. End-to-End Architecture">#</a></h2>
+<div class="doc-code-wrap"><div class="doc-code-lang">mermaid</div><pre><code>flowchart LR
+    Client[&quot;Wallet / CLI / Agent\n(PrivateLinkClient)&quot;]
+    Tor[&quot;Tor SOCKS5 Proxy\n(ATYP=0x03, Zero OS DNS)\nTorStrict Fail-Closed&quot;]
+    PL[&quot;PrivateLinkServer\n(Ephemeral secp256k1 ECDH +\nRFC 8439 ChaCha20-Poly1305 +\nFixed-Bucket Padding +\nPost-AEAD Replay Cache)&quot;]
+    CH[&quot;Local Loopback Daemon\n127.0.0.1 Only (SSRF Guard)\nClearinghouse / Maker / Shielded&quot;]
+    L1[&quot;Bitcoin / Mastercoin L1\n&amp; Shielded Pool&quot;]
+    XMR[&quot;Monero (XMR)\n2-of-2 Stealth Hub&quot;]
+    Chains[&quot;External Rails\nEVM / Solana / LN /\nDOGE / BCH / DASH / ZEC-t&quot;]
+
+    Client --&gt;|&quot;mastercoin://link?...\n(Pinned pk + SHA-256 cs)&quot;| Tor
+    Tor --&gt;|&quot;Encrypted Padded\nPOST /private/rpc&quot;| PL
+    PL --&gt;|&quot;LoopbackOnly\nHTTP Tunnel&quot;| CH
+    CH --&gt; L1
+    CH --&gt; XMR
+    CH --&gt; Chains</code></pre></div>
+<hr />
+<h2 id="3-supported-settlement-rails-mechanisms">3. Supported Settlement Rails &amp; Mechanisms <a class="doc-h-anchor" href="#3-supported-settlement-rails-mechanisms" aria-label="Permalink to 3. Supported Settlement Rails &amp; Mechanisms">#</a></h2>
+<div class="table-scroll"><table><thead><tr><th>Rail / Ecosystem</th><th>Module</th><th>Settlement Primitive</th><th>Status (25 Dec 2026)</th></tr></thead><tbody><tr><td><strong>Bitcoin L1 (<code>BTC</code>)</strong></td><td><code>taproot_leg.rs</code>, <code>live.rs</code></td><td>BIP-340 Schnorr adaptor + BIP-341 Taproot + BIP-68 CSV dual-key refund</td><td><strong>Merged on <code>main</code></strong> (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/232" target="_blank" rel="noopener">#232</a>, <a href="https://github.com/mastercoin-MSC/mastercoin-core/issues/30" target="_blank" rel="noopener">#30</a> closed; Signet ↔ Stagenet proven)</td></tr>
+<tr><td><strong>Mastercoin / Omni L1 (<code>MSC</code>, <code>USDT</code>, <code>#N</code>)</strong></td><td><code>omni_leg.rs</code>, <code>omni_p2sh_leg.rs</code></td><td>Class C Omni funding + Taproot/P2SH-CLTV atomic settlement</td><td><strong>Merged on <code>main</code></strong> (Track B live driver in draft <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/762" target="_blank" rel="noopener">#762</a>)</td></tr>
+<tr><td><strong>Mastercoin Shielded (<code>sBTC</code>, <code>sMSC</code>, <code>sUSDT</code>, <code>#N</code>)</strong></td><td><code>shielded_leg.rs</code></td><td>Cross-curve shielded lock + 2-party in-pool Shielded DEX</td><td><strong>Merged on <code>main</code></strong> (signet/prototype pool)</td></tr>
+<tr><td><strong>Monero (<code>XMR</code>)</strong></td><td><code>monero_leg.rs</code>, <code>dleq.rs</code></td><td>2-of-2 additive Ed25519 stealth lock + 128-round <code>secp256k1 ↔ ed25519</code> DLEQ + <code>monero-wallet-rpc</code> sweep</td><td><strong>Merged on <code>main</code></strong> (Stagenet live-proven with Signet &amp; Sepolia)</td></tr>
+<tr><td><strong>EVM (<code>ETH</code>, Arbitrum, Base, OP, Polygon <code>ETH</code>/<code>ERC-20</code>)</strong></td><td><code>adapter/evm.rs</code>, <code>MastercoinXmrEvmSwap.sol</code></td><td><code>ecrecover(0, 27, GX, mulmod(s, GX, N))</code> (~3,000 gas) + <code>(t0, t1)</code> dual timelocks + zero-dep RLP/EIP-1559/ABI</td><td><strong>Merged on <code>main</code></strong> (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/753" target="_blank" rel="noopener">#753</a>, <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/780" target="_blank" rel="noopener">#780</a> Sepolia ↔ Stagenet proven); direct 1-hop BTC ↔ Arb USDT in <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/885" target="_blank" rel="noopener">#885</a> (experimental, unaudited)</td></tr>
+<tr><td><strong>Solana (<code>SOL</code>, SPL <code>USDC</code>/<code>USDT</code>)</strong></td><td><code>adapter/solana.rs</code></td><td>Native same-curve Ed25519 <code>Ed25519SigVerify</code> fixed-<code>R = G</code> reveal + <code>(t0, t1)</code> PDA escrow</td><td><strong>Merged on <code>main</code></strong> (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/781" target="_blank" rel="noopener">#781</a>; experimental, needs audited program deployment)</td></tr>
+<tr><td><strong>Bitcoin Lightning (<code>LN-BTC</code>)</strong></td><td><code>lightning_leg.rs</code></td><td>Zero-dep BOLT-11 parser/builder + LND/CLN hold-invoice submarine swaps</td><td><strong>Merged on <code>main</code></strong> (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/782" target="_blank" rel="noopener">#782</a>; experimental, testnet rehearsal wanted)</td></tr>
+<tr><td><strong>Legacy UTXO (<code>DOGE</code>, <code>BCH</code>, <code>DASH</code>, <code>ZEC-t</code>)</strong></td><td><code>legacy_utxo_leg.rs</code></td><td>Chain-parameterized P2SH SHA-256 HTLC + CLTV timeout refund (<code>ZEC-t</code> fails closed pending ZIP-244)</td><td><strong>Merged on <code>main</code></strong> (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/783" target="_blank" rel="noopener">#783</a>; experimental, testnet rehearsal wanted)</td></tr>
+<tr><td><strong>Clearinghouse RFQ &amp; 2-Hop Router</strong></td><td><code>clearinghouse.rs</code></td><td>BIP-340 signed quotes, multi-rail orderbook, 1-hop &amp; 2-hop privacy routing, HTTP/Tor server</td><td><strong>Merged on <code>main</code></strong> (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/786" target="_blank" rel="noopener">#786</a>; experimental)</td></tr>
+<tr><td><strong>Private Linking (<code>mastercoin://link</code>)</strong></td><td><code>private_link.rs</code>, <code>mastercoin-swap</code> CLI</td><td>Fail-closed Tor (<code>TorStrict</code>), pinned <code>pk</code> + checksum URI, RFC 8439 ChaCha20-Poly1305 E2EE, fixed-bucket padding, loopback HTTP tunnel</td><td><strong>Merged on <code>main</code></strong> (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/788" target="_blank" rel="noopener">#788</a>; experimental)</td></tr></tbody></table></div>
+<hr />
+<h2 id="4-private-linking-specification-mastercoinlink-pr-788">4. Private Linking Specification (<code>mastercoin://link</code> — PR #788) <a class="doc-h-anchor" href="#4-private-linking-specification-mastercoinlink-pr-788" aria-label="Permalink to 4. Private Linking Specification (mastercoin://link — PR #788)">#</a></h2>
+<h3 id="41-self-authenticating-connect-uri-format">4.1 Self-Authenticating Connect URI Format <a class="doc-h-anchor" href="#41-self-authenticating-connect-uri-format" aria-label="Permalink to 4.1 Self-Authenticating Connect URI Format">#</a></h3>
+<div class="doc-code-wrap"><div class="doc-code-lang">text</div><pre><code>mastercoin://link?ep=&lt;host:port&gt;&amp;pk=&lt;64-hex-xonly-secp256k1&gt;&amp;net=&lt;mainnet|signet|regtest&gt;&amp;caps=&lt;csv&gt;&amp;mode=&lt;tor-strict|loopback-only&gt;&amp;cs=&lt;8-hex-sha256&gt;</code></pre></div>
+<ul><li><strong><code>ep</code></strong>: Peer endpoint (<code>&lt;56-char-v3-base32&gt;.onion:&lt;port&gt;</code> for <code>tor-strict</code>, or <code>127.0.0.1:&lt;port&gt;</code> / <code>[::1]:&lt;port&gt;</code> for <code>loopback-only</code>).</li><li><strong><code>pk</code></strong>: Server's pinned 32-byte BIP-340 x-only <code>secp256k1</code> identity public key (normalized to even Y). Prevents MITM, fake-peer substitution, and DNS spoofing.</li><li><strong><code>net</code></strong>: Network domain (<code>mainnet</code>, <code>signet</code>, or <code>regtest</code>), bound directly into session key derivation and AEAD AAD so cross-network replay is impossible.</li><li><strong><code>caps</code></strong>: Comma-separated advertised capabilities (e.g. <code>clearinghouse,swap,private-transfer</code>).</li><li><strong><code>mode</code></strong>: Strictly cross-validated against <code>ep</code> — a <code>tor-strict</code> URI pointing to a clearnet IP or hostname is rejected at parse time.</li><li><strong><code>cs</code></strong>: 4-byte domain-separated checksum <code>SHA256(&quot;Mastercoin:PrivateLinkURI:v1:&quot; || ep || 0x00 || pk || 0x00 || net || 0x00 || caps || 0x00 || mode)[0..4]</code>.</li></ul>
+<h3 id="42-cryptographic-network-privacy-invariants">4.2 Cryptographic &amp; Network Privacy Invariants <a class="doc-h-anchor" href="#42-cryptographic-network-privacy-invariants" aria-label="Permalink to 4.2 Cryptographic &amp; Network Privacy Invariants">#</a></h3>
+<ol><li><strong>Fail-Closed <code>PrivacyTransportPolicy</code></strong>: - <code>TorStrict</code>: permits <strong>only</strong> validated 56-character Tor v3 <code>.onion</code> targets via SOCKS5 <code>ATYP = 0x03</code> (zero local OS DNS resolution). Refuses clearnet IPs, clearnet hostnames, v2 <code>.onion</code>, and unapproved loopback targets. - <code>TorAllTraffic</code>: routes every remote target through SOCKS5 (never direct TCP). - <code>LoopbackOnly</code>: refuses all non-loopback targets (used for local daemons and enforced on <code>PrivateLinkServer</code>'s upstream HTTP tunnel to prevent SSRF/open-proxy abuse).</li><li><strong>RFC 8439 ChaCha20-Poly1305 AEAD + Ephemeral <code>secp256k1</code> ECDH</strong>: - Verified against the official <strong>RFC 8439 Section 2.8.2 Known-Answer Test Vector</strong> with constant-time 16-byte MAC comparison. - Fresh ephemeral <code>secp256k1</code> keypair + 12-byte random nonce per request; separate domain-separated <code>req_key</code> and <code>resp_key</code>; response nonce is <code>req_nonce ^ 0xff</code>. - All temporary keys, shared secrets, and padded plaintext buffers are scrubbed using volatile writes + <code>SeqCst</code> compiler fence.</li><li><strong>Fixed-Bucket Traffic Padding</strong>: - Every plaintext request and response is length-prefixed and padded to a fixed power-of-two bucket (<code>512 B</code>, <code>4 KiB</code>, <code>16 KiB</code>, <code>64 KiB</code>, or <code>128 KiB</code>), hiding operation types and payload sizes from passive traffic analysis.</li><li><strong>Post-AEAD Bounded Replay Cache</strong>: - <code>SHA256(eph_pub_33 || nonce_12)</code> is inserted into a bounded FIFO replay cache (<code>4,096</code> entries) <strong>only after</strong> AEAD decryption succeeds — blocking both envelope replay (<code>409 Conflict</code>) and unauthenticated cache-eviction DoS.</li></ol>
+<hr />
+<h2 id="5-operator-user-cli-quickstart">5. Operator &amp; User CLI Quickstart <a class="doc-h-anchor" href="#5-operator-user-cli-quickstart" aria-label="Permalink to 5. Operator &amp; User CLI Quickstart">#</a></h2>
+<p>Build <code>mastercoin-swap</code> offline (zero external dependencies):</p>
+<div class="doc-code-wrap"><div class="doc-code-lang">sh</div><pre><code>cargo build --release -p mastercoin-swap --manifest-path rust/Cargo.toml</code></pre></div>
+<h3 id="51-verify-tor-stream-isolation-fail-closed-onion-blocking-on-main">5.1 Verify Tor Stream Isolation &amp; Fail-Closed <code>.onion</code> Blocking (on <code>main</code>) <a class="doc-h-anchor" href="#51-verify-tor-stream-isolation-fail-closed-onion-blocking-on-main" aria-label="Permalink to 5.1 Verify Tor Stream Isolation &amp; Fail-Closed .onion Blocking (on main)">#</a></h3>
+<div class="doc-code-wrap"><div class="doc-code-lang">sh</div><pre><code>./rust/target/release/mastercoin-swap privacy-check --socks5 127.0.0.1:9050</code></pre></div>
+<h3 id="52-link-any-local-mastercoin-daemon-privately-over-tor-e2ee-pr-788">5.2 Link Any Local Mastercoin Daemon Privately Over Tor + E2EE (PR #788) <a class="doc-h-anchor" href="#52-link-any-local-mastercoin-daemon-privately-over-tor-e2ee-pr-788" aria-label="Permalink to 5.2 Link Any Local Mastercoin Daemon Privately Over Tor + E2EE (PR #788)">#</a></h3>
+<ol><li><strong>Start your local Mastercoin daemon strictly on loopback</strong> (e.g. <code>maker-serve</code>, <code>ClearinghouseServer</code>, or Shielded Pool on <code>127.0.0.1:18800</code>):</li></ol>
+<div class="doc-code-wrap"><div class="doc-code-lang">sh</div><pre><code>./rust/target/release/mastercoin-swap maker-serve \
+  --bind 127.0.0.1:18800 \
+  --network signet --xmr-network stagenet \
+  --btc-sats 100000 --xmr-piconero 500000000000 \
+  --journal-dir ~/.mastercoin-swap/journal</code></pre></div>
+<ol><li><strong>Wrap it behind <code>private-link-serve</code></strong> (expose <code>127.0.0.1:18900</code> via your Tor Hidden Service <code>HiddenServicePort 18900 127.0.0.1:18900</code>):</li></ol>
+<div class="doc-code-wrap"><div class="doc-code-lang">sh</div><pre><code>./rust/target/release/mastercoin-swap private-link-serve \
+  --bind 127.0.0.1:18900 \
+  --upstream-http 127.0.0.1:18800 \
+  --key-file ~/.mastercoin-swap/private_link.key \
+  --advertised-endpoint &quot;&lt;56-char-v3-onion&gt;.onion:18900&quot; \
+  --network signet \
+  --caps clearinghouse,swap,private-transfer \
+  --mode tor-strict</code></pre></div>
+<p>This prints your self-authenticating <code>mastercoin://link?...</code> URI and persists the peer key with <code>0600</code> permissions.</p>
+<ol><li><strong>Verify a peer's link URI before connecting</strong>:</li></ol>
+<div class="doc-code-wrap"><div class="doc-code-lang">sh</div><pre><code>./rust/target/release/mastercoin-swap private-link-verify \
+  --uri &quot;mastercoin://link?ep=...&amp;pk=...&amp;net=signet&amp;caps=...&amp;mode=tor-strict&amp;cs=...&quot; \
+  --socks5 127.0.0.1:9050</code></pre></div>
+<ol><li><strong>Send an encrypted, padded, peer-pinned request over Tor</strong>:</li></ol>
+<div class="doc-code-wrap"><div class="doc-code-lang">sh</div><pre><code>./rust/target/release/mastercoin-swap private-link-call \
+  --uri &quot;mastercoin://link?ep=...&amp;pk=...&amp;net=signet&amp;caps=...&amp;mode=tor-strict&amp;cs=...&quot; \
+  --socks5 127.0.0.1:9050 \
+  --method GET \
+  --path /swap/quote</code></pre></div>
+<h3 id="53-crash-recovery-timeout-refunds-on-main">5.3 Crash Recovery &amp; Timeout Refunds (on <code>main</code>) <a class="doc-h-anchor" href="#53-crash-recovery-timeout-refunds-on-main" aria-label="Permalink to 5.3 Crash Recovery &amp; Timeout Refunds (on main)">#</a></h3>
+<div class="doc-code-wrap"><div class="doc-code-lang">sh</div><pre><code># Inspect all persisted swaps and phases
+./rust/target/release/mastercoin-swap list-swaps --journal-dir ~/.mastercoin-swap/journal
+
+# Resume after restart (extracts adaptor secret from confirmed Taproot claim &amp; sweeps XMR)
+./rust/target/release/mastercoin-swap resume \
+  --journal-dir ~/.mastercoin-swap/journal \
+  --swap-id &lt;64-hex-swap-id&gt; \
+  --btc-rpc 127.0.0.1:38332 --btc-auth user:pass \
+  --xmr-rpc 127.0.0.1:38083 --socks5 127.0.0.1:9050
+
+# Execute BIP-68 CSV timeout refund if counterparty aborts
+./rust/target/release/mastercoin-swap refund \
+  --journal-dir ~/.mastercoin-swap/journal \
+  --swap-id &lt;64-hex-swap-id&gt; \
+  --btc-rpc 127.0.0.1:38332 --btc-auth user:pass</code></pre></div>
+<hr />
+<h2 id="6-verified-live-public-testnet-proofs">6. Verified Live Public Testnet Proofs <a class="doc-h-anchor" href="#6-verified-live-public-testnet-proofs" aria-label="Permalink to 6. Verified Live Public Testnet Proofs">#</a></h2>
+<h3 id="61-public-ethereum-sepolia-public-monero-stagenet-25-dec-2026-pr-780-issue-779">6.1 Public Ethereum Sepolia ↔ Public Monero Stagenet (25 Dec 2026 — PR #780 / Issue #779) <a class="doc-h-anchor" href="#61-public-ethereum-sepolia-public-monero-stagenet-25-dec-2026-pr-780-issue-779" aria-label="Permalink to 6.1 Public Ethereum Sepolia ↔ Public Monero Stagenet (25 Dec 2026 — PR #780 / Issue #779)">#</a></h3>
+<p>Executed end-to-end with the zero-dependency Rust <code>EvmAdapter</code> against the live immutable <code>MastercoinXmrEvmSwap.sol</code> contract deployed on Ethereum Sepolia (<code>chain_id = 11155111</code>) and <code>monerod 0.18.5.5</code> + <code>monero-wallet-rpc</code> on Monero Stagenet:</p>
+<ul><li><strong>Contract</strong>: <a href="https://sepolia.etherscan.io/address/0xA97e902FC5152d40dA7d8d019A6c68fB7B120eD0" target="_blank" rel="noopener">undefined</a> (deploy tx <a href="https://sepolia.etherscan.io/tx/0xc809bb895b2d06c6ee0af8245e6fcbb13d72d2868a7b66b8af9da35ee690dc0f" target="_blank" rel="noopener">undefined</a>)</li><li><strong>Swap 1 — Happy-Path Claim &amp; XMR Sweep</strong> (<code>swapId = 0xd5c3e45bcf4ea53a4fbf57d6a98b39725ba35cad9efa9f29eb7d88d9c66c412c</code>):</li><li>Sepolia <code>lock()</code> (<code>0.005 ETH</code>, finalized at PoS <code>safe</code> block <code>12,408,112</code>): <a href="https://sepolia.etherscan.io/tx/0x739d3865261572f11444b8cab2dd2b9921cfcd9925cf35040fe68080fe7d8dcf" target="_blank" rel="noopener">undefined</a></li><li>Monero Stagenet 2-of-2 lock (<code>0.005 XMR</code>): <a href="https://stagenet.xmrchain.net/tx/5f06ad035fe143292a6923bc7b9f2602ece97d14b2382cf3c73510b5513ee604" target="_blank" rel="noopener">undefined</a></li><li>Sepolia <code>setReady()</code>: <a href="https://sepolia.etherscan.io/tx/0xcc80c3833e12c5af383e70cc0383af313b0c62b11d58e4ea1a190b5d73b4e03c" target="_blank" rel="noopener">undefined</a></li><li>Sepolia <code>claim(s_b)</code> (real EVM <code>ecrecover</code> precompile <code>0x01</code>): <a href="https://sepolia.etherscan.io/tx/0xef654474d6c58a9b2e00e438f1d8cee59c2ec9927b7d79da1538b9fe833c9870" target="_blank" rel="noopener">undefined</a></li><li>Monero Stagenet sweep (via O(1) <code>revealedSecret(swapId)</code> → <code>(s_a + s_b) mod L_ed</code> → 10-block unlock → <code>sweep_all</code>): <a href="https://stagenet.xmrchain.net/tx/775321a04819bbacb9efd214a19eb684516f64051e3386542705c01e965ae0aa" target="_blank" rel="noopener">undefined</a></li><li><strong>Swap 2 — Early-Abort Refund Path</strong> (<code>swapId = 0xa50666f002157272f5bc5bf9e1aada169fe44308c01d2ac849e292a4defbf2cd</code>):</li><li>Sepolia <code>lock()</code> (<code>0.002 ETH</code>): <a href="https://sepolia.etherscan.io/tx/0x703fe7716ac9400619dc290483c0542235df2fc17a5f9dce520ff9fbd234635b" target="_blank" rel="noopener">undefined</a></li><li>Sepolia <code>refund(s_a)</code> (<code>ecrecover</code> precompile <code>0x01</code> + verified O(1) <code>revealedSecret</code> recovery of <code>s_a</code>): <a href="https://sepolia.etherscan.io/tx/0x4a85668860e0af47474cd5f394ffa790a41f176b38428a43345251bd0b180819" target="_blank" rel="noopener">undefined</a></li></ul>
+<h3 id="62-public-bitcoin-signet-regtest-public-monero-stagenet-1319-dec-2026-pr-232-issue-30">6.2 Public Bitcoin Signet &amp; Regtest ↔ Public Monero Stagenet (13–19 Dec 2026 — PR #232 / Issue #30) <a class="doc-h-anchor" href="#62-public-bitcoin-signet-regtest-public-monero-stagenet-1319-dec-2026-pr-232-issue-30" aria-label="Permalink to 6.2 Public Bitcoin Signet &amp; Regtest ↔ Public Monero Stagenet (13–19 Dec 2026 — PR #232 / Issue #30)">#</a></h3>
+<ul><li><strong>Bitcoin Regtest ↔ Monero Stagenet (PR #232, merged on <code>main</code>)</strong>:</li><li>Monero Stagenet lock: <a href="https://stagenet.xmrchain.net/tx/0e24d5e8ed2cb7e5f3954cd0be999431570504369de47dc3ea6b223c40e220d0" target="_blank" rel="noopener">undefined</a></li><li>Monero Stagenet witness-extracted sweep: <a href="https://stagenet.xmrchain.net/tx/f874488cfd728b4469e31943b8fa0b4c6843144e84d8f7df968c1e54375eb8e0" target="_blank" rel="noopener">undefined</a></li><li><strong>Public Bitcoin Signet ↔ Monero Stagenet (Issue #30 closed)</strong>:</li><li>Signet P2TR Lock (<code>20,000 sats</code> → <code>tb1p3uygclnky8qzu8rwvghts5525fg3y8areer5sc6h90l2e3zhjcnqpd86cu</code>): <a href="https://mempool.space/signet/tx/4f804166bffa4b7b5471fb5ce5733f43a91fd9579dfaecaaee3eba181302813e" target="_blank" rel="noopener">undefined</a></li></ul>
+<hr />
+<h2 id="7-related-documentation">7. Related Documentation <a class="doc-h-anchor" href="#7-related-documentation" aria-label="Permalink to 7. Related Documentation">#</a></h2>
+<ul><li><strong><a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/MULTICHAIN-XMR-SWAP-SPEC.md" target="_blank" rel="noopener">MULTICHAIN-XMR-SWAP-SPEC.md</a></strong> — Full cryptographic &amp; Solidity/Anchor specification for <code>CounterpartySettlementAdapter</code>, <code>EvmAdapter</code>, <code>SolanaAdapter</code>, and <code>BitcoinAdapter</code>.</li><li><strong><a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/M8-SECURITY-AUDIT.md" target="_blank" rel="noopener">M8-SECURITY-AUDIT.md</a></strong> — Cryptographic audit checklist for <code>mastercoin-swap</code>.</li><li><strong><a href="/docs/privacy-foundation.html">PRIVACY-FOUNDATION.md</a></strong> — Mastercoin Shielded Layer privacy architecture and <code>mscp1...</code> / <code>msc1...</code> address model.</li></ul>
+          </div>
+<nav class="doc-pager" aria-label="Adjacent documents">
+      <a class="doc-pager-link" href="/docs/bitvm-bridge.html"><span class="doc-pager-label">← Previous</span><span class="doc-pager-title">BitVM Bridge Profile</span></a>
+      <a class="doc-pager-link doc-pager-next" href="/docs/cost-model.html"><span class="doc-pager-label">Next →</span><span class="doc-pager-title">Transfer Cost Model</span></a>
+    </nav>
+        </article>
+<aside class="doc-toc" aria-label="On this page"><p class="doc-toc-title">On this page</p><ul><li><a href="#1-real-world-use-cases">1. Real-World Use Cases</a></li>
+<li><a href="#2-end-to-end-architecture">2. End-to-End Architecture</a></li>
+<li><a href="#3-supported-settlement-rails-mechanisms">3. Supported Settlement Rails &amp; Mechanisms</a></li>
+<li><a href="#4-private-linking-specification-mastercoinlink-pr-788">4. Private Linking Specification (mastercoin://link — PR #788)</a></li>
+<li><a href="#41-self-authenticating-connect-uri-format" class="doc-toc-h3">4.1 Self-Authenticating Connect URI Format</a></li>
+<li><a href="#42-cryptographic-network-privacy-invariants" class="doc-toc-h3">4.2 Cryptographic &amp; Network Privacy Invariants</a></li>
+<li><a href="#5-operator-user-cli-quickstart">5. Operator &amp; User CLI Quickstart</a></li>
+<li><a href="#51-verify-tor-stream-isolation-fail-closed-onion-blocking-on-main" class="doc-toc-h3">5.1 Verify Tor Stream Isolation &amp; Fail-Closed .onion Blocking (on main)</a></li>
+<li><a href="#52-link-any-local-mastercoin-daemon-privately-over-tor-e2ee-pr-788" class="doc-toc-h3">5.2 Link Any Local Mastercoin Daemon Privately Over Tor + E2EE (PR #788)</a></li>
+<li><a href="#53-crash-recovery-timeout-refunds-on-main" class="doc-toc-h3">5.3 Crash Recovery &amp; Timeout Refunds (on main)</a></li>
+<li><a href="#6-verified-live-public-testnet-proofs">6. Verified Live Public Testnet Proofs</a></li>
+<li><a href="#61-public-ethereum-sepolia-public-monero-stagenet-25-dec-2026-pr-780-issue-779" class="doc-toc-h3">6.1 Public Ethereum Sepolia ↔ Public Monero Stagenet (25 Dec 2026 — PR #780 / Issue #779)</a></li>
+<li><a href="#62-public-bitcoin-signet-regtest-public-monero-stagenet-1319-dec-2026-pr-232-issue-30" class="doc-toc-h3">6.2 Public Bitcoin Signet &amp; Regtest ↔ Public Monero Stagenet (13–19 Dec 2026 — PR #232 / Issue #30)</a></li>
+<li><a href="#7-related-documentation">7. Related Documentation</a></li></ul></aside>
+      </div>
+    </div>
+  </main>
+<footer>
+    <div class="container">
+      <div class="footer-grid">
+        <div>
+          <div class="brand footer-brand">
+            <span class="brand-mark"><img src="/logo.svg" alt="Mastercoin emblem" width="28" height="28" /></span>
+            <span>Mastercoin</span>
+          </div>
+          <p class="footer-copy">
+            Bitcoin's original token protocol (founded 2013, formerly Omni Layer). Maintained in the open with MIT-licensed C++ consensus and zero-dependency Rust tooling.
+          </p>
+          <div class="footer-social">
+            <a class="footer-social-link" href="https://github.com/mastercoin-MSC" target="_blank" rel="noopener" aria-label="Mastercoin on GitHub">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M12 .5a12 12 0 0 0-3.79 23.39c.6.11.82-.26.82-.58v-2.04c-3.34.73-4.04-1.61-4.04-1.61-.55-1.39-1.34-1.76-1.34-1.76-1.09-.75.08-.73.08-.73 1.2.09 1.84 1.24 1.84 1.24 1.07 1.84 2.81 1.31 3.5 1 .11-.78.42-1.31.76-1.61-2.66-.3-5.47-1.33-5.47-5.93 0-1.31.47-2.38 1.24-3.22-.13-.3-.54-1.52.12-3.18 0 0 1.01-.32 3.3 1.23a11.5 11.5 0 0 1 6 0c2.29-1.55 3.3-1.23 3.3-1.23.66 1.66.25 2.88.12 3.18.77.84 1.24 1.91 1.24 3.22 0 4.61-2.81 5.63-5.48 5.92.43.37.81 1.1.81 2.22v3.29c0 .32.22.7.82.58A12 12 0 0 0 12 .5z"/></svg>
+            </a>
+            <a class="footer-social-link" href="https://discord.gg/MDj3gHpMA9" target="_blank" rel="noopener" aria-label="Mastercoin Discord">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M20.32 4.37A19.8 19.8 0 0 0 15.43 2.85a.07.07 0 0 0-.08.04c-.21.38-.44.87-.61 1.25a18.3 18.3 0 0 0-5.49 0 12.6 12.6 0 0 0-.62-1.25.08.08 0 0 0-.08-.04A19.7 19.7 0 0 0 3.68 4.37a.07.07 0 0 0-.03.03C.53 9.05-.32 13.58.1 18.06a.08.08 0 0 0 .03.06 19.9 19.9 0 0 0 5.99 3.03.08.08 0 0 0 .08-.03c.46-.63.87-1.3 1.23-1.99a.08.08 0 0 0-.04-.11 13.1 13.1 0 0 1-1.87-.89.08.08 0 0 1-.01-.13c.13-.09.25-.19.37-.29a.07.07 0 0 1 .08-.01c3.93 1.79 8.18 1.79 12.06 0a.07.07 0 0 1 .08.01c.12.1.25.2.37.29a.08.08 0 0 1-.01.13c-.6.35-1.22.64-1.87.89a.08.08 0 0 0-.04.11c.36.7.77 1.36 1.22 1.99a.08.08 0 0 0 .08.03 19.8 19.8 0 0 0 6-3.03.08.08 0 0 0 .03-.06c.5-5.18-.84-9.68-3.55-13.66a.06.06 0 0 0-.03-.03zM8.02 15.33c-1.18 0-2.16-1.08-2.16-2.42 0-1.33.96-2.42 2.16-2.42 1.21 0 2.18 1.1 2.16 2.42 0 1.34-.96 2.42-2.16 2.42zm7.97 0c-1.18 0-2.16-1.08-2.16-2.42 0-1.33.96-2.42 2.16-2.42 1.21 0 2.18 1.1 2.16 2.42 0 1.34-.95 2.42-2.16 2.42z"/></svg>
+            </a>
+          </div>
+        </div>
+        <div class="footer-cols">
+          <div class="footer-col">
+            <h4>Site</h4>
+            <a href="/docs/">Docs &amp; Specs</a>
+            <a href="/updates/">Updates</a>
+            <a href="/download.html">Download</a>
+            <a href="/security.html">Security &amp; PGP</a>
+            <a href="/status.html">Live Status</a>
+          </div>
+          <div class="footer-col">
+            <h4>Build</h4>
+            <a href="/contribute.html">Contribute</a>
+            <a href="/integrate.html">Integrate</a>
+            <a href="/contributors.html">Hall of Contributors</a>
+            <a href="https://github.com/mastercoin-MSC/mastercoin-core" target="_blank" rel="noopener">GitHub</a>
+            <a href="https://github.com/mastercoin-MSC/mastercoin-core/releases" target="_blank" rel="noopener">Releases</a>
+          </div>
+          <div class="footer-col">
+            <h4>Live Apps</h4>
+            <a href="https://wallet.mastercoin.org/">Web Wallet</a>
+            <a href="https://signet.mastercoin.org/">Signet Verifier</a>
+            <a href="https://faucet.mastercoin.org/">Signet Faucet</a>
+            <a href="https://records-demo.mastercoin.org/">Records Demo</a>
+            <a href="/updates/feed.xml">Atom Feed</a>
+          </div>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span>© 2013–2027 Mastercoin Core contributors · MIT License · Zero analytics or trackers.</span>
+        <a href="#top">Back to top ↑</a>
+      </div>
+    </div>
+  </footer>
+  <script src="/updates/theme.js?v=20270102c"></script>
+  <script src="/ux.js?v=20270102d"></script>
+  <script src="/docs/docs.js?v=20270102d"></script>
+</body>
+</html>

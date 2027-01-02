@@ -23,6 +23,7 @@
   <meta name="twitter:title" content="Security &amp; Verification — Mastercoin" />
   <meta name="twitter:description" content="Official GPG fingerprints, RFC 9116 security.txt, disclosure instructions, and Mainnet vs Signet security boundaries." />
   <meta name="twitter:image" content="https://mastercoin.org/og/security.png" />
+  <link rel="alternate" type="application/atom+xml" title="Mastercoin Updates" href="/updates/feed.xml" />
   <link rel="apple-touch-icon" href="/logo-256.png" />
   <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
   <link rel="stylesheet" href="/styles.css?v=20270102c" />
@@ -158,6 +159,7 @@ gpg --verify 002-phases-0-2-complete.asc 002-phases-0-2-complete.md</code></pre>
           <pre class="qs-code-compact"><code>sha256sum alexis-award-record.json
 gpg --verify alexis-award-record.json.asc alexis-award-record.json
 ots verify alexis-award-record.json.ots</code></pre>
+          <p class="footer-copy">Or inspect and verify the proof directly in your browser on the <a href="/contributors/awards/2027-001-alexis/">Award 2027-001 (Alexis) Mastercoin Record viewer →</a>.</p>
         </div>
       </div>
     </section>
@@ -184,7 +186,7 @@ ots verify alexis-award-record.json.ots</code></pre>
                 <td><strong>Mastercoin Core <code>main</code> (C++)</strong></td>
                 <td>Mainnet &amp; Testnet</td>
                 <td>Omni <code>v0.12.0.1</code> parity on Bitcoin Core <code>24.1</code></td>
-                <td>Full mainnet replay verification in progress before final <code>v24.1.0</code>.</td>
+                <td>Full mainnet replay matched Omni Core <code>v0.12.0.1</code> at every checkpoint; independent builder verification continues before final <code>v24.1.0</code>.</td>
               </tr>
               <tr>
                 <td><strong>New L1 Consensus Features</strong></td>

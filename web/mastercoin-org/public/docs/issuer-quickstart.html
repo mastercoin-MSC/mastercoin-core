@@ -23,10 +23,11 @@
   <meta name="twitter:title" content="Issuer Quickstart — Mastercoin Docs" />
   <meta name="twitter:description" content="Issue, manage, and verify tokens on regtest and Signet using zero-dependency Rust tooling." />
   <meta name="twitter:image" content="https://mastercoin.org/og/docs.png" />
+  <link rel="alternate" type="application/atom+xml" title="Mastercoin Updates" href="/updates/feed.xml" />
   <link rel="apple-touch-icon" href="/logo-256.png" />
   <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
   <link rel="stylesheet" href="/styles.css?v=20270102c" />
-  <link rel="stylesheet" href="/docs/docs.css?v=20270102c" />
+  <link rel="stylesheet" href="/docs/docs.css?v=20270102d" />
 </head>
 <body>
 <header class="nav-wrap">
@@ -81,8 +82,35 @@
     </div>
   </header>
   <main id="top">
-    <div class="container">
+    <div class="container doc-container">
       <div class="doc-layout">
+<aside class="doc-sidebar" aria-label="All documentation"><p class="doc-toc-title">All Docs (27)</p><div class="doc-nav-group"><p class="doc-nav-cat">Protocol &amp; Consensus</p><ul><li><a href="/docs/mastercoin-spec.html">Mastercoin Protocol Specification</a></li>
+<li><a href="/docs/address-formats.html">Address Formats</a></li>
+<li><a href="/docs/unified-msc1.html">Unified msc1 Address Spec</a></li>
+<li><a href="/docs/fees.html">Fee Model &amp; Dust Physics</a></li>
+<li><a href="/docs/feature-gates.html">Feature Gate Inventory</a></li>
+<li><a href="/docs/whitepaper-audit.html">Whitepaper Audit</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Privacy &amp; Post-Quantum</p><ul><li><a href="/docs/privacy-foundation.html">Privacy Foundation</a></li>
+<li><a href="/docs/stark-private-transfer.html">Plonky3 STARK Private Transfers</a></li>
+<li><a href="/docs/qsb-adoption.html">Quantum-Safe Bitcoin (QSB) Adoption</a></li>
+<li><a href="/docs/pqsb-segwit.html">PQSB-SegWit Design</a></li>
+<li><a href="/docs/hash-only-crypto.html">Hash-Only Crypto Resilience</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Roadmap, Pegs &amp; Commerce</p><ul><li><a href="/docs/revival-roadmap.html">Revival Roadmap</a></li>
+<li><a href="/docs/commerce-primitives.html">Commerce Primitives</a></li>
+<li><a href="/docs/peg-design.html">Pegged Currencies Design</a></li>
+<li><a href="/docs/l1-anchor-spec.html">L1 Anchor Specification</a></li>
+<li><a href="/docs/bitvm-bridge.html">BitVM Bridge Profile</a></li>
+<li><a href="/docs/clearinghouse-private-link.html">Clearinghouse &amp; Private Linking</a></li>
+<li><a href="/docs/cost-model.html">Transfer Cost Model</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Guides &amp; Security</p><ul><li><a href="/docs/issuer-quickstart.html" aria-current="page">Issuer Quickstart</a></li>
+<li><a href="/docs/desktop-quantum-guide.html">Desktop, Privacy &amp; QSB Guide</a></li>
+<li><a href="/docs/explorer-integration.html">Explorer Integration Guide</a></li>
+<li><a href="/docs/operator-config.html">Operator Configuration Inventory</a></li>
+<li><a href="/docs/signet-pq-try-it.html">Try Post-Quantum Signet</a></li>
+<li><a href="/docs/verify-milestones.html">Verify Milestones</a></li>
+<li><a href="/docs/reproducible-build.html">Reproducible Builds (Guix)</a></li>
+<li><a href="/docs/security-review-checklist.html">Security Review Checklist</a></li>
+<li><a href="/docs/first-pr.html">Your First PR</a></li></ul></div></aside>
         <article class="doc-article">
           <nav class="doc-crumb" aria-label="Breadcrumb">
             <a href="/">mastercoin.org</a><span>/</span><a href="/docs/">Docs</a><span>/</span><span>Guides &amp; Security</span>
@@ -92,11 +120,44 @@
             <span>~3 min read</span>
             <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/ISSUER-QUICKSTART.md" target="_blank" rel="noopener">Source on GitHub →</a>
           </div>
+<div class="doc-mobile-controls"><details class="doc-mobile-drawer doc-mobile-toc"><summary>On this page (7)</summary><div class="doc-mobile-panel"><ul><li><a href="#0-start-the-node">0. Start the node</a></li>
+<li><a href="#1-get-test-coins">1. Get test coins</a></li>
+<li><a href="#2-issue-a-token">2. Issue a token</a></li>
+<li><a href="#3-send-tokens">3. Send tokens</a></li>
+<li><a href="#4-check-balances-and-the-transaction">4. Check balances and the transaction</a></li>
+<li><a href="#address-types-signetregtest-vs-mainnet">Address types: signet/regtest vs mainnet</a></li>
+<li><a href="#verify">Verify</a></li></ul></div></details><details class="doc-mobile-drawer doc-mobile-browse"><summary>Browse all 27 docs</summary><div class="doc-mobile-panel"><div class="doc-nav-group"><p class="doc-nav-cat">Protocol &amp; Consensus</p><ul><li><a href="/docs/mastercoin-spec.html">Mastercoin Protocol Specification</a></li>
+<li><a href="/docs/address-formats.html">Address Formats</a></li>
+<li><a href="/docs/unified-msc1.html">Unified msc1 Address Spec</a></li>
+<li><a href="/docs/fees.html">Fee Model &amp; Dust Physics</a></li>
+<li><a href="/docs/feature-gates.html">Feature Gate Inventory</a></li>
+<li><a href="/docs/whitepaper-audit.html">Whitepaper Audit</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Privacy &amp; Post-Quantum</p><ul><li><a href="/docs/privacy-foundation.html">Privacy Foundation</a></li>
+<li><a href="/docs/stark-private-transfer.html">Plonky3 STARK Private Transfers</a></li>
+<li><a href="/docs/qsb-adoption.html">Quantum-Safe Bitcoin (QSB) Adoption</a></li>
+<li><a href="/docs/pqsb-segwit.html">PQSB-SegWit Design</a></li>
+<li><a href="/docs/hash-only-crypto.html">Hash-Only Crypto Resilience</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Roadmap, Pegs &amp; Commerce</p><ul><li><a href="/docs/revival-roadmap.html">Revival Roadmap</a></li>
+<li><a href="/docs/commerce-primitives.html">Commerce Primitives</a></li>
+<li><a href="/docs/peg-design.html">Pegged Currencies Design</a></li>
+<li><a href="/docs/l1-anchor-spec.html">L1 Anchor Specification</a></li>
+<li><a href="/docs/bitvm-bridge.html">BitVM Bridge Profile</a></li>
+<li><a href="/docs/clearinghouse-private-link.html">Clearinghouse &amp; Private Linking</a></li>
+<li><a href="/docs/cost-model.html">Transfer Cost Model</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Guides &amp; Security</p><ul><li><a href="/docs/issuer-quickstart.html" aria-current="page">Issuer Quickstart</a></li>
+<li><a href="/docs/desktop-quantum-guide.html">Desktop, Privacy &amp; QSB Guide</a></li>
+<li><a href="/docs/explorer-integration.html">Explorer Integration Guide</a></li>
+<li><a href="/docs/operator-config.html">Operator Configuration Inventory</a></li>
+<li><a href="/docs/signet-pq-try-it.html">Try Post-Quantum Signet</a></li>
+<li><a href="/docs/verify-milestones.html">Verify Milestones</a></li>
+<li><a href="/docs/reproducible-build.html">Reproducible Builds (Guix)</a></li>
+<li><a href="/docs/security-review-checklist.html">Security Review Checklist</a></li>
+<li><a href="/docs/first-pr.html">Your First PR</a></li></ul></div></div></details></div>
           <div class="doc-body">
 <h1 id="issuer-quick-start-issue-and-send-a-token">Issuer Quick-Start: Issue and Send a Token</h1>
 <p>A short path for a small issuer to (1) get test coins, (2) issue a token, (3) send it, and (4) check balances and the transaction — on public signet, or on local regtest. Every command and argument order below was checked against the RPC definitions in this tree (see &quot;Verify&quot; at the end).</p>
 <p>Binary names: the autotools primary targets are <code>omnicored</code> and <code>omnicore-cli</code> (also the Guix/CI artifact names). <code>mastercoind</code> and <code>mastercoin-cli</code> are installed aliases alongside them (symlinks on Unix, copies on Windows) and are used in the examples below.</p>
-<h2 id="0-start-the-node">0. Start the node</h2>
+<h2 id="0-start-the-node">0. Start the node <a class="doc-h-anchor" href="#0-start-the-node" aria-label="Permalink to 0. Start the node">#</a></h2>
 <p>Signet (public test network):</p>
 <div class="doc-code-wrap"><div class="doc-code-lang">sh</div><pre><code>mastercoind -signet -daemon</code></pre></div>
 <p><code>-signet</code> is equivalent to <code>-chain=signet</code>. To use a local regtest node instead, substitute <code>-regtest</code> for <code>-signet</code> in this guide:</p>
@@ -104,13 +165,13 @@
 <p>Pass the same <code>-signet</code> / <code>-regtest</code> flag to every <code>mastercoin-cli</code> call. Wait until <code>mastercoin-cli -signet getblockchaininfo</code> shows the chain synced before continuing.</p>
 <p>If wallet RPCs report that no wallet is loaded, create one first:</p>
 <div class="doc-code-wrap"><div class="doc-code-lang">sh</div><pre><code>mastercoin-cli -signet createwallet &quot;issuer&quot;</code></pre></div>
-<h2 id="1-get-test-coins">1. Get test coins</h2>
+<h2 id="1-get-test-coins">1. Get test coins <a class="doc-h-anchor" href="#1-get-test-coins" aria-label="Permalink to 1. Get test coins">#</a></h2>
 <p>On signet, get signet coins from a public signet faucet, sent to a new address of yours:</p>
 <div class="doc-code-wrap"><div class="doc-code-lang">sh</div><pre><code>mastercoin-cli -signet getnewaddress</code></pre></div>
 <p>On regtest, mine your own instead (101 blocks, so the first coinbase matures):</p>
 <div class="doc-code-wrap"><div class="doc-code-lang">sh</div><pre><code>ADDR=$(mastercoin-cli -regtest getnewaddress)
 mastercoin-cli -regtest generatetoaddress 101 &quot;$ADDR&quot;</code></pre></div>
-<h2 id="2-issue-a-token">2. Issue a token</h2>
+<h2 id="2-issue-a-token">2. Issue a token <a class="doc-h-anchor" href="#2-issue-a-token" aria-label="Permalink to 2. Issue a token">#</a></h2>
 <p>Fixed supply (tokens are created once, in this transaction):</p>
 <div class="doc-code-wrap"><div class="doc-code-lang">sh</div><pre><code>mastercoin-cli -signet omni_sendissuancefixed \
   &quot;&lt;fromaddress&gt;&quot; 2 1 0 &quot;Demo&quot; &quot;Test&quot; &quot;Demo Token&quot; &quot;&quot; &quot;&quot; &quot;1000000&quot;</code></pre></div>
@@ -121,25 +182,25 @@ mastercoin-cli -regtest generatetoaddress 101 &quot;$ADDR&quot;</code></pre></di
 mastercoin-cli -signet omni_sendgrant &quot;&lt;fromaddress&gt;&quot; &quot;&quot; &lt;propertyid&gt; &quot;7000&quot;</code></pre></div>
 <p><code>omni_sendissuancemanaged</code> takes the same leading arguments as the fixed variant minus <code>amount</code>; <code>omni_sendgrant</code> takes <code>fromaddress toaddress propertyid amount</code> (<code>toaddress</code> may be <code>&quot;&quot;</code> to grant to the sender). Find your new <code>&lt;propertyid&gt;</code> with <code>omni_listproperties</code> (step 4).</p>
 <p>Note: managed type <code>5</code> (non-fungible) is not activated on signet, so <code>omni_sendissuancemanaged</code> with type <code>5</code> fails there; it is available on regtest.</p>
-<h2 id="3-send-tokens">3. Send tokens</h2>
+<h2 id="3-send-tokens">3. Send tokens <a class="doc-h-anchor" href="#3-send-tokens" aria-label="Permalink to 3. Send tokens">#</a></h2>
 <div class="doc-code-wrap"><div class="doc-code-lang">sh</div><pre><code>mastercoin-cli -signet omni_send &quot;&lt;fromaddress&gt;&quot; &quot;&lt;toaddress&gt;&quot; &lt;propertyid&gt; &quot;100.0&quot;</code></pre></div>
 <p>Argument order: <code>fromaddress toaddress propertyid amount</code>. The command returns the transaction id. Wait for at least one confirmation before checking balances.</p>
-<h2 id="4-check-balances-and-the-transaction">4. Check balances and the transaction</h2>
+<h2 id="4-check-balances-and-the-transaction">4. Check balances and the transaction <a class="doc-h-anchor" href="#4-check-balances-and-the-transaction" aria-label="Permalink to 4. Check balances and the transaction">#</a></h2>
 <div class="doc-code-wrap"><div class="doc-code-lang">sh</div><pre><code>mastercoin-cli -signet omni_getbalance &quot;&lt;address&gt;&quot; &lt;propertyid&gt;
 mastercoin-cli -signet omni_gettransaction &quot;&lt;txid&gt;&quot;
 mastercoin-cli -signet omni_getproperty &lt;propertyid&gt;
 mastercoin-cli -signet omni_listproperties</code></pre></div>
 <p><code>omni_getbalance</code> takes <code>address propertyid</code>; <code>omni_gettransaction</code> takes <code>txid</code>; <code>omni_getproperty</code> takes <code>propertyid</code>; <code>omni_listproperties</code> takes no arguments.</p>
-<h2 id="address-types-signetregtest-vs-mainnet">Address types: signet/regtest vs mainnet</h2>
+<h2 id="address-types-signetregtest-vs-mainnet">Address types: signet/regtest vs mainnet <a class="doc-h-anchor" href="#address-types-signetregtest-vs-mainnet" aria-label="Permalink to Address types: signet/regtest vs mainnet">#</a></h2>
 <p>On signet, testnet, and regtest, native SegWit (<code>bech32</code>) and Taproot (<code>bech32m</code>) addresses work for Omni sends: <code>WITNESS_V0_BLOCK</code> and <code>WITNESS_V1_BLOCK</code> are <code>0</code> (active from genesis) there. On mainnet both stay at <code>NEVER_ACTIVATED_BLOCK</code>, preserving <code>v0.12.0.1</code> behaviour, so mainnet Omni sends must use legacy (<code>P2PKH</code>) or <code>P2SH</code> addresses — e.g. <code>getnewaddress &quot;&quot; legacy</code>.</p>
-<h2 id="verify">Verify</h2>
+<h2 id="verify">Verify <a class="doc-h-anchor" href="#verify" aria-label="Permalink to Verify">#</a></h2>
 <p>Every command and argument order above was checked against these files:</p>
 <ul><li><code>omni_sendissuancefixed</code>, <code>omni_sendissuancemanaged</code>, <code>omni_sendgrant</code>, <code>omni_send</code> — <code>src/omnicore/rpctx.cpp</code> (<code>RPCHelpMan</code> argument lists)</li><li><code>omni_getbalance</code>, <code>omni_gettransaction</code>, <code>omni_listproperties</code>, <code>omni_getproperty</code> — <code>src/omnicore/rpc.cpp</code> (<code>RPCHelpMan</code> argument lists)</li><li><code>getnewaddress</code> — <code>src/wallet/rpc/addresses.cpp</code>; <code>generatetoaddress</code> — <code>src/rpc/mining.cpp</code>; <code>createwallet</code> — <code>src/wallet/rpc/wallet.cpp</code>; <code>getblockchaininfo</code> — <code>src/rpc/blockchain.cpp</code></li><li><code>-signet</code> / <code>-chain=signet</code> — <code>src/chainparamsbase.cpp</code>, <code>src/chainparams.cpp</code>; <code>[signet]</code> config section — <code>doc/bitcoin-conf.md</code></li><li>Address-type gates — <code>src/omnicore/rules.cpp</code> (<code>WITNESS_V0_BLOCK</code>, <code>WITNESS_V1_BLOCK</code>)</li><li><code>mastercoind</code> / <code>mastercoin-cli</code> alias names — <code>src/Makefile.am</code> and <code>README.md</code></li></ul>
 <p>NOT BUILT, NOT TESTED: the node was not started and no command above was executed; this guide is verified against source only.</p>
           </div>
 <nav class="doc-pager" aria-label="Adjacent documents">
-      <a class="doc-pager-link" href="/docs/l1-anchor-spec.html"><span class="doc-pager-label">← Previous</span><span class="doc-pager-title">L1 Anchor Specification</span></a>
-      <a class="doc-pager-link doc-pager-next" href="/docs/explorer-integration.html"><span class="doc-pager-label">Next →</span><span class="doc-pager-title">Explorer Integration Guide</span></a>
+      <a class="doc-pager-link" href="/docs/cost-model.html"><span class="doc-pager-label">← Previous</span><span class="doc-pager-title">Transfer Cost Model</span></a>
+      <a class="doc-pager-link doc-pager-next" href="/docs/desktop-quantum-guide.html"><span class="doc-pager-label">Next →</span><span class="doc-pager-title">Desktop, Privacy &amp; QSB Guide</span></a>
     </nav>
         </article>
 <aside class="doc-toc" aria-label="On this page"><p class="doc-toc-title">On this page</p><ul><li><a href="#0-start-the-node">0. Start the node</a></li>
@@ -206,7 +267,7 @@ mastercoin-cli -signet omni_listproperties</code></pre></div>
     </div>
   </footer>
   <script src="/updates/theme.js?v=20270102c"></script>
-  <script src="/ux.js?v=20270102c"></script>
-  <script src="/docs/docs.js?v=20270102c"></script>
+  <script src="/ux.js?v=20270102d"></script>
+  <script src="/docs/docs.js?v=20270102d"></script>
 </body>
 </html>

@@ -19,28 +19,37 @@ const DOCS_OUT_DIR = path.join(SITE_DIR, "public", "docs");
 const GITHUB_DOC_BASE = "https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/";
 const CHECK_ONLY = process.argv.includes("--check");
 const ASSET_VER = "20270102c";
+const DOCS_ASSET_VER = "20270102d";
 
 export const CATALOG = [
   { file: "MASTERCOIN-SPEC.md", slug: "mastercoin-spec", category: "Protocol & Consensus", title: "Mastercoin Protocol Specification", summary: "Consolidated wire format, Class C encoding, Omni v0.12.0.1 consensus rules, and transaction semantics." },
   { file: "ADDRESS-FORMATS.md", slug: "address-formats", category: "Protocol & Consensus", title: "Address Formats", summary: "Legacy Bitcoin addresses, Taproot, QSB, and Mastercoin-specific address encoding reference." },
   { file: "UNIFIED-MSC1-ADDRESS-SPEC.md", slug: "unified-msc1", category: "Protocol & Consensus", title: "Unified msc1 Address Spec", summary: "Single human-friendly address envelope supporting public, private, and post-quantum rails." },
   { file: "FEES.md", slug: "fees", category: "Protocol & Consensus", title: "Fee Model & Dust Physics", summary: "Bitcoin miner fees, dust lockups, Send-To-Owners fee behavior, and Phase 3 reduction design." },
+  { file: "FEATURE-GATES.md", slug: "feature-gates", category: "Protocol & Consensus", title: "Feature Gate Inventory", summary: "Machine-checked disposition of every rules.{h,cpp} activation gate: active, planned, and retired." },
   { file: "WHITEPAPER-AUDIT.md", slug: "whitepaper-audit", category: "Protocol & Consensus", title: "Whitepaper Audit", summary: "Line-by-line comparison of the original Second Bitcoin Whitepaper against live protocol state." },
 
   { file: "PRIVACY-FOUNDATION.md", slug: "privacy-foundation", category: "Privacy & Post-Quantum", title: "Privacy Foundation", summary: "Threat model, cryptographic choices, viewing keys, and design principles for shielded Mastercoin." },
   { file: "STARK-PRIVATE-TRANSFER-SPEC.md", slug: "stark-private-transfer", category: "Privacy & Post-Quantum", title: "Plonky3 STARK Private Transfers", summary: "Zero-trusted-setup hash-only STARK shielded pool (MCPT) design and Signet verification format." },
   { file: "QSB-ADOPTION.md", slug: "qsb-adoption", category: "Privacy & Post-Quantum", title: "Quantum-Safe Bitcoin (QSB) Adoption", summary: "Hash-based post-quantum spending on unmodified Bitcoin L1 using QSB Config A." },
   { file: "PQSB-SEGWIT-DESIGN.md", slug: "pqsb-segwit", category: "Privacy & Post-Quantum", title: "PQSB-SegWit Design", summary: "SegWit witness design for hash-based post-quantum authorization and Signet testing." },
+  { file: "HASH-ONLY-CRYPTO-RESILIENCE.md", slug: "hash-only-crypto", category: "Privacy & Post-Quantum", title: "Hash-Only Crypto Resilience", summary: "Tier-by-tier program removing elliptic-curve assumptions in favor of hash-based cryptography." },
 
   { file: "REVIVAL-ROADMAP.md", slug: "revival-roadmap", category: "Roadmap, Pegs & Commerce", title: "Revival Roadmap", summary: "Phased plan from Omni v0.12.0.1 consensus parity through Rust layers, pegs, and privacy." },
   { file: "COMMERCE-PRIMITIVES.md", slug: "commerce-primitives", category: "Roadmap, Pegs & Commerce", title: "Commerce Primitives", summary: "Non-custodial escrow, receipts, gasless sponsoring, and merchant settlement building blocks." },
   { file: "PEG-DESIGN.md", slug: "peg-design", category: "Roadmap, Pegs & Commerce", title: "Pegged Currencies Design", summary: "1:1 mBTC vaults and 120%-bonded mUSD stablecoins behind activation gates." },
   { file: "L1-ANCHOR-SPEC.md", slug: "l1-anchor-spec", category: "Roadmap, Pegs & Commerce", title: "L1 Anchor Specification", summary: "Compact Bitcoin OP_RETURN anchor envelope for verifiable off-chain records and checkpoints." },
+  { file: "BITVM-BRIDGE.md", slug: "bitvm-bridge", category: "Roadmap, Pegs & Commerce", title: "BitVM Bridge Profile", summary: "Wrapped-BTC BitVM bridge design profile and trust assumptions for the peg design." },
+  { file: "CLEARINGHOUSE-AND-PRIVATE-LINK.md", slug: "clearinghouse-private-link", category: "Roadmap, Pegs & Commerce", title: "Clearinghouse & Private Linking", summary: "Zero-custodian cross-chain RFQ clearinghouse and encrypted private-link architecture." },
+  { file: "COST-MODEL.md", slug: "cost-model", category: "Roadmap, Pegs & Commerce", title: "Transfer Cost Model", summary: "Concrete byte sizes, fees, and batching economics explaining what Mastercoin transfers cost." },
 
   { file: "ISSUER-QUICKSTART.md", slug: "issuer-quickstart", category: "Guides & Security", title: "Issuer Quickstart", summary: "Issue, manage, and verify tokens on regtest and Signet using zero-dependency Rust tooling." },
+  { file: "DESKTOP-AND-QUANTUM-GUIDE.md", slug: "desktop-quantum-guide", category: "Guides & Security", title: "Desktop, Privacy & QSB Guide", summary: "User guide for Mastercoin-Qt, 0-Download Light Mode, shielded tabs, and quantum-safe vaults." },
   { file: "EXPLORER-INTEGRATION.md", slug: "explorer-integration", category: "Guides & Security", title: "Explorer Integration Guide", summary: "Decode Class C payloads, MCPT proofs, and QSB spends for block explorers and indexers." },
+  { file: "OPERATOR-CONFIG.md", slug: "operator-config", category: "Guides & Security", title: "Operator Configuration Inventory", summary: "Configuration flags, environment variables, and secret-sensitivity guide for node operators." },
   { file: "SIGNET-PQ-TRY-IT.md", slug: "signet-pq-try-it", category: "Guides & Security", title: "Try Post-Quantum Signet", summary: "Step-by-step hands-on guide to testing QSB spends and shielded transfers on public Signet." },
   { file: "VERIFY-MILESTONES.md", slug: "verify-milestones", category: "Guides & Security", title: "Verify Milestones", summary: "Independently reproduce mainnet QSB proofs, Signet sweeps, and test suites." },
+  { file: "reproducible-build.md", slug: "reproducible-build", category: "Guides & Security", title: "Reproducible Builds (Guix)", summary: "Build Mastercoin Core reproducibly with Guix and verify multi-target SHA-256 attestations." },
   { file: "SECURITY-REVIEW-CHECKLIST.md", slug: "security-review-checklist", category: "Guides & Security", title: "Security Review Checklist", summary: "Adversarial checklist for reviewers auditing consensus, cryptographic, and wallet PRs." },
   { file: "FIRST-PR.md", slug: "first-pr", category: "Guides & Security", title: "Your First PR", summary: "Practical onboarding guide to building, testing, and submitting a signed DCO pull request." },
 ];
@@ -175,14 +184,18 @@ function renderMarkdown(md) {
     }
 
     // Heading
-    const h = line.match(/^(#{1,4})\s+(.*?)\s*#*\s*$/);
+    const h = line.match(/^(#{1,5})\s+(.*?)\s*#*\s*$/);
     if (h) {
       const level = h[1].length;
       const rawText = h[2];
       const plain = rawText.replace(/`([^`]*)`/g, "$1").replace(/\[([^\]]+)\]\([^)]+\)/g, "$1").replace(/[*_~]/g, "").trim();
       const id = slugify(plain, seenSlugs);
       if (level === 2 || level === 3) toc.push({ level, id, text: plain });
-      out.push(`<h${level} id="${esc(id)}">${renderInline(rawText)}</h${level}>`);
+      const anchor =
+        level === 2 || level === 3
+          ? ` <a class="doc-h-anchor" href="#${esc(id)}" aria-label="Permalink to ${esc(plain)}">#</a>`
+          : "";
+      out.push(`<h${level} id="${esc(id)}">${renderInline(rawText)}${anchor}</h${level}>`);
       i += 1;
       continue;
     }
@@ -260,7 +273,7 @@ function renderMarkdown(md) {
       i < lines.length &&
       lines[i].trim() &&
       !/^```/.test(lines[i]) &&
-      !/^#{1,4}\s+/.test(lines[i]) &&
+      !/^#{1,5}\s+/.test(lines[i]) &&
       !/^\s*>/.test(lines[i]) &&
       !/^\s*[-*+]\s+/.test(lines[i]) &&
       !/^\s*\d+\.\s+/.test(lines[i]) &&
@@ -412,10 +425,11 @@ function pageShell({ title, description, canonicalUrl, body }) {
   <meta name="twitter:title" content="${esc(title)}" />
   <meta name="twitter:description" content="${esc(description)}" />
   <meta name="twitter:image" content="https://mastercoin.org/og/docs.png" />
+  <link rel="alternate" type="application/atom+xml" title="Mastercoin Updates" href="/updates/feed.xml" />
   <link rel="apple-touch-icon" href="/logo-256.png" />
   <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
   <link rel="stylesheet" href="/styles.css?v=${ASSET_VER}" />
-  <link rel="stylesheet" href="/docs/docs.css?v=${ASSET_VER}" />
+  <link rel="stylesheet" href="/docs/docs.css?v=${DOCS_ASSET_VER}" />
 </head>
 <body>
 ${headerHtml()}
@@ -424,11 +438,23 @@ ${body}
   </main>
 ${footerHtml()}
   <script src="/updates/theme.js?v=${ASSET_VER}"></script>
-  <script src="/ux.js?v=${ASSET_VER}"></script>
-  <script src="/docs/docs.js?v=${ASSET_VER}"></script>
+  <script src="/ux.js?v=${DOCS_ASSET_VER}"></script>
+  <script src="/docs/docs.js?v=${DOCS_ASSET_VER}"></script>
 </body>
 </html>
 `;
+}
+
+function sidebarNavHtml(activeSlug) {
+  return CATEGORIES.map((cat) => {
+    const links = CATALOG.filter((d) => d.category === cat)
+      .map((d) => {
+        const cur = d.slug === activeSlug ? ' aria-current="page"' : "";
+        return `<li><a href="/docs/${esc(d.slug)}.html"${cur}>${esc(d.title)}</a></li>`;
+      })
+      .join("\n");
+    return `<div class="doc-nav-group"><p class="doc-nav-cat">${esc(cat)}</p><ul>${links}</ul></div>`;
+  }).join("\n");
 }
 
 function buildDocs() {
@@ -447,6 +473,9 @@ function buildDocs() {
     const prev = idx > 0 ? CATALOG[idx - 1] : null;
     const next = idx < CATALOG.length - 1 ? CATALOG[idx + 1] : null;
 
+    const navGroups = sidebarNavHtml(entry.slug);
+    const sidebarBlock = `<aside class="doc-sidebar" aria-label="All documentation"><p class="doc-toc-title">All Docs (${CATALOG.length})</p>${navGroups}</aside>`;
+
     const tocItems = toc.slice(0, 40)
       .map((t) => `<li><a href="#${esc(t.id)}"${t.level === 3 ? ' class="doc-toc-h3"' : ""}>${esc(t.text)}</a></li>`)
       .join("\n");
@@ -454,13 +483,20 @@ function buildDocs() {
       ? `<aside class="doc-toc" aria-label="On this page"><p class="doc-toc-title">On this page</p><ul>${tocItems}</ul></aside>`
       : "";
 
+    const mobileBrowse = `<details class="doc-mobile-drawer doc-mobile-browse"><summary>Browse all ${CATALOG.length} docs</summary><div class="doc-mobile-panel">${navGroups}</div></details>`;
+    const mobileToc = tocItems
+      ? `<details class="doc-mobile-drawer doc-mobile-toc"><summary>On this page (${Math.min(toc.length, 40)})</summary><div class="doc-mobile-panel"><ul>${tocItems}</ul></div></details>`
+      : "";
+    const mobileControls = `<div class="doc-mobile-controls">${mobileToc}${mobileBrowse}</div>`;
+
     const pager = `<nav class="doc-pager" aria-label="Adjacent documents">
       ${prev ? `<a class="doc-pager-link" href="/docs/${esc(prev.slug)}.html"><span class="doc-pager-label">← Previous</span><span class="doc-pager-title">${esc(prev.title)}</span></a>` : `<span></span>`}
       ${next ? `<a class="doc-pager-link doc-pager-next" href="/docs/${esc(next.slug)}.html"><span class="doc-pager-label">Next →</span><span class="doc-pager-title">${esc(next.title)}</span></a>` : `<span></span>`}
     </nav>`;
 
-    const body = `    <div class="container">
+    const body = `    <div class="container doc-container">
       <div class="doc-layout">
+${sidebarBlock}
         <article class="doc-article">
           <nav class="doc-crumb" aria-label="Breadcrumb">
             <a href="/">mastercoin.org</a><span>/</span><a href="/docs/">Docs</a><span>/</span><span>${esc(entry.category)}</span>
@@ -470,6 +506,7 @@ function buildDocs() {
             <span>~${mins} min read</span>
             <a href="${esc(GITHUB_DOC_BASE + entry.file)}" target="_blank" rel="noopener">Source on GitHub →</a>
           </div>
+${mobileControls}
           <div class="doc-body">
 ${html}
           </div>
@@ -491,18 +528,26 @@ ${tocBlock}
   }
 
   // Index page
+  const catPills = [
+    `<button type="button" class="docs-cat-pill is-active" data-cat="all" aria-pressed="true">All (${CATALOG.length})</button>`,
+    ...CATEGORIES.map((cat) => {
+      const count = renderedMeta.filter((m) => m.category === cat).length;
+      return `<button type="button" class="docs-cat-pill" data-cat="${esc(cat)}" aria-pressed="false">${esc(cat)} (${count})</button>`;
+    }),
+  ].join("\n          ");
+
   const catHtml = CATEGORIES.map((cat) => {
     const items = renderedMeta.filter((m) => m.category === cat);
     const cards = items
       .map(
-        (m) => `<a class="doc-card" href="/docs/${esc(m.slug)}.html">
+        (m) => `<a class="doc-card" data-cat="${esc(cat)}" href="/docs/${esc(m.slug)}.html">
           <h3>${esc(m.title)}</h3>
           <p>${esc(m.summary)}</p>
           <div class="doc-card-meta"><span>${esc(m.file)}</span><span>~${m.mins} min</span></div>
         </a>`
       )
       .join("\n");
-    return `<section class="docs-cat"><h2>${esc(cat)}</h2><div class="docs-grid">${cards}</div></section>`;
+    return `<section class="docs-cat" data-cat="${esc(cat)}"><h2>${esc(cat)}</h2><div class="docs-grid">${cards}</div></section>`;
   }).join("\n");
 
   const indexBody = `    <section class="page-hero">
@@ -514,13 +559,17 @@ ${tocBlock}
         </p>
         <div class="docs-search-wrap">
           <label class="sr-only" for="docs-filter">Filter specifications and guides</label>
-          <input class="docs-search" id="docs-filter" type="search" placeholder="Filter docs (e.g. STARK, QSB, msc1, fees, issuer)…" autocomplete="off" />
+          <input class="docs-search" id="docs-filter" type="search" placeholder="Filter docs (e.g. STARK, QSB, msc1, fees, BitVM, Guix)…" autocomplete="off" />
         </div>
+        <div class="docs-cats-bar" role="group" aria-label="Filter by category">
+          ${catPills}
+        </div>
+        <p class="docs-count" id="docs-count" aria-live="polite">Showing ${CATALOG.length} of ${CATALOG.length} specifications</p>
       </div>
     </section>
     <div class="container">
 ${catHtml}
-      <p class="docs-empty" id="docs-empty" hidden>No documents match that filter. Clear the search box to see all ${CATALOG.length} specifications.</p>
+      <p class="docs-empty" id="docs-empty" hidden>No documents match that filter. Clear the search box or select All to see all ${CATALOG.length} specifications.</p>
       <div class="page-actions">
         <a class="btn btn-ghost" href="https://github.com/mastercoin-MSC/mastercoin-core/tree/main/doc/mastercoin" target="_blank" rel="noopener">Browse full doc/mastercoin/ archive on GitHub →</a>
       </div>
@@ -530,7 +579,7 @@ ${catHtml}
     "index.html",
     pageShell({
       title: "Docs & Specifications — Mastercoin",
-      description: "Rendered Mastercoin protocol specifications, msc1 address formats, Plonky3 STARKs, QSB adoption, and builder guides.",
+      description: "Rendered Mastercoin protocol specifications, msc1 address formats, Plonky3 STARKs, QSB adoption, BitVM, and builder guides.",
       canonicalUrl: "https://mastercoin.org/docs/",
       body: indexBody,
     })

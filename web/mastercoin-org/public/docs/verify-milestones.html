@@ -23,10 +23,11 @@
   <meta name="twitter:title" content="Verify Milestones — Mastercoin Docs" />
   <meta name="twitter:description" content="Independently reproduce mainnet QSB proofs, Signet sweeps, and test suites." />
   <meta name="twitter:image" content="https://mastercoin.org/og/docs.png" />
+  <link rel="alternate" type="application/atom+xml" title="Mastercoin Updates" href="/updates/feed.xml" />
   <link rel="apple-touch-icon" href="/logo-256.png" />
   <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
   <link rel="stylesheet" href="/styles.css?v=20270102c" />
-  <link rel="stylesheet" href="/docs/docs.css?v=20270102c" />
+  <link rel="stylesheet" href="/docs/docs.css?v=20270102d" />
 </head>
 <body>
 <header class="nav-wrap">
@@ -81,8 +82,35 @@
     </div>
   </header>
   <main id="top">
-    <div class="container">
+    <div class="container doc-container">
       <div class="doc-layout">
+<aside class="doc-sidebar" aria-label="All documentation"><p class="doc-toc-title">All Docs (27)</p><div class="doc-nav-group"><p class="doc-nav-cat">Protocol &amp; Consensus</p><ul><li><a href="/docs/mastercoin-spec.html">Mastercoin Protocol Specification</a></li>
+<li><a href="/docs/address-formats.html">Address Formats</a></li>
+<li><a href="/docs/unified-msc1.html">Unified msc1 Address Spec</a></li>
+<li><a href="/docs/fees.html">Fee Model &amp; Dust Physics</a></li>
+<li><a href="/docs/feature-gates.html">Feature Gate Inventory</a></li>
+<li><a href="/docs/whitepaper-audit.html">Whitepaper Audit</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Privacy &amp; Post-Quantum</p><ul><li><a href="/docs/privacy-foundation.html">Privacy Foundation</a></li>
+<li><a href="/docs/stark-private-transfer.html">Plonky3 STARK Private Transfers</a></li>
+<li><a href="/docs/qsb-adoption.html">Quantum-Safe Bitcoin (QSB) Adoption</a></li>
+<li><a href="/docs/pqsb-segwit.html">PQSB-SegWit Design</a></li>
+<li><a href="/docs/hash-only-crypto.html">Hash-Only Crypto Resilience</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Roadmap, Pegs &amp; Commerce</p><ul><li><a href="/docs/revival-roadmap.html">Revival Roadmap</a></li>
+<li><a href="/docs/commerce-primitives.html">Commerce Primitives</a></li>
+<li><a href="/docs/peg-design.html">Pegged Currencies Design</a></li>
+<li><a href="/docs/l1-anchor-spec.html">L1 Anchor Specification</a></li>
+<li><a href="/docs/bitvm-bridge.html">BitVM Bridge Profile</a></li>
+<li><a href="/docs/clearinghouse-private-link.html">Clearinghouse &amp; Private Linking</a></li>
+<li><a href="/docs/cost-model.html">Transfer Cost Model</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Guides &amp; Security</p><ul><li><a href="/docs/issuer-quickstart.html">Issuer Quickstart</a></li>
+<li><a href="/docs/desktop-quantum-guide.html">Desktop, Privacy &amp; QSB Guide</a></li>
+<li><a href="/docs/explorer-integration.html">Explorer Integration Guide</a></li>
+<li><a href="/docs/operator-config.html">Operator Configuration Inventory</a></li>
+<li><a href="/docs/signet-pq-try-it.html">Try Post-Quantum Signet</a></li>
+<li><a href="/docs/verify-milestones.html" aria-current="page">Verify Milestones</a></li>
+<li><a href="/docs/reproducible-build.html">Reproducible Builds (Guix)</a></li>
+<li><a href="/docs/security-review-checklist.html">Security Review Checklist</a></li>
+<li><a href="/docs/first-pr.html">Your First PR</a></li></ul></div></aside>
         <article class="doc-article">
           <nav class="doc-crumb" aria-label="Breadcrumb">
             <a href="/">mastercoin.org</a><span>/</span><a href="/docs/">Docs</a><span>/</span><span>Guides &amp; Security</span>
@@ -92,12 +120,47 @@
             <span>~5 min read</span>
             <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/VERIFY-MILESTONES.md" target="_blank" rel="noopener">Source on GitHub →</a>
           </div>
+<div class="doc-mobile-controls"><details class="doc-mobile-drawer doc-mobile-toc"><summary>On this page (9)</summary><div class="doc-mobile-panel"><ul><li><a href="#quick-start-one-command">Quick Start (One Command)</a></li>
+<li><a href="#macos-prerequisites-system-python-vs-homebrew-python">macOS Prerequisites (System Python vs Homebrew Python)</a></li>
+<li><a href="#honest-framing-read-first">Honest Framing (Read First)</a></li>
+<li><a href="#what-each-milestone-verifies">What Each Milestone Verifies</a></li>
+<li><a href="#milestone-30-btc-xmr-atomic-swap" class="doc-toc-h3">Milestone #30 — BTC ↔ XMR Atomic Swap</a></li>
+<li><a href="#milestone-65-mainnet-signet-btc-only-qsb-spend-mastercoin-pqsb-spend-btc" class="doc-toc-h3">Milestone #65 — Mainnet &amp; Signet BTC-only QSB Spend (mastercoin-pqsb spend-btc)</a></li>
+<li><a href="#milestone-751-shielded-quantum-safe-mastercoin-transfer-signet-rehearsal" class="doc-toc-h3">Milestone #751 — Shielded Quantum-Safe Mastercoin Transfer (Signet Rehearsal)</a></li>
+<li><a href="#running-the-unit-tests">Running the Unit Tests</a></li>
+<li><a href="#related-documentation">Related Documentation</a></li></ul></div></details><details class="doc-mobile-drawer doc-mobile-browse"><summary>Browse all 27 docs</summary><div class="doc-mobile-panel"><div class="doc-nav-group"><p class="doc-nav-cat">Protocol &amp; Consensus</p><ul><li><a href="/docs/mastercoin-spec.html">Mastercoin Protocol Specification</a></li>
+<li><a href="/docs/address-formats.html">Address Formats</a></li>
+<li><a href="/docs/unified-msc1.html">Unified msc1 Address Spec</a></li>
+<li><a href="/docs/fees.html">Fee Model &amp; Dust Physics</a></li>
+<li><a href="/docs/feature-gates.html">Feature Gate Inventory</a></li>
+<li><a href="/docs/whitepaper-audit.html">Whitepaper Audit</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Privacy &amp; Post-Quantum</p><ul><li><a href="/docs/privacy-foundation.html">Privacy Foundation</a></li>
+<li><a href="/docs/stark-private-transfer.html">Plonky3 STARK Private Transfers</a></li>
+<li><a href="/docs/qsb-adoption.html">Quantum-Safe Bitcoin (QSB) Adoption</a></li>
+<li><a href="/docs/pqsb-segwit.html">PQSB-SegWit Design</a></li>
+<li><a href="/docs/hash-only-crypto.html">Hash-Only Crypto Resilience</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Roadmap, Pegs &amp; Commerce</p><ul><li><a href="/docs/revival-roadmap.html">Revival Roadmap</a></li>
+<li><a href="/docs/commerce-primitives.html">Commerce Primitives</a></li>
+<li><a href="/docs/peg-design.html">Pegged Currencies Design</a></li>
+<li><a href="/docs/l1-anchor-spec.html">L1 Anchor Specification</a></li>
+<li><a href="/docs/bitvm-bridge.html">BitVM Bridge Profile</a></li>
+<li><a href="/docs/clearinghouse-private-link.html">Clearinghouse &amp; Private Linking</a></li>
+<li><a href="/docs/cost-model.html">Transfer Cost Model</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Guides &amp; Security</p><ul><li><a href="/docs/issuer-quickstart.html">Issuer Quickstart</a></li>
+<li><a href="/docs/desktop-quantum-guide.html">Desktop, Privacy &amp; QSB Guide</a></li>
+<li><a href="/docs/explorer-integration.html">Explorer Integration Guide</a></li>
+<li><a href="/docs/operator-config.html">Operator Configuration Inventory</a></li>
+<li><a href="/docs/signet-pq-try-it.html">Try Post-Quantum Signet</a></li>
+<li><a href="/docs/verify-milestones.html" aria-current="page">Verify Milestones</a></li>
+<li><a href="/docs/reproducible-build.html">Reproducible Builds (Guix)</a></li>
+<li><a href="/docs/security-review-checklist.html">Security Review Checklist</a></li>
+<li><a href="/docs/first-pr.html">Your First PR</a></li></ul></div></div></details></div>
           <div class="doc-body">
 <h1 id="unified-2-minute-milestone-verification-pack-30-65-751">Unified 2-Minute Milestone Verification Pack (#30, #65, #751)</h1>
 <p>One self-contained, zero-dependency (Python 3.9+ stdlib) verification pack so anyone — without trusting screenshots or announcements — can independently verify all three Mastercoin milestones in a single command:</p>
 <ol><li><strong>#30 — BTC ↔ XMR Atomic Swap</strong> (Public Bitcoin Signet ↔ Monero Stagenet proof + local zero-dep Rust swap E2E suite)</li><li><strong>#65 — Mainnet &amp; Signet BTC-only QSB Spend</strong> (Confirmed Bitcoin Mainnet <code>bits80</code> spend in block <code>981,797</code> + Public Bitcoin Signet <code>rehearsal56</code> spend in block <code>336,864</code>, plus Gate 2 security-math derivation)</li><li><strong>#751 — Shielded Quantum-Safe Mastercoin Transfer</strong> (Wraps <a href="/docs/signet-pq-try-it.html">SIGNET-PQ-TRY-IT.md</a> / <code>contrib/mastercoin/tools/signet_pq_try_it.py</code> against <code>https://signet.mastercoin.org/</code> and <code>https://faucet.mastercoin.org/</code>)</li></ol>
 <hr />
-<h2 id="quick-start-one-command">Quick Start (One Command)</h2>
+<h2 id="quick-start-one-command">Quick Start (One Command) <a class="doc-h-anchor" href="#quick-start-one-command" aria-label="Permalink to Quick Start (One Command)">#</a></h2>
 <div class="doc-code-wrap"><div class="doc-code-lang">sh</div><pre><code># Live verification of all three milestones (#30, #65, #751) via read-only HTTPS:
 python3 contrib/mastercoin/tools/verify_milestones.py --live
 
@@ -116,33 +179,33 @@ python3 contrib/mastercoin/tools/verify_milestones.py --live --json
 python3 contrib/mastercoin/tools/verify_milestones.py --live --with-cargo</code></pre></div>
 <blockquote><p><strong>Safety invariant:</strong> <code>verify_milestones.py</code> is strictly read-only. It refuses non-HTTPS URLs, caps HTTP responses at 2 MiB, rejects non-standard JSON (<code>NaN</code>/<code>Infinity</code>), never claims faucet funds, never broadcasts transactions, and never handles private keys or seeds.</p></blockquote>
 <hr />
-<h2 id="macos-prerequisites-system-python-vs-homebrew-python">macOS Prerequisites (System Python vs Homebrew Python)</h2>
+<h2 id="macos-prerequisites-system-python-vs-homebrew-python">macOS Prerequisites (System Python vs Homebrew Python) <a class="doc-h-anchor" href="#macos-prerequisites-system-python-vs-homebrew-python" aria-label="Permalink to macOS Prerequisites (System Python vs Homebrew Python)">#</a></h2>
 <p>macOS system Python (<code>/usr/bin/python3</code>, Python 3.9) links against <strong>LibreSSL 2.8.3</strong>, whose TLS stack predates modern TLS 1.3 and fails with <code>TLSv1_ALERT_PROTOCOL_VERSION</code> against <code>https://faucet.mastercoin.org/</code> and <code>https://signet.mastercoin.org/</code>. Homebrew Python (OpenSSL) works fine.</p>
 <p><code>verify_milestones.py</code> handles this automatically: when <code>urllib</code> fails with an SSL/TLS error — or when <code>ssl.OPENSSL_VERSION</code> is LibreSSL &lt; 3.x — it retries via system <code>/usr/bin/curl</code> (Apple SecureTransport, modern TLS), so <code>--live</code> works out-of-the-box with no extra setup. If both paths fail it prints an actionable hint. As an alternative you can install Homebrew Python (<code>brew install python</code>) and rerun with that <code>python3</code>.</p>
 <hr />
-<h2 id="honest-framing-read-first">Honest Framing (Read First)</h2>
+<h2 id="honest-framing-read-first">Honest Framing (Read First) <a class="doc-h-anchor" href="#honest-framing-read-first" aria-label="Permalink to Honest Framing (Read First)">#</a></h2>
 <div class="table-scroll"><table><thead><tr><th>Architecture Layer</th><th>Role</th><th>Security / Cost Profile</th><th>Live Status</th></tr></thead><tbody><tr><td><strong>Native Mastercoin-Layer PQ</strong> (<code>MCQR</code> hash-only L1 recovery + Plonky3 STARK shielded pool <code>smscp1...</code> / Hybrid-PQ <code>tmsc1...</code>)</td><td><strong>Everyday workhorse</strong> — private, post-quantum transfers inside the Mastercoin layer</td><td>Seconds on CPU (sub-second in <code>--release</code>), <strong>zero GPU grinding</strong>, ordinary Bitcoin fee</td><td><strong>Live on Public Bitcoin Signet</strong> (<a href="https://signet.mastercoin.org/" target="_blank" rel="noopener">signet.mastercoin.org</a>, <a href="https://faucet.mastercoin.org/" target="_blank" rel="noopener">faucet.mastercoin.org</a>); <strong>OFF on Mainnet</strong> (<code>NEVER_ACTIVATED_BLOCK</code>, gated on #306)</td></tr>
 <tr><td><strong>QSB / PQSB-SegWit / PQB (#65)</strong> (<code>3...</code> / <code>2...</code> P2SH-P2WSH)</td><td><strong>Bitcoin L1 UTXO vault complement</strong> — protects raw L1 UTXOs behind a hash-based Bitcoin Script</td><td>Hash-grinding applies <strong>only</strong> at the L1 vault boundary. Mainnet #65 used <strong><code>bits80</code></strong>: <strong>~80 bits classical in-flight</strong> during the mempool window (~40-bit Grover query bound) and <strong>~150 bits</strong> (<code>153.29</code> bits) <strong>at rest</strong>. Config A QSB remains the higher-assurance treasury line.</td><td><strong>Confirmed on Bitcoin Mainnet</strong> (block <code>981,797</code>) and <strong>Public Bitcoin Signet</strong> (block <code>336,864</code>)</td></tr>
 <tr><td><strong>Trustless BTC ↔ XMR Atomic Swaps (#30)</strong> (<code>mastercoin-swap</code>)</td><td><strong>Zero-custodian cross-chain settlement</strong> via BIP-340 Schnorr adaptors + 128-round <code>secp256k1 ↔ ed25519</code> DLEQ + BIP-68 CSV refund</td><td>Zero external <code>crates.io</code> dependencies; standard Taproot key-path claim + script-path timeout refund</td><td><strong>Verified &amp; CLOSED</strong> on Public Bitcoin Signet ↔ Monero Stagenet and Regtest ↔ Stagenet (PR #232)</td></tr></tbody></table></div>
 <hr />
-<h2 id="what-each-milestone-verifies">What Each Milestone Verifies</h2>
-<h3 id="milestone-30-btc-xmr-atomic-swap">Milestone #30 — BTC ↔ XMR Atomic Swap</h3>
-<ul><li><strong>Live Signet Proof (<code>--live</code>):</strong> Queries <code>https://mempool.space/signet/api</code> to verify:</li><li><strong>Signet P2TR Lock Tx:</strong> <a href="https://mempool.space/signet/tx/4f804166bffa4b7b5471fb5ce5733f43a91fd9579dfaecaaee3eba181302813e" target="_blank" rel="noopener">undefined</a> — confirmed in Signet block <code>335,944</code>, funding <code>20,000</code> sats to Taproot address <code>tb1p3uygclnky8qzu8rwvghts5525fg3y8areer5sc6h90l2e3zhjcnqpd86cu</code> (<code>vout 0</code>).</li><li><strong>Signet Taproot Schnorr Claim Tx:</strong> <a href="https://mempool.space/signet/tx/386bda9658123b6d64f6ebf3f993dbb0efb2eeeaf7fabf7a82126e74b7aabcac" target="_blank" rel="noopener">undefined</a> — confirmed in Signet block <code>335,945</code>, spending <code>vout 0</code> with a single 64-byte BIP-340 Schnorr witness signature (revealing the adaptor secret used to sweep the Monero Stagenet lock).</li><li><strong>Recorded Monero Stagenet Proof Links (PR #232 / <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/CLEARINGHOUSE-AND-PRIVATE-LINK.md" target="_blank" rel="noopener">CLEARINGHOUSE-AND-PRIVATE-LINK.md</a>):</strong></li><li>Stagenet lock: <a href="https://stagenet.xmrchain.net/tx/0e24d5e8ed2cb7e5f3954cd0be999431570504369de47dc3ea6b223c40e220d0" target="_blank" rel="noopener">undefined</a></li><li>Stagenet witness-extracted sweep: <a href="https://stagenet.xmrchain.net/tx/f874488cfd728b4469e31943b8fa0b4c6843144e84d8f7df968c1e54375eb8e0" target="_blank" rel="noopener">undefined</a></li><li><strong>Local Rust Swap Test Commands:</strong> ``<code>sh cargo test --manifest-path rust/Cargo.toml -p mastercoin-swap --test live_btc_xmr_swap_e2e cargo test --manifest-path rust/Cargo.toml -p mastercoin-swap --test stage_e_live_and_recovery </code>`<code> (Pass </code>--with-cargo<code> to </code>verify_milestones.py<code> to execute </code>live_btc_xmr_swap_e2e` automatically.)</li></ul>
-<h3 id="milestone-65-mainnet-signet-btc-only-qsb-spend-mastercoin-pqsb-spend-btc">Milestone #65 — Mainnet &amp; Signet BTC-only QSB Spend (<code>mastercoin-pqsb spend-btc</code>)</h3>
+<h2 id="what-each-milestone-verifies">What Each Milestone Verifies <a class="doc-h-anchor" href="#what-each-milestone-verifies" aria-label="Permalink to What Each Milestone Verifies">#</a></h2>
+<h3 id="milestone-30-btc-xmr-atomic-swap">Milestone #30 — BTC ↔ XMR Atomic Swap <a class="doc-h-anchor" href="#milestone-30-btc-xmr-atomic-swap" aria-label="Permalink to Milestone #30 — BTC ↔ XMR Atomic Swap">#</a></h3>
+<ul><li><strong>Live Signet Proof (<code>--live</code>):</strong> Queries <code>https://mempool.space/signet/api</code> to verify:</li><li><strong>Signet P2TR Lock Tx:</strong> <a href="https://mempool.space/signet/tx/4f804166bffa4b7b5471fb5ce5733f43a91fd9579dfaecaaee3eba181302813e" target="_blank" rel="noopener">undefined</a> — confirmed in Signet block <code>335,944</code>, funding <code>20,000</code> sats to Taproot address <code>tb1p3uygclnky8qzu8rwvghts5525fg3y8areer5sc6h90l2e3zhjcnqpd86cu</code> (<code>vout 0</code>).</li><li><strong>Signet Taproot Schnorr Claim Tx:</strong> <a href="https://mempool.space/signet/tx/386bda9658123b6d64f6ebf3f993dbb0efb2eeeaf7fabf7a82126e74b7aabcac" target="_blank" rel="noopener">undefined</a> — confirmed in Signet block <code>335,945</code>, spending <code>vout 0</code> with a single 64-byte BIP-340 Schnorr witness signature (revealing the adaptor secret used to sweep the Monero Stagenet lock).</li><li><strong>Recorded Monero Stagenet Proof Links (PR #232 / <a href="/docs/clearinghouse-private-link.html">CLEARINGHOUSE-AND-PRIVATE-LINK.md</a>):</strong></li><li>Stagenet lock: <a href="https://stagenet.xmrchain.net/tx/0e24d5e8ed2cb7e5f3954cd0be999431570504369de47dc3ea6b223c40e220d0" target="_blank" rel="noopener">undefined</a></li><li>Stagenet witness-extracted sweep: <a href="https://stagenet.xmrchain.net/tx/f874488cfd728b4469e31943b8fa0b4c6843144e84d8f7df968c1e54375eb8e0" target="_blank" rel="noopener">undefined</a></li><li><strong>Local Rust Swap Test Commands:</strong> ``<code>sh cargo test --manifest-path rust/Cargo.toml -p mastercoin-swap --test live_btc_xmr_swap_e2e cargo test --manifest-path rust/Cargo.toml -p mastercoin-swap --test stage_e_live_and_recovery </code>`<code> (Pass </code>--with-cargo<code> to </code>verify_milestones.py<code> to execute </code>live_btc_xmr_swap_e2e` automatically.)</li></ul>
+<h3 id="milestone-65-mainnet-signet-btc-only-qsb-spend-mastercoin-pqsb-spend-btc">Milestone #65 — Mainnet &amp; Signet BTC-only QSB Spend (<code>mastercoin-pqsb spend-btc</code>) <a class="doc-h-anchor" href="#milestone-65-mainnet-signet-btc-only-qsb-spend-mastercoin-pqsb-spend-btc" aria-label="Permalink to Milestone #65 — Mainnet &amp; Signet BTC-only QSB Spend (mastercoin-pqsb spend-btc)">#</a></h3>
 <ul><li><strong>Bitcoin Mainnet Confirmed Spend (<code>bits80</code>, live via <code>https://mempool.space/api</code>):</strong></li><li><strong>Txid:</strong> <a href="https://mempool.space/tx/4164f23ff822136509cba0c4b0dd5d541c2c3d2040d6a549eb1d19ccff3db27a" target="_blank" rel="noopener">undefined</a></li><li><strong>Block:</strong> <code>981,797</code> (<code>00000000000000000001fedb5793bd05cda55c1e2f0e6323c084bf9c9d757335</code>)</li><li><strong>Input:</strong> <code>101,600</code> sats from one-time P2SH-P2WSH lock <code>3BsBWERe7x1LoiW7kDrBe13E3zPkYQv7tJ</code> (funding tx <code>e61aac926e14a14372b41d0ce947a9106bb376540128d77f44c3a1670f904739</code>, <code>vout 1</code>)</li><li><strong>Output:</strong> Single P2PKH output of <code>91,600</code> sats to <code>1K74q3yPqAa7uanr9NLPGBCFQXXvuCt45K</code></li><li><strong>Fee / Weight / Script:</strong> <code>10,000</code> sats fee, <code>4,708</code> WU (<code>1,177</code> vB), <code>45</code> witness items (<code>44</code> stack items + <code>2,526</code>-byte / <code>201</code>-op P2WSH witness script), <code>35</code>-byte P2SH <code>scriptSig</code>, <strong><code>0</code> <code>OP_RETURN</code> outputs</strong> (pure BTC-only)</li><li><strong>Grind Hit Parameters:</strong> <code>locktime = 1798324762</code>, <code>sequence = 3551041063</code>, <code>mu = 1</code></li><li><strong>Honest <code>bits80</code> Caveat:</strong> ~80 bits classical in-flight resistance during the mempool window (~40-bit Grover query bound), ~150 bits (<code>153.29</code> bits) at rest. Not Config A treasury strength.</li><li><strong>Public Bitcoin Signet Confirmed Rehearsal (<code>rehearsal56</code>, live via <code>https://mempool.space/signet/api</code>):</strong></li><li><strong>Txid:</strong> <a href="https://mempool.space/signet/tx/bd21b7c1cb17739dc79219deefd34b71049f0cb3f6c7cfdf3fb247f6fee4d855" target="_blank" rel="noopener">undefined</a></li><li><strong>Block:</strong> <code>336,864</code> (<code>0000000ffb323ff258a891212582e812778b4e5fe1dc1a3650eec5bcdb5dbc9d</code>)</li><li><strong>Input / Outputs / Fee / Weight:</strong> <code>10,000</code> sats from <code>2NG7m6bH7EnDWxANes3Zhf15jFnmGRzmWWv</code> → <code>8,000</code> sats across 2 P2PKH outputs (<code>7,454</code> + <code>546</code>), <code>2,000</code> sat fee, <code>4,847</code> WU (<code>1,212</code> vB), <code>45</code> witness items (<code>2,526</code>-byte script), <strong><code>0</code> <code>OP_RETURN</code> outputs</strong>.</li><li><strong>Offline Gate 2 Math Check:</strong> Automatically executes <code>contrib/mastercoin/tools/pqsb_gate2_math.py</code> (<code>GATE 2 DERIVATION OK</code>), independently reproducing the <code>153.29</code>-bit at-rest and <code>bits80</code>/<code>bits88</code>/<code>bits95</code>/<code>bits96</code> owner-trial derivations.</li></ul>
-<h3 id="milestone-751-shielded-quantum-safe-mastercoin-transfer-signet-rehearsal">Milestone #751 — Shielded Quantum-Safe Mastercoin Transfer (Signet Rehearsal)</h3>
+<h3 id="milestone-751-shielded-quantum-safe-mastercoin-transfer-signet-rehearsal">Milestone #751 — Shielded Quantum-Safe Mastercoin Transfer (Signet Rehearsal) <a class="doc-h-anchor" href="#milestone-751-shielded-quantum-safe-mastercoin-transfer-signet-rehearsal" aria-label="Permalink to Milestone #751 — Shielded Quantum-Safe Mastercoin Transfer (Signet Rehearsal)">#</a></h3>
 <ul><li><strong>Wraps <code>contrib/mastercoin/tools/signet_pq_try_it.py</code> (PR #867):</strong></li><li><strong>Live checks (<code>--live</code>):</strong> Read-only reachability check on <strong>https://faucet.mastercoin.org/</strong> (never auto-claims) + live consensus verification against <strong>https://signet.mastercoin.org/</strong> (<code>https://signet-api.mastercoin.org/summary</code> and <code>/tx/&lt;txid&gt;</code>) confirming the <code>#767</code> Signet <code>Shield -&gt; Private Transfer -&gt; Unshield</code> loop and cross-checking Signet tip height against <code>mempool.space/signet</code>.</li><li><strong>Custom Signet Txid Check:</strong> Pass <code>--verify-txid &lt;64_HEX_TXID&gt;</code> to query your own broadcast Signet reveal tx on <code>signet-api.mastercoin.org</code>.</li><li><strong>Local Rust Rehearsal (<code>--with-cargo</code>):</strong> Runs <code>signet_pq_try_it.py</code>'s local <code>tmsc1...</code> Hybrid-PQ address check, offline Plonky3 STARK <code>Shield -&gt; Transfer -&gt; Unshield</code> loop (<code>smscp1...</code>), and in-process <code>mastercoin-consensus-ffi::Pool</code> acceptance test.</li><li><strong>Mainnet Gate:</strong> Mainnet shielded activation remains parked at <code>NEVER_ACTIVATED_BLOCK</code> pending #306 (audit, canonical spent-registry repair, and guaranteed unilateral exit bar).</li></ul>
 <hr />
-<h2 id="running-the-unit-tests">Running the Unit Tests</h2>
+<h2 id="running-the-unit-tests">Running the Unit Tests <a class="doc-h-anchor" href="#running-the-unit-tests" aria-label="Permalink to Running the Unit Tests">#</a></h2>
 <div class="doc-code-wrap"><div class="doc-code-lang">sh</div><pre><code>python3 -m unittest contrib/mastercoin/tools/test_verify_milestones.py -v</code></pre></div>
 <p><em>(Also auto-discovered by CI under <code>contrib/mastercoin/tools/tests/</code>.)</em></p>
 <hr />
-<h2 id="related-documentation">Related Documentation</h2>
-<ul><li><a href="/docs/signet-pq-try-it.html">SIGNET-PQ-TRY-IT.md</a> — Detailed 2-minute Signet everyday PQ shielded walkthrough (#751)</li><li><a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/PQSB-SIGNET-REHEARSAL-65.md" target="_blank" rel="noopener">PQSB-SIGNET-REHEARSAL-65.md</a> — #65 PQSB-SegWit rehearsal report, vectors, and safety checklist</li><li><a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/CLEARINGHOUSE-AND-PRIVATE-LINK.md" target="_blank" rel="noopener">CLEARINGHOUSE-AND-PRIVATE-LINK.md</a> — #30 BTC ↔ XMR swap proofs and multi-rail clearinghouse guide</li><li><a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/HASH-ONLY-CRYPTO-RESILIENCE.md" target="_blank" rel="noopener">HASH-ONLY-CRYPTO-RESILIENCE.md</a> — Native <code>MCQR</code> hash-only L1 recovery architecture</li><li><a href="/docs/address-formats.html">ADDRESS-FORMATS.md</a> — Complete Mastercoin address prefix guide (<code>1...</code>/<code>3...</code>, <code>qs1...</code>, <code>smscp1...</code>, <code>tmsc1...</code>)</li></ul>
+<h2 id="related-documentation">Related Documentation <a class="doc-h-anchor" href="#related-documentation" aria-label="Permalink to Related Documentation">#</a></h2>
+<ul><li><a href="/docs/signet-pq-try-it.html">SIGNET-PQ-TRY-IT.md</a> — Detailed 2-minute Signet everyday PQ shielded walkthrough (#751)</li><li><a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/PQSB-SIGNET-REHEARSAL-65.md" target="_blank" rel="noopener">PQSB-SIGNET-REHEARSAL-65.md</a> — #65 PQSB-SegWit rehearsal report, vectors, and safety checklist</li><li><a href="/docs/clearinghouse-private-link.html">CLEARINGHOUSE-AND-PRIVATE-LINK.md</a> — #30 BTC ↔ XMR swap proofs and multi-rail clearinghouse guide</li><li><a href="/docs/hash-only-crypto.html">HASH-ONLY-CRYPTO-RESILIENCE.md</a> — Native <code>MCQR</code> hash-only L1 recovery architecture</li><li><a href="/docs/address-formats.html">ADDRESS-FORMATS.md</a> — Complete Mastercoin address prefix guide (<code>1...</code>/<code>3...</code>, <code>qs1...</code>, <code>smscp1...</code>, <code>tmsc1...</code>)</li></ul>
           </div>
 <nav class="doc-pager" aria-label="Adjacent documents">
       <a class="doc-pager-link" href="/docs/signet-pq-try-it.html"><span class="doc-pager-label">← Previous</span><span class="doc-pager-title">Try Post-Quantum Signet</span></a>
-      <a class="doc-pager-link doc-pager-next" href="/docs/security-review-checklist.html"><span class="doc-pager-label">Next →</span><span class="doc-pager-title">Security Review Checklist</span></a>
+      <a class="doc-pager-link doc-pager-next" href="/docs/reproducible-build.html"><span class="doc-pager-label">Next →</span><span class="doc-pager-title">Reproducible Builds (Guix)</span></a>
     </nav>
         </article>
 <aside class="doc-toc" aria-label="On this page"><p class="doc-toc-title">On this page</p><ul><li><a href="#quick-start-one-command">Quick Start (One Command)</a></li>
@@ -211,7 +274,7 @@ python3 contrib/mastercoin/tools/verify_milestones.py --live --with-cargo</code>
     </div>
   </footer>
   <script src="/updates/theme.js?v=20270102c"></script>
-  <script src="/ux.js?v=20270102c"></script>
-  <script src="/docs/docs.js?v=20270102c"></script>
+  <script src="/ux.js?v=20270102d"></script>
+  <script src="/docs/docs.js?v=20270102d"></script>
 </body>
 </html>

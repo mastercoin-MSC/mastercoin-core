@@ -2,16 +2,23 @@
   "use strict";
 
   const filterInput = document.getElementById("docs-filter");
-  if (filterInput) {
+  const catButtons = Array.from(document.querySelectorAll(".docs-cat-pill"));
+  const countEl = document.getElementById("docs-count");
+  if (filterInput || catButtons.length) {
     const cards = Array.from(document.querySelectorAll(".doc-card"));
     const sections = Array.from(document.querySelectorAll(".docs-cat"));
     const empty = document.getElementById("docs-empty");
-    filterInput.addEventListener("input", () => {
-      const q = filterInput.value.trim().toLowerCase();
+    const total = cards.length;
+    let activeCat = "all";
+
+    function applyFilter() {
+      const q = filterInput ? filterInput.value.trim().toLowerCase() : "";
       let shown = 0;
       cards.forEach((card) => {
-        const hay = (card.textContent || "").toLowerCase();
-        const match = !q || hay.includes(q);
+        const cat = card.getAttribute("data-cat") || "";
+        const catMatch = activeCat === "all" || cat === activeCat;
+        const textMatch = !q || (card.textContent || "").toLowerCase().includes(q);
+        const match = catMatch && textMatch;
         card.hidden = !match;
         if (match) shown += 1;
       });
@@ -19,6 +26,24 @@
         sec.hidden = !Array.from(sec.querySelectorAll(".doc-card")).some((c) => !c.hidden);
       });
       if (empty) empty.hidden = shown > 0;
+      if (countEl) {
+        countEl.textContent = "Showing " + shown + " of " + total + " specifications";
+      }
+    }
+
+    if (filterInput) {
+      filterInput.addEventListener("input", applyFilter);
+    }
+    catButtons.forEach((btn) => {
+      btn.addEventListener("click", () => {
+        activeCat = btn.getAttribute("data-cat") || "all";
+        catButtons.forEach((b) => {
+          const isOn = b === btn;
+          b.classList.toggle("is-active", isOn);
+          b.setAttribute("aria-pressed", isOn ? "true" : "false");
+        });
+        applyFilter();
+      });
     });
   }
 

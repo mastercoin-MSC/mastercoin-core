@@ -2120,7 +2120,70 @@ body.cmdk-open { overflow: hidden; }
   .nav-search-kbd { display: none; }
   .nav-search-btn { width: 36px; padding: 0; justify-content: center; }
   .cmdk-foot-hint { display: none; }
-  .hero-telemetry { font-size: 0.72rem; padding: 6px 11px; gap: 4px 6px; }
+  .hero-telemetry { font-size: 0.72rem; padding: 6px 11px; gap: 4px 6px; border-radius: var(--radius-md); max-width: 100%; }
+}
+
+@media (max-width: 640px) {
+  .page-actions .btn,
+  .dl-actions .btn {
+    white-space: normal;
+    text-align: center;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+  }
+  .hero-telemetry > .ht-sep:nth-last-child(2) { display: none; }
+  .hero-telemetry .ht-cta { margin-left: auto; }
+}
+
+.page-actions .btn {
+  max-width: 100%;
+  white-space: normal;
+  text-align: center;
+}
+
+.faucet-status-panel {
+  margin-top: 18px;
+  padding: 20px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--sheet);
+  box-shadow: var(--shadow-sm);
+}
+.faucet-status-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  margin-bottom: 14px;
+}
+.faucet-status-head h2 {
+  margin: 0;
+  font-size: 1.15rem;
+  letter-spacing: -0.02em;
+}
+.faucet-refill-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+  font-size: 0.86rem;
+}
+.faucet-refill-row code {
+  word-break: break-all;
+  font-family: var(--font-mono);
+  font-size: 0.8rem;
+  color: var(--ink);
+}
+.faucet-refill-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
 }
 
 @media (prefers-reduced-motion: reduce) {
