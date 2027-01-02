@@ -1421,11 +1421,27 @@ fn test_rogue_key_and_mempool_rbf_theft_refused_plus_preflight_gate() {
         terms.btc_amount_sats,
         now,
     )
-    .expect_err("mandatory preflight gate must refuse unpinned mainnet escrow bytecode");
+    .expect_err("unpinned mainnet escrow bytecode must refuse before funding BTC");
     assert!(
-        gate_err.to_string().contains("mastercoin-preflight REFUSE_TO_SIGN")
+        gate_err.to_string().contains("expected_escrow_code_hash")
             && gate_err.to_string().contains("immutable_escrow_bytecode_pin"),
         "got: {gate_err}"
+    );
+    assert_eq!(*btc_sends.lock().unwrap(), 0);
+    let preflight_err = run_btc_evm_mandatory_preflight_at_time(
+        &unpinned_adapter,
+        &bundle,
+        &handle,
+        t_pt,
+        r_pt,
+        terms.btc_amount_sats,
+        now,
+    )
+    .expect_err("mandatory preflight gate must refuse unpinned mainnet escrow bytecode");
+    assert!(
+        preflight_err.to_string().contains("mastercoin-preflight REFUSE_TO_SIGN")
+            && preflight_err.to_string().contains("immutable_escrow_bytecode_pin"),
+        "got: {preflight_err}"
     );
     assert_eq!(*btc_sends.lock().unwrap(), 0);
 

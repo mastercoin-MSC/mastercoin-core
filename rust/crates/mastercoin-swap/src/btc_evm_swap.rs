@@ -1586,6 +1586,80 @@ pub fn btc_locker_extract_and_claim_evm(
     timeout: Duration,
     evm_payout_to: Option<&str>,
 ) -> Result<EvmClaimOutcome, SwapError> {
+    let local_now_unix = system_local_now_unix()?;
+    btc_locker_extract_and_claim_evm_with_local_clock(
+        btc_rpc,
+        evm_adapter,
+        bundle,
+        evm_handle,
+        btc_claim_txid,
+        btc_claim_block_hash,
+        claim_sighash,
+        presig,
+        expected_t_pt,
+        min_btc_confs,
+        poll_interval,
+        timeout,
+        evm_payout_to,
+        local_now_unix,
+    )
+}
+
+/// Test-only seam: same as [`btc_locker_extract_and_claim_evm`] but with an
+/// injected local clock. Exists only under the non-default `test-clock` feature.
+#[cfg(feature = "test-clock")]
+#[allow(clippy::too_many_arguments)]
+pub fn btc_locker_extract_and_claim_evm_at_time(
+    btc_rpc: &BitcoinRpcClient,
+    evm_adapter: &EvmAdapter,
+    bundle: &BtcEvmLockBundle,
+    evm_handle: &EvmLockHandle,
+    btc_claim_txid: &str,
+    btc_claim_block_hash: Option<&str>,
+    claim_sighash: &[u8; 32],
+    presig: &Bip340AdaptorPreSig,
+    expected_t_pt: AffinePoint,
+    min_btc_confs: u64,
+    poll_interval: Duration,
+    timeout: Duration,
+    evm_payout_to: Option<&str>,
+    local_now_unix: u64,
+) -> Result<EvmClaimOutcome, SwapError> {
+    btc_locker_extract_and_claim_evm_with_local_clock(
+        btc_rpc,
+        evm_adapter,
+        bundle,
+        evm_handle,
+        btc_claim_txid,
+        btc_claim_block_hash,
+        claim_sighash,
+        presig,
+        expected_t_pt,
+        min_btc_confs,
+        poll_interval,
+        timeout,
+        evm_payout_to,
+        local_now_unix,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn btc_locker_extract_and_claim_evm_with_local_clock(
+    btc_rpc: &BitcoinRpcClient,
+    evm_adapter: &EvmAdapter,
+    bundle: &BtcEvmLockBundle,
+    evm_handle: &EvmLockHandle,
+    btc_claim_txid: &str,
+    btc_claim_block_hash: Option<&str>,
+    claim_sighash: &[u8; 32],
+    presig: &Bip340AdaptorPreSig,
+    expected_t_pt: AffinePoint,
+    min_btc_confs: u64,
+    poll_interval: Duration,
+    timeout: Duration,
+    evm_payout_to: Option<&str>,
+    local_now_unix: u64,
+) -> Result<EvmClaimOutcome, SwapError> {
     let secret = extract_secp_secret_from_confirmed_btc_claim(
         btc_rpc,
         btc_claim_txid,
@@ -1599,11 +1673,12 @@ pub fn btc_locker_extract_and_claim_evm(
         poll_interval,
         timeout,
     )?;
-    let evm_claim_tx_hash = evm_adapter.claim_with_secret_s_b(
+    let evm_claim_tx_hash = evm_adapter.claim_with_secret_s_b_with_local_clock(
         &bundle.evm_params,
         evm_handle,
         &secret.0,
         evm_payout_to,
+        local_now_unix,
     )?;
     Ok(EvmClaimOutcome {
         evm_claim_tx_hash,
@@ -1634,4 +1709,24 @@ pub fn evm_depositor_refund_asset(
     payout_to: Option<&str>,
 ) -> Result<String, SwapError> {
     evm_adapter.refund_with_secret_s_a(&bundle.evm_params, evm_handle, refund_secret_be, payout_to)
+}
+
+/// Test-only seam: same as [`evm_depositor_refund_asset`] but with an
+/// injected local clock. Exists only under the non-default `test-clock` feature.
+#[cfg(feature = "test-clock")]
+pub fn evm_depositor_refund_asset_at_time(
+    evm_adapter: &EvmAdapter,
+    bundle: &BtcEvmLockBundle,
+    evm_handle: &EvmLockHandle,
+    refund_secret_be: &[u8; 32],
+    payout_to: Option<&str>,
+    local_now_unix: u64,
+) -> Result<String, SwapError> {
+    evm_adapter.refund_with_secret_s_a_with_local_clock(
+        &bundle.evm_params,
+        evm_handle,
+        refund_secret_be,
+        payout_to,
+        local_now_unix,
+    )
 }
