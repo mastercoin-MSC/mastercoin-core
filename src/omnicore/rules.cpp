@@ -281,6 +281,7 @@ CMainConsensusParams::CMainConsensusParams()
     AMOUNTBOUNDS_FEATURE_BLOCK = NEVER_ACTIVATED_BLOCK;
     PEGGED_FEATURE_BLOCK = NEVER_ACTIVATED_BLOCK;
     PRIVATE_TRANSFER_FEATURE_BLOCK = NEVER_ACTIVATED_BLOCK;
+    STO_FEE_REMOVAL_FEATURE_BLOCK = NEVER_ACTIVATED_BLOCK;
     // Authority rotation is not scheduled on mainnet yet; the steward sender
     // sets ship inert until a rotation height is set in a future release
     AUTHORITY_ROTATION_BLOCK = NEVER_ACTIVATED_BLOCK;
@@ -339,6 +340,7 @@ CTestNetConsensusParams::CTestNetConsensusParams()
     AMOUNTBOUNDS_FEATURE_BLOCK = 0;
     PEGGED_FEATURE_BLOCK = NEVER_ACTIVATED_BLOCK;
     PRIVATE_TRANSFER_FEATURE_BLOCK = NEVER_ACTIVATED_BLOCK;
+    STO_FEE_REMOVAL_FEATURE_BLOCK = NEVER_ACTIVATED_BLOCK;
     // Authority is rotated from the start on testnet, so the steward sender
     // sets (and the rotation mechanism itself) are exercised by default
     AUTHORITY_ROTATION_BLOCK = 0;
@@ -396,6 +398,7 @@ CSigNetConsensusParams::CSigNetConsensusParams()
     NONFUNGIBLETOKEN_ISSUER_DATA = 0;
     AMOUNTBOUNDS_FEATURE_BLOCK = 0;
     PRIVATE_TRANSFER_FEATURE_BLOCK = 0; // Plonky3 private transfers active from genesis on signet (issue #751)
+    STO_FEE_REMOVAL_FEATURE_BLOCK = NEVER_ACTIVATED_BLOCK;
     // Authority is rotated from the start on signet, mirroring testnet
     AUTHORITY_ROTATION_BLOCK = 0;
 }
@@ -453,6 +456,7 @@ CRegTestConsensusParams::CRegTestConsensusParams()
     AMOUNTBOUNDS_FEATURE_BLOCK = NEVER_ACTIVATED_BLOCK;
     PEGGED_FEATURE_BLOCK = NEVER_ACTIVATED_BLOCK;
     PRIVATE_TRANSFER_FEATURE_BLOCK = 0; // Plonky3 private transfers active from genesis on regtest (issue #751)
+    STO_FEE_REMOVAL_FEATURE_BLOCK = NEVER_ACTIVATED_BLOCK;
     // Authority is rotated from the start on regtest, mirroring testnet
     AUTHORITY_ROTATION_BLOCK = 0;
 }
@@ -719,6 +723,9 @@ bool ActivateFeature(uint16_t featureId, int activationBlock, uint32_t minClient
         case FEATURE_PRIVATE_TRANSFER:
             MutableConsensusParams().PRIVATE_TRANSFER_FEATURE_BLOCK = activationBlock;
         break;
+        case FEATURE_STO_FEE_REMOVAL:
+            MutableConsensusParams().STO_FEE_REMOVAL_FEATURE_BLOCK = activationBlock;
+        break;
         default:
             supported = false;
         break;
@@ -817,6 +824,9 @@ bool DeactivateFeature(uint16_t featureId, int transactionBlock)
         case FEATURE_PRIVATE_TRANSFER:
             MutableConsensusParams().PRIVATE_TRANSFER_FEATURE_BLOCK = NEVER_ACTIVATED_BLOCK;
         break;
+        case FEATURE_STO_FEE_REMOVAL:
+            MutableConsensusParams().STO_FEE_REMOVAL_FEATURE_BLOCK = NEVER_ACTIVATED_BLOCK;
+        break;
         default:
             return false;
         break;
@@ -857,6 +867,7 @@ std::string GetFeatureName(uint16_t featureId)
         case FEATURE_AMOUNTBOUNDS: return "Reject oversized token amounts";
         case FEATURE_PEGGED: return "Protocol-level pegged currencies";
         case FEATURE_PRIVATE_TRANSFER: return "Plonky3 private transfers verified on-chain, carried in one taproot script envelope on input 0";
+        case FEATURE_STO_FEE_REMOVAL: return "Remove per-recipient Send To Owners fee";
 
         default: return "Unknown feature";
     }
@@ -930,6 +941,9 @@ bool IsFeatureActivated(uint16_t featureId, int transactionBlock)
         break;
         case FEATURE_PRIVATE_TRANSFER:
             activationBlock = params.PRIVATE_TRANSFER_FEATURE_BLOCK;
+        break;
+        case FEATURE_STO_FEE_REMOVAL:
+            activationBlock = params.STO_FEE_REMOVAL_FEATURE_BLOCK;
         break;
         default:
             return false;

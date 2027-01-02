@@ -1678,9 +1678,20 @@ impl OmniState {
                     return Err("SendToOwners produced zero receivers".to_string());
                 }
 
-                // STO transfer fee parity (src/omnicore/tx.cpp:1449-1484):
-                // v0 (same property): 1 willet/owner; v1 (cross-property): 1000 willets/owner.
-                let fee_per_owner: u64 = if distribution_property == property_id {
+                // STO transfer fee parity (src/omnicore/tx.cpp
+                // logicMath_SendToOwners): before FEATURE_STO_FEE_REMOVAL
+                // (28), v0 packets pay 1 willet/owner and v1 packets pay
+                // 1000 willets/owner -- by packet version, not by whether
+                // the distribution property equals the sent property. From
+                // feature 28 activation the MSC/TMSC fee is zero, with no
+                // additional STO-specific BTC fee floor: the only fee is
+                // the normal Bitcoin transaction fee under existing
+                // Bitcoin relay policy.
+                let sto_fee_removed =
+                    self.feature_active(crate::dex::FEATURE_STO_FEE_REMOVAL, block_height);
+                let fee_per_owner: u64 = if sto_fee_removed {
+                    0
+                } else if payload_version(tx) == 0 {
                     1
                 } else {
                     1_000
@@ -3441,6 +3452,7 @@ fn known_feature_id(feature_id: u16) -> bool {
     matches!(
         feature_id,
         1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 26
+            | 28
     )
 }
 

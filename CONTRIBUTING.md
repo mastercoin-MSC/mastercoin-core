@@ -63,12 +63,18 @@ it, and nobody needs permission to use it or to help build it.
 - **No tolls.** The protocol charges nothing and requires nothing — not
   its own token, not anyone's approval. Where a cost exists, it is
   Bitcoin's fee, paid to miners. One legacy exception is still live: the
-  Send-To-Owners rule charges a willet of MSC (or TMSC) per recipient,
-  the one place a sender must still hold MSC. Its removal is planned
-  (maintainer decision, 30 Dec 2026), leaving only the normal Bitcoin
-  transaction fee paid to miners, with no STO-specific fee floor; the
-  current rule stays in effect until the removal consensus change is
-  activated (no activation date yet).
+  2013 Send-To-Owners rule charges a willet of MSC (or TMSC) per
+  recipient, the one place a sender must still hold MSC. Its removal
+  is planned (maintainer decision, 30 Dec 2026), leaving only the
+  normal Bitcoin transaction fee paid to miners, with no
+  STO-specific fee floor; the current rule stays in effect until the
+  removal consensus change is activated (no activation date yet).
+  This branch builds that removal behind `FEATURE_STO_FEE_REMOVAL`
+  (28), parked at `NEVER_ACTIVATED_BLOCK`. The 30 Dec 2026 decision
+  overrides the older Discussion #315 (18 Dec 2026) proposal for an
+  STO-specific BTC miner-fee floor: no such floor is implemented, and
+  after activation the only fee is the normal Bitcoin transaction
+  fee under existing Bitcoin relay policy.
 - **Nothing promised.** We make no claims about price and no promises to
   holders. What we publish is what is true, including the parts that are
   unfinished or wrong — errata over spin, every time.

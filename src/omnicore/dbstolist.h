@@ -12,6 +12,8 @@
 
 #include <string>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace interfaces {
 class Wallet;
@@ -37,6 +39,13 @@ public:
     void printStats();
     void printAll();
     void recordSTOReceive(const std::string&, const uint256&, int, uint32_t, uint64_t);
+    /** Records all recipients of one STO and the MSC/TMSC fee actually
+     *  charged (willets) in a single write batch. */
+    void recordSTOReceives(const std::vector<std::pair<std::string, uint64_t>>&, const uint256&, int, uint32_t, uint64_t fee);
+    /** Retrieves the fee recorded by recordSTOReceives. Returns false for
+     *  STOs recorded before fee records existed (legacy history, where the
+     *  fee is always the per-version per-recipient fee). */
+    bool getSTOFee(const uint256& txid, int nBlock, uint64_t* fee);
 };
 
 namespace mastercore

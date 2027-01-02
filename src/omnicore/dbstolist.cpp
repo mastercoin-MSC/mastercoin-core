@@ -52,6 +52,17 @@ struct CTxAddressKey {
     }
 };
 
+struct CTxFeeKey {
+    static constexpr uint8_t prefix = 'f';
+    uint256 hash;
+    int block = 0;
+
+    SERIALIZE_METHODS(CTxFeeKey, obj) {
+        READWRITE(obj.hash);
+        READWRITE(Using<VarintSigned>(obj.block));
+    }
+};
+
 void CMPSTOList::getRecipients(const uint256& txid, const std::string& filterAddress, UniValue* recipientArray, uint64_t* total, uint64_t* numRecipients, interfaces::Wallet* iWallet)
 {
     bool filter = true; //default
@@ -116,6 +127,12 @@ int CMPSTOList::deleteAboveBlock(int blockNum)
         ++n_found;
         batch.Delete(it.Key());
     }
+    for (CDBaseIterator it{NewIterator(), CTxFeeKey{}}; it; ++it) {
+        auto key = it.Key<CTxFeeKey>();
+        if (key.block < blockNum) continue;
+        ++n_found;
+        batch.Delete(it.Key());
+    }
     WriteBatch(batch);
     PrintToLog("%s(%d); stodb updated records= %d\n", __func__, blockNum, n_found);
     return n_found;
@@ -142,4 +159,20 @@ void CMPSTOList::recordSTOReceive(const std::string& address, const uint256 &txi
 {
     bool status = Write(CTxAddressKey{txid, address, nBlock, propertyId}, amount);
     PrintToLog("%s(%d): add record: (%s) \n", __func__, nBlock, status ? "OK" : "NOK");
+}
+
+void CMPSTOList::recordSTOReceives(const std::vector<std::pair<std::string, uint64_t>>& recipients, const uint256& txid, int nBlock, uint32_t propertyId, uint64_t fee)
+{
+    CDBWriteBatch batch;
+    for (const auto& recipient : recipients) {
+        batch.Write(CTxAddressKey{txid, recipient.first, nBlock, propertyId}, recipient.second);
+    }
+    batch.Write(CTxFeeKey{txid, nBlock}, fee);
+    bool status = WriteBatch(batch);
+    PrintToLog("%s(%d): add %d records + fee: (%s) \n", __func__, nBlock, (int)recipients.size(), status ? "OK" : "NOK");
+}
+
+bool CMPSTOList::getSTOFee(const uint256& txid, int nBlock, uint64_t* fee)
+{
+    return Read(CTxFeeKey{txid, nBlock}, *fee);
 }

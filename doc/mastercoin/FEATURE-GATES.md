@@ -6,7 +6,7 @@ regenerate with `--markdown`, and verify with `--check` (the drift-detection
 half of the operator-config inventory pattern adopted from Ductor PR #189 —
 see doc/mastercoin/DUCTOR-ADOPTION.md).
 
-Gate count: 35 (mainnet: 20 active, 13 planned, 2 retired). `NEVER (INT_MAX)` means the gate is set to
+Gate count: 36 (mainnet: 20 active, 14 planned, 2 retired). `NEVER (INT_MAX)` means the gate is set to
 `NEVER_ACTIVATED_BLOCK` (`std::numeric_limits<int>::max()`) on that network:
 the feature cannot activate at any real block height there unless a feature-
 activation transaction (or a code change) sets a real height. A gate marked
@@ -16,41 +16,42 @@ transaction at block N: its constructor value is only the pre-activation default
 
 | Gate (activation parameter) | Feature | Mainnet | Testnet | Regtest | Mainnet Disposition | Source |
 |---|---|---|---|---|---|---|
-| AMOUNTBOUNDS_FEATURE_BLOCK | FEATURE_AMOUNTBOUNDS (21) | NEVER (INT_MAX) | 0 | NEVER (INT_MAX) | PLANNED (Phase 3 prereq) | src/omnicore/rules.h:194 |
-| AUTHORITY_ROTATION_BLOCK | — | NEVER (INT_MAX) | 0 | 0 | PLANNED (Phase 3 prereq) | src/omnicore/rules.h:208 |
-| DEXMATH_FEATURE_BLOCK | FEATURE_DEXMATH (5) | 395000 | 0 | NEVER (INT_MAX) | ACTIVE (block 395000) | src/omnicore/rules.h:180 |
-| FEES_FEATURE_BLOCK | FEATURE_FEES (9) | NEVER (INT_MAX) | 0 | NEVER (INT_MAX) | RETIRED (Never (retired)) | src/omnicore/rules.h:186 |
-| FREEDEX_FEATURE_BLOCK | FEATURE_FREEDEX (15) | NEVER (INT_MAX) default; active from 627250 (on-chain activation) | 0 | NEVER (INT_MAX) | ACTIVE (block 627250, on-chain activation) | src/omnicore/rules.h:190 |
-| FREEZENOTICE_FEATURE_BLOCK | FEATURE_FREEZENOTICE (14) | NEVER (INT_MAX) | 0 | NEVER (INT_MAX) | PLANNED (Phase 5) | src/omnicore/rules.h:188 |
-| GRANTEFFECTS_FEATURE_BLOCK | FEATURE_GRANTEFFECTS (4) | 394500 | 0 | NEVER (INT_MAX) | ACTIVE (block 394500) | src/omnicore/rules.h:178 |
-| MSC_ALERT_BLOCK | — | 0 | 0 | 0 | ACTIVE (block 0) | src/omnicore/rules.h:147 |
-| MSC_ANYDATA_BLOCK | — | 0 | 0 | 0 | ACTIVE (block 0) | src/omnicore/rules.h:167 |
-| MSC_BET_BLOCK | FEATURE_BETTING (3) | NEVER (INT_MAX) | NEVER (INT_MAX) | NEVER (INT_MAX) | RETIRED (Never (retired)) | src/omnicore/rules.h:163 |
-| MSC_DELEGATED_ISSUANCE_BLOCK | FEATURE_DELEGATEDISSUANCE (17) | NEVER (INT_MAX) default; active from 702250 (on-chain activation) | 0 | 0 | ACTIVE (block 702250, on-chain activation) | src/omnicore/rules.h:171 |
-| MSC_DEX_BLOCK | — | 290630 | 0 | 0 | ACTIVE (block 290630) | src/omnicore/rules.h:151 |
-| MSC_MANUALSP_BLOCK | — | 323230 | 0 | 0 | ACTIVE (block 323230) | src/omnicore/rules.h:155 |
-| MSC_METADEX_BLOCK | FEATURE_METADEX (2) | 400000 | 0 | 0 | ACTIVE (block 400000) | src/omnicore/rules.h:159 |
-| MSC_NFT_BLOCK | FEATURE_NFTS (20) | NEVER (INT_MAX) | NEVER (INT_MAX) | 0 | PLANNED (Phase 3) | src/omnicore/rules.h:175 |
-| MSC_NONFUNGIBLE_BLOCK | FEATURE_NONFUNGIBLE (16) | NEVER (INT_MAX) default; active from 711500 (on-chain activation) | 0 | 0 | ACTIVE (block 711500, on-chain activation) | src/omnicore/rules.h:169 |
-| MSC_SEND_ALL_BLOCK | FEATURE_SENDALL (6) | 395000 | 0 | 0 | ACTIVE (block 395000) | src/omnicore/rules.h:161 |
-| MSC_SEND_BLOCK | — | 249498 | 0 | 0 | ACTIVE (block 249498) | src/omnicore/rules.h:149 |
-| MSC_SEND_TO_MANY_BLOCK | FEATURE_SEND_TO_MANY (19) | NEVER (INT_MAX) | 0 | 0 | PLANNED (Phase 3) | src/omnicore/rules.h:173 |
-| MSC_SP_BLOCK | — | 297110 | 0 | 0 | ACTIVE (block 297110) | src/omnicore/rules.h:153 |
-| MSC_STOV1_BLOCK | FEATURE_STOV1 (10) | NEVER (INT_MAX) | 0 | NEVER (INT_MAX) | PLANNED (Phase 3/5) | src/omnicore/rules.h:165 |
-| MSC_STO_BLOCK | — | 342650 | 0 | 0 | ACTIVE (block 342650) | src/omnicore/rules.h:157 |
-| MULTISIG_BLOCK | — | 0 | 0 | 0 | ACTIVE (block 0) | src/omnicore/rules.h:134 |
-| NONFUNGIBLETOKEN_ISSUER_DATA | FEATURE_NONFUNGIBLE_ISSUER (18) | NEVER (INT_MAX) | 0 | NEVER (INT_MAX) | PLANNED (Phase 3) | src/omnicore/rules.h:192 |
-| NULLDATA_BLOCK | FEATURE_CLASS_C (1) | 395000 | 0 | 0 | ACTIVE (block 395000) | src/omnicore/rules.h:136 |
-| PEGGED_FEATURE_BLOCK | FEATURE_PEGGED (22) | NEVER (INT_MAX) | NEVER (INT_MAX) | NEVER (INT_MAX) | PLANNED (Phase 3 (#38)) | src/omnicore/rules.h:198 |
-| PRIVATE_TRANSFER_FEATURE_BLOCK | FEATURE_PRIVATE_TRANSFER (26) | NEVER (INT_MAX) | NEVER (INT_MAX) | 0 | PLANNED (Issue #751 (Signet/Regtest active; Mainnet parked)) | src/omnicore/rules.h:202 |
-| PUBKEYHASH_BLOCK | — | 0 | 0 | 0 | ACTIVE (block 0) | src/omnicore/rules.h:130 |
-| QSB_BLOCK | — | NEVER (INT_MAX) | 0 | 0 | PLANNED (QSB milestone (#41/#65)) | src/omnicore/rules.h:142 |
-| QSB_ID_V2_BLOCK | — | NEVER (INT_MAX) | 0 | 0 | PLANNED (QSB audit remediation (#118 H-2 / #179)) | src/omnicore/rules.h:144 |
-| SCRIPTHASH_BLOCK | — | 322000 | 0 | 0 | ACTIVE (block 322000) | src/omnicore/rules.h:132 |
-| SPCROWDCROSSOVER_FEATURE_BLOCK | FEATURE_SPCROWDCROSSOVER (7) | 395000 | 0 | NEVER (INT_MAX) | ACTIVE (block 395000) | src/omnicore/rules.h:182 |
-| TRADEALLPAIRS_FEATURE_BLOCK | FEATURE_TRADEALLPAIRS (8) | 438500 | 0 | NEVER (INT_MAX) | ACTIVE (block 438500) | src/omnicore/rules.h:184 |
-| WITNESS_V0_BLOCK | — | NEVER (INT_MAX) | 0 | 0 | PLANNED (Phase 2/3 L1 friction) | src/omnicore/rules.h:138 |
-| WITNESS_V1_BLOCK | — | NEVER (INT_MAX) | 0 | 0 | PLANNED (Phase 2/3 L1 friction) | src/omnicore/rules.h:140 |
+| AMOUNTBOUNDS_FEATURE_BLOCK | FEATURE_AMOUNTBOUNDS (21) | NEVER (INT_MAX) | 0 | NEVER (INT_MAX) | PLANNED (Phase 3 prereq) | src/omnicore/rules.h:196 |
+| AUTHORITY_ROTATION_BLOCK | — | NEVER (INT_MAX) | 0 | 0 | PLANNED (Phase 3 prereq) | src/omnicore/rules.h:214 |
+| DEXMATH_FEATURE_BLOCK | FEATURE_DEXMATH (5) | 395000 | 0 | NEVER (INT_MAX) | ACTIVE (block 395000) | src/omnicore/rules.h:182 |
+| FEES_FEATURE_BLOCK | FEATURE_FEES (9) | NEVER (INT_MAX) | 0 | NEVER (INT_MAX) | RETIRED (Never (retired)) | src/omnicore/rules.h:188 |
+| FREEDEX_FEATURE_BLOCK | FEATURE_FREEDEX (15) | NEVER (INT_MAX) default; active from 627250 (on-chain activation) | 0 | NEVER (INT_MAX) | ACTIVE (block 627250, on-chain activation) | src/omnicore/rules.h:192 |
+| FREEZENOTICE_FEATURE_BLOCK | FEATURE_FREEZENOTICE (14) | NEVER (INT_MAX) | 0 | NEVER (INT_MAX) | PLANNED (Phase 5) | src/omnicore/rules.h:190 |
+| GRANTEFFECTS_FEATURE_BLOCK | FEATURE_GRANTEFFECTS (4) | 394500 | 0 | NEVER (INT_MAX) | ACTIVE (block 394500) | src/omnicore/rules.h:180 |
+| MSC_ALERT_BLOCK | — | 0 | 0 | 0 | ACTIVE (block 0) | src/omnicore/rules.h:149 |
+| MSC_ANYDATA_BLOCK | — | 0 | 0 | 0 | ACTIVE (block 0) | src/omnicore/rules.h:169 |
+| MSC_BET_BLOCK | FEATURE_BETTING (3) | NEVER (INT_MAX) | NEVER (INT_MAX) | NEVER (INT_MAX) | RETIRED (Never (retired)) | src/omnicore/rules.h:165 |
+| MSC_DELEGATED_ISSUANCE_BLOCK | FEATURE_DELEGATEDISSUANCE (17) | NEVER (INT_MAX) default; active from 702250 (on-chain activation) | 0 | 0 | ACTIVE (block 702250, on-chain activation) | src/omnicore/rules.h:173 |
+| MSC_DEX_BLOCK | — | 290630 | 0 | 0 | ACTIVE (block 290630) | src/omnicore/rules.h:153 |
+| MSC_MANUALSP_BLOCK | — | 323230 | 0 | 0 | ACTIVE (block 323230) | src/omnicore/rules.h:157 |
+| MSC_METADEX_BLOCK | FEATURE_METADEX (2) | 400000 | 0 | 0 | ACTIVE (block 400000) | src/omnicore/rules.h:161 |
+| MSC_NFT_BLOCK | FEATURE_NFTS (20) | NEVER (INT_MAX) | NEVER (INT_MAX) | 0 | PLANNED (Phase 3) | src/omnicore/rules.h:177 |
+| MSC_NONFUNGIBLE_BLOCK | FEATURE_NONFUNGIBLE (16) | NEVER (INT_MAX) default; active from 711500 (on-chain activation) | 0 | 0 | ACTIVE (block 711500, on-chain activation) | src/omnicore/rules.h:171 |
+| MSC_SEND_ALL_BLOCK | FEATURE_SENDALL (6) | 395000 | 0 | 0 | ACTIVE (block 395000) | src/omnicore/rules.h:163 |
+| MSC_SEND_BLOCK | — | 249498 | 0 | 0 | ACTIVE (block 249498) | src/omnicore/rules.h:151 |
+| MSC_SEND_TO_MANY_BLOCK | FEATURE_SEND_TO_MANY (19) | NEVER (INT_MAX) | 0 | 0 | PLANNED (Phase 3) | src/omnicore/rules.h:175 |
+| MSC_SP_BLOCK | — | 297110 | 0 | 0 | ACTIVE (block 297110) | src/omnicore/rules.h:155 |
+| MSC_STOV1_BLOCK | FEATURE_STOV1 (10) | NEVER (INT_MAX) | 0 | NEVER (INT_MAX) | PLANNED (Phase 3/5) | src/omnicore/rules.h:167 |
+| MSC_STO_BLOCK | — | 342650 | 0 | 0 | ACTIVE (block 342650) | src/omnicore/rules.h:159 |
+| MULTISIG_BLOCK | — | 0 | 0 | 0 | ACTIVE (block 0) | src/omnicore/rules.h:136 |
+| NONFUNGIBLETOKEN_ISSUER_DATA | FEATURE_NONFUNGIBLE_ISSUER (18) | NEVER (INT_MAX) | 0 | NEVER (INT_MAX) | PLANNED (Phase 3) | src/omnicore/rules.h:194 |
+| NULLDATA_BLOCK | FEATURE_CLASS_C (1) | 395000 | 0 | 0 | ACTIVE (block 395000) | src/omnicore/rules.h:138 |
+| PEGGED_FEATURE_BLOCK | FEATURE_PEGGED (22) | NEVER (INT_MAX) | NEVER (INT_MAX) | NEVER (INT_MAX) | PLANNED (Phase 3 (#38)) | src/omnicore/rules.h:200 |
+| PRIVATE_TRANSFER_FEATURE_BLOCK | FEATURE_PRIVATE_TRANSFER (26) | NEVER (INT_MAX) | NEVER (INT_MAX) | 0 | PLANNED (Issue #751 (Signet/Regtest active; Mainnet parked)) | src/omnicore/rules.h:204 |
+| PUBKEYHASH_BLOCK | — | 0 | 0 | 0 | ACTIVE (block 0) | src/omnicore/rules.h:132 |
+| QSB_BLOCK | — | NEVER (INT_MAX) | 0 | 0 | PLANNED (QSB milestone (#41/#65)) | src/omnicore/rules.h:144 |
+| QSB_ID_V2_BLOCK | — | NEVER (INT_MAX) | 0 | 0 | PLANNED (QSB audit remediation (#118 H-2 / #179)) | src/omnicore/rules.h:146 |
+| SCRIPTHASH_BLOCK | — | 322000 | 0 | 0 | ACTIVE (block 322000) | src/omnicore/rules.h:134 |
+| SPCROWDCROSSOVER_FEATURE_BLOCK | FEATURE_SPCROWDCROSSOVER (7) | 395000 | 0 | NEVER (INT_MAX) | ACTIVE (block 395000) | src/omnicore/rules.h:184 |
+| STO_FEE_REMOVAL_FEATURE_BLOCK | FEATURE_STO_FEE_REMOVAL (28) | NEVER (INT_MAX) | NEVER (INT_MAX) | NEVER (INT_MAX) | PLANNED (Pending maintainer activation) | src/omnicore/rules.h:208 |
+| TRADEALLPAIRS_FEATURE_BLOCK | FEATURE_TRADEALLPAIRS (8) | 438500 | 0 | NEVER (INT_MAX) | ACTIVE (block 438500) | src/omnicore/rules.h:186 |
+| WITNESS_V0_BLOCK | — | NEVER (INT_MAX) | 0 | 0 | PLANNED (Phase 2/3 L1 friction) | src/omnicore/rules.h:140 |
+| WITNESS_V1_BLOCK | — | NEVER (INT_MAX) | 0 | 0 | PLANNED (Phase 2/3 L1 friction) | src/omnicore/rules.h:142 |
 
 ## Phase 1 — Mainnet `NEVER_ACTIVATED_BLOCK` Dispositions
 
@@ -72,6 +73,7 @@ transaction at block N: its constructor value is only the pre-activation default
 | PRIVATE_TRANSFER_FEATURE_BLOCK | PLANNED | Issue #751 (Signet/Regtest active; Mainnet parked) | Plonky3 hash-only STARK private transfers verified on-chain (issue #751); active from genesis on signet and regtest, parked at NEVER_ACTIVATED_BLOCK on mainnet pending explicit activation. |
 | QSB_BLOCK | PLANNED | QSB milestone (#41/#65) | Quantum-Safe Bitcoin bare script spend authorization. |
 | QSB_ID_V2_BLOCK | PLANNED | QSB audit remediation (#118 H-2 / #179) | Height-gated switch of QSB Omni destination identity (QSBHash) from commitment-only Hash160 (v1) to full-script Hash160 (v2). |
+| STO_FEE_REMOVAL_FEATURE_BLOCK | PLANNED | Pending maintainer activation | Remove the per-recipient MSC/TMSC fee for Send-To-Owners (tx type 3); parked at NEVER_ACTIVATED_BLOCK on all networks pending an explicit activation decision. |
 | WITNESS_V0_BLOCK | PLANNED | Phase 2/3 L1 friction | Native SegWit (bc1q) support to reduce L1 transaction vsize and fees. |
 | WITNESS_V1_BLOCK | PLANNED | Phase 2/3 L1 friction | Taproot (bc1p) support to reduce L1 transaction vsize and fees. |
 

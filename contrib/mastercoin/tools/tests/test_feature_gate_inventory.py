@@ -145,7 +145,7 @@ class TestParsers(unittest.TestCase):
         result = inv.build_inventory(repo_root)
         self.assertEqual(result["unparsed"], [])
         self.assertEqual(result["feature_gate_missing"], {})
-        self.assertEqual(result["gate_count"], 35)
+        self.assertEqual(result["gate_count"], 36)
         by_param = {g["parameter"]: g for g in result["gates"]}
         self.assertEqual(by_param["MSC_BET_BLOCK"]["disposition"]["status"], "RETIRED")
         self.assertEqual(by_param["FEES_FEATURE_BLOCK"]["disposition"]["status"], "RETIRED")
@@ -166,6 +166,13 @@ class TestParsers(unittest.TestCase):
         self.assertFalse(priv["heights"]["regtest"]["never"])
         self.assertEqual(priv["heights"]["regtest"]["value"], 0)
         self.assertEqual(priv["disposition"]["status"], "PLANNED")
+        sto_fee = by_param["STO_FEE_REMOVAL_FEATURE_BLOCK"]
+        self.assertEqual(sto_fee["feature"]["constant"], "FEATURE_STO_FEE_REMOVAL")
+        self.assertEqual(sto_fee["feature"]["id"], 28)
+        self.assertTrue(sto_fee["heights"]["mainnet"]["never"])
+        self.assertTrue(sto_fee["heights"]["testnet"]["never"])
+        self.assertTrue(sto_fee["heights"]["regtest"]["never"])
+        self.assertEqual(sto_fee["disposition"]["status"], "PLANNED")
         # FEATURE_FREEDEX (15): NEVER in the mainnet constructor, but activated on
         # mainnet by an on-chain feature activation at block 627250 (April 2020).
         freedex = by_param["FREEDEX_FEATURE_BLOCK"]
