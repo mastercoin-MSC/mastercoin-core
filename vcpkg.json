@@ -6,12 +6,23 @@
     "boost-multi-index"
   ],
   "default-features": [
+    "omni",
     "qt",
     "tests",
     "wallet",
     "zeromq"
   ],
   "features": {
+    "omni": {
+      "description": "Enable Omni (Mastercoin) layer Boost headers",
+      "dependencies": [
+        "boost-algorithm",
+        "boost-lexical-cast",
+        "boost-multiprecision",
+        "boost-rational",
+        "boost-signals2"
+      ]
+    },
     "qt": {
       "description": "Build GUI, Qt 6",
       "dependencies": [

@@ -13,6 +13,9 @@ class OmniDelegation(BitcoinTestFramework):
         self.setup_clean_chain = True
         self.extra_args = [['-omniactivationallowsender=any']]
 
+    def skip_test_if_missing_module(self):
+        self.skip_if_no_wallet()
+
     def run_test(self):
         self.log.info("Test delegation of token issuance")
 
@@ -272,4 +275,4 @@ class OmniDelegation(BitcoinTestFramework):
 
 
 if __name__ == '__main__':
-    OmniDelegation().main()
+    OmniDelegation(__file__).main()

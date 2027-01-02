@@ -17,7 +17,7 @@ concurrency:
 
 jobs:
   build-and-smoke:
-    name: Linux CMake build + Freeze check + Omni unit & regtest smoke
+    name: Linux CMake build + Freeze check + Omni unit, functional & regtest smoke
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -65,13 +65,45 @@ jobs:
             -DBUILD_BENCH=OFF \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          cmake --build build --target bitcoind bitcoin-cli test_bitcoin -j"$(nproc)"
+          cmake --build build --target bitcoind bitcoin-cli mastercoin-aliases test_bitcoin -j"$(nproc)"
+          test -L build/bin/mastercoind && test -L build/bin/mastercoin-cli
+          test -L build/bin/omnicored && test -L build/bin/omnicore-cli
+          ./build/bin/mastercoind --version | head -n 1
+          ./build/bin/mastercoin-cli --version | head -n 1
           ccache -s
 
       - name: Run Omni Core unit test suites
         run: |
           set -euo pipefail
           ./build/bin/test_bitcoin --run_test='omnicore_*' --report_level=short
+
+      - name: Run Omni Core functional test suite (test/functional/omni_*.py)
+        run: |
+          set -euo pipefail
+          LOG="$(mktemp)"
+          trap 'rm -f "$LOG"' EXIT
+          ./build/test/functional/test_runner.py -j"$(nproc)" test/functional/omni_*.py | tee "$LOG"
+          python3 -c '
+          import re, sys
+          text = open(sys.argv[1], encoding="utf-8").read()
+          passed = re.findall(r"^(omni_[a-z0-9_]+\.py)\s+\|\s+.*Passed", text, re.M)
+          skipped = re.findall(r"^(omni_[a-z0-9_]+\.py)\s+\|\s+.*Skipped", text, re.M)
+          failed = re.findall(r"^(omni_[a-z0-9_]+\.py)\s+\|\s+.*Failed", text, re.M)
+          expected_pass = {
+              "omni_clientexpiry.py", "omni_deactivation.py", "omni_dexversionsspec.py",
+              "omni_feecache.py", "omni_freedexspec.py", "omni_freeze.py",
+              "omni_metadexphase3.py", "omni_metadexprices.py", "omni_reorg.py",
+              "omni_stov1.py",
+          }
+          expected_skip = {
+              "omni_calculate_fee.py", "omni_delegation.py",
+              "omni_nonfungibletokens.py", "omni_safeaddress.py",
+          }
+          assert not failed, f"Failed tests: {failed}"
+          assert set(passed) == expected_pass, f"Passed mismatch: {sorted(passed)}"
+          assert set(skipped) == expected_skip, f"Skipped mismatch: {sorted(skipped)}"
+          print(f"Verified Omni functional suite: {len(passed)} passed, {len(skipped)} wallet-gated skipped, 0 failed")
+          ' "$LOG"
 
       - name: Live regtest Omni runtime, RPC & persistence smoke test
         run: |
@@ -184,3 +216,152 @@ jobs:
           echo "Consensus hash after fork reorg @ 105: $HASH_REORG"
           NEW_TIP="$NEW_TIP" CHASH_104="$CHASH_104" CHASH_105="$CHASH_105" python3 -c 'import json,os,sys; d=json.load(sys.stdin); assert d["block"] == 105 and d["blockhash"] == os.environ["NEW_TIP"] and d["consensushash"] == os.environ["CHASH_104"] and d["consensushash"] != os.environ["CHASH_105"], d' <<< "$HASH_REORG"
           echo "Core 32.1 Stage 2B unit + regtest Omni state mutation, restart persistence & fork reorg rollback PASSED!"
+
+  build-macos:
+    name: macOS CMake build + Omni unit tests + aliases
+    runs-on: macos-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Homebrew dependencies
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
+        run: |
+          set -euo pipefail
+          PKGS=()
+          command -v cmake >/dev/null 2>&1 || PKGS+=(cmake)
+          command -v ninja >/dev/null 2>&1 || PKGS+=(ninja)
+          command -v pkg-config >/dev/null 2>&1 || PKGS+=(pkg-config)
+          command -v ccache >/dev/null 2>&1 || PKGS+=(ccache)
+          brew list --formula boost >/dev/null 2>&1 || PKGS+=(boost)
+          brew list --formula libevent >/dev/null 2>&1 || PKGS+=(libevent)
+          if [ "${#PKGS[@]}" -gt 0 ]; then
+            brew install --quiet "${PKGS[@]}"
+          fi
+          which cmake ninja pkg-config ccache
+          cmake --version | head -n 1
+          ninja --version
+          clang --version | head -n 1
+
+      - name: Set ccache directory
+        run: echo "CCACHE_DIR=${RUNNER_TEMP}/ccache_dir" >> "$GITHUB_ENV"
+
+      - name: Cache ccache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-32.1-nowallet-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('CMakeLists.txt', 'src/CMakeLists.txt', 'src/omnicore/CMakeLists.txt') }}
+          restore-keys: |
+            ccache-32.1-nowallet-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Configure & build bitcoind, bitcoin-cli, test_bitcoin, mastercoin-aliases
+        run: |
+          set -euo pipefail
+          ccache --max-size=2G
+          # cmake/ccache.cmake automatically adds ccache as launcher when WITH_CCACHE=ON (default).
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DENABLE_IPC=OFF \
+            -DENABLE_OMNI=ON \
+            -DENABLE_WALLET=OFF \
+            -DBUILD_GUI=OFF \
+            -DBUILD_TESTS=ON \
+            -DBUILD_BENCH=OFF
+          cmake --build build --target bitcoind bitcoin-cli test_bitcoin mastercoin-aliases -j"$(sysctl -n hw.ncpu)"
+          test -L build/bin/mastercoind && test -L build/bin/mastercoin-cli
+          test -L build/bin/omnicored && test -L build/bin/omnicore-cli
+          ./build/bin/mastercoind --version | head -n 1
+          ./build/bin/mastercoin-cli --version | head -n 1
+          ccache -s
+
+      - name: Run Omni Core unit test suites
+        run: |
+          set -euo pipefail
+          ./build/bin/test_bitcoin --run_test='omnicore_*' --report_level=short
+
+  build-windows:
+    name: Windows MSVC/vcpkg CMake build + Omni unit tests
+    # Core 32.1 requires MSVC >= 18.3 (Visual Studio 2026; preset vs2026 in CMakePresets.json).
+    # windows-2022 only ships VS 2022 (17.14), so match upstream ci.yml's public GA runner.
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 60
+    env:
+      PYTHONUTF8: 1
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Import Visual Studio env vars
+        run: py -3 .github/ci-windows.py "standard" github_import_vs_env
+
+      - name: Verify tool versions and VCPKG_ROOT
+        run: |
+          set -euo pipefail
+          if [ -z "${VCPKG_ROOT:-}" ] && [ -n "${VCPKG_INSTALLATION_ROOT:-}" ]; then
+            echo "VCPKG_ROOT=${VCPKG_INSTALLATION_ROOT}" >> "$GITHUB_ENV"
+            VCPKG_ROOT="${VCPKG_INSTALLATION_ROOT}"
+          fi
+          test -n "${VCPKG_ROOT:-}"
+          echo "VCPKG_ROOT=$VCPKG_ROOT"
+          cmake --version | head -n 1
+          msbuild.exe -version | tail -n 1
+          echo "VCToolsVersion=${VCToolsVersion-}"
+          py -3 --version
+
+      - name: Cache vcpkg downloads and binary archives
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/AppData/Local/vcpkg/archives
+            ~/AppData/Local/vcpkg/downloads/*
+            !~/AppData/Local/vcpkg/downloads/tools
+          key: vcpkg-32.1-nowallet-${{ runner.os }}-${{ env.VCToolsVersion }}-${{ hashFiles('vcpkg.json', 'CMakePresets.json') }}
+          restore-keys: |
+            vcpkg-32.1-nowallet-${{ runner.os }}-
+
+      - name: Configure bitcoind, bitcoin-cli, test_bitcoin (ENABLE_OMNI=ON, ENABLE_WALLET=OFF, ENABLE_IPC=OFF)
+        run: |
+          set -euo pipefail
+          # Match .github/ci-windows.py: x64-windows-release avoids building unused debug vcpkg ports.
+          # Restrict vcpkg manifest features to 'tests;omni' (boost-multi-index + boost-test + Omni Boost headers).
+          cmake_args=(
+            -B build
+            --preset=vs2026
+            -DVCPKG_HOST_TRIPLET=x64-windows-release
+            -DVCPKG_TARGET_TRIPLET=x64-windows-release
+            -DVCPKG_MANIFEST_NO_DEFAULT_FEATURES=ON
+            '-DVCPKG_MANIFEST_FEATURES=tests;omni'
+            -DENABLE_IPC=OFF
+            -DENABLE_OMNI=ON
+            -DENABLE_WALLET=OFF
+            -DBUILD_GUI=OFF
+            -DWITH_ZMQ=OFF
+            -DBUILD_TESTS=ON
+            -DBUILD_BENCH=OFF
+          )
+          if ! cmake "${cmake_args[@]}"; then
+            echo "Configure failed (possible transient vcpkg fetch error); retrying once..."
+            sleep 12
+            cmake "${cmake_args[@]}"
+          fi
+
+      - name: Build bitcoind, bitcoin-cli, test_bitcoin
+        run: |
+          set -euo pipefail
+          cmake --build build --config Release --target bitcoind bitcoin-cli test_bitcoin -j"$(nproc)"
+          ./build/bin/Release/bitcoind.exe --version | head -n 1
+          ./build/bin/Release/bitcoin-cli.exe --version | head -n 1
+
+      - name: Run Omni Core unit test suites
+        run: |
+          set -euo pipefail
+          ./build/bin/Release/test_bitcoin.exe --run_test='omnicore_*' --report_level=short

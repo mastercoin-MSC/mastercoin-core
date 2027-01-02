@@ -227,6 +227,12 @@ include(AddBoostIfNeeded)
 add_boost_if_needed()
 endif()
 
+if(ENABLE_OMNI AND TARGET Boost::headers)
+  # src/node/interface_ui.h exposes Omni boost::signals2 signals to targets
+  # (such as bitcoin_common) that link core_interface without Boost::headers.
+  target_link_libraries(core_interface INTERFACE Boost::headers)
+endif()
+
 if(ENABLE_WALLET)
   if(VCPKG_TARGET_TRIPLET)
     # Use of the `unofficial::` namespace is a vcpkg package manager convention.
@@ -642,6 +648,50 @@ add_subdirectory(doc)
 
 add_subdirectory(src)
 
+# Mastercoin / Omni user-facing binary aliases (kept in root CMakeLists.txt
+# outside the frozen src/CMakeLists.txt consensus build gate).
+if(ENABLE_OMNI AND UNIX)
+  set(_mastercoin_alias_targets)
+  if(TARGET bitcoind)
+    add_custom_target(mastercoind
+      COMMAND ${CMAKE_COMMAND} -E create_symlink $<TARGET_FILE_NAME:bitcoind> $<TARGET_FILE_DIR:bitcoind>/omnicored
+      COMMAND ${CMAKE_COMMAND} -E create_symlink $<TARGET_FILE_NAME:bitcoind> $<TARGET_FILE_DIR:bitcoind>/mastercoind
+      DEPENDS bitcoind
+      COMMENT "Creating omnicored and mastercoind symlink aliases"
+    )
+    list(APPEND _mastercoin_alias_targets mastercoind)
+    install(CODE "
+      execute_process(COMMAND \"${CMAKE_COMMAND}\" -E create_symlink bitcoind \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_BINDIR}/omnicored\")
+      execute_process(COMMAND \"${CMAKE_COMMAND}\" -E create_symlink bitcoind \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_BINDIR}/mastercoind\")
+    " COMPONENT bitcoind)
+  endif()
+  if(TARGET bitcoin-cli)
+    add_custom_target(mastercoin-cli
+      COMMAND ${CMAKE_COMMAND} -E create_symlink $<TARGET_FILE_NAME:bitcoin-cli> $<TARGET_FILE_DIR:bitcoin-cli>/omnicore-cli
+      COMMAND ${CMAKE_COMMAND} -E create_symlink $<TARGET_FILE_NAME:bitcoin-cli> $<TARGET_FILE_DIR:bitcoin-cli>/mastercoin-cli
+      DEPENDS bitcoin-cli
+      COMMENT "Creating omnicore-cli and mastercoin-cli symlink aliases"
+    )
+    list(APPEND _mastercoin_alias_targets mastercoin-cli)
+    install(CODE "
+      execute_process(COMMAND \"${CMAKE_COMMAND}\" -E create_symlink bitcoin-cli \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_BINDIR}/omnicore-cli\")
+      execute_process(COMMAND \"${CMAKE_COMMAND}\" -E create_symlink bitcoin-cli \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_BINDIR}/mastercoin-cli\")
+    " COMPONENT bitcoin-cli)
+  endif()
+  if(TARGET bitcoin-qt)
+    add_custom_target(mastercoin-qt
+      COMMAND ${CMAKE_COMMAND} -E create_symlink $<TARGET_FILE_NAME:bitcoin-qt> $<TARGET_FILE_DIR:bitcoin-qt>/omnicore-qt
+      COMMAND ${CMAKE_COMMAND} -E create_symlink $<TARGET_FILE_NAME:bitcoin-qt> $<TARGET_FILE_DIR:bitcoin-qt>/mastercoin-qt
+      DEPENDS bitcoin-qt
+      COMMENT "Creating omnicore-qt and mastercoin-qt symlink aliases"
+    )
+    list(APPEND _mastercoin_alias_targets mastercoin-qt)
+  endif()
+  if(_mastercoin_alias_targets)
+    add_custom_target(mastercoin-aliases ALL DEPENDS ${_mastercoin_alias_targets})
+  endif()
+endif()
+
 include(Maintenance)
 setup_split_debug_script()
 add_windows_deploy_target()
@@ -674,6 +724,7 @@ message("  bitcoin-chainstate (experimental) ... ${BUILD_UTIL_CHAINSTATE}")
 message("  libbitcoinkernel (experimental) ..... ${BUILD_KERNEL_LIB}")
 message("  kernel-test (experimental) .......... ${BUILD_KERNEL_TEST}")
 message("Optional features:")
+message("  Omni (Mastercoin) layer ............. ${ENABLE_OMNI}")
 message("  wallet support ...................... ${ENABLE_WALLET}")
 message("  external signer ..................... ${ENABLE_EXTERNAL_SIGNER}")
 message("  ZeroMQ .............................. ${WITH_ZMQ}")
