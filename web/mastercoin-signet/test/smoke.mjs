@@ -91,4 +91,23 @@ assert.equal(classifyMcpt("invalid/refused by Mastercoin Core #767 consensus"), 
 assert.equal(classifyMcpt("CANONICAL (UNVERIFIED)"), "badge-warn");
 assert.equal(classifyMcpt("valid: applied by Mastercoin Core #767 consensus"), "badge-ok");
 
+// 6. Disclosed EVM USDC/USDT Proxy Dollar verifier & mandatory risk disclosure checks
+for (const id of [
+  "proxy-por-verifier",
+  "evm-chain-id",
+  "evm-asset",
+  "evm-vault-addr",
+  "evm-check-out",
+  "por-inspect-form",
+  "por-rep-input",
+  "por-inspect-out",
+]) {
+  assert.ok(html.includes(`id="${id}"`), `Missing #${id} in index.html`);
+}
+assert.match(js, /renderRiskDisclosureBanner/, "Missing renderRiskDisclosureBanner helper in app.js");
+assert.match(js, /initProxyPorVerifier/, "Missing initProxyPorVerifier in app.js");
+assert.match(js, /\/evm-reserve\//, "Missing /evm-reserve/ endpoint in app.js");
+assert.match(js, /\/por\/inspect/, "Missing /por/inspect endpoint in app.js");
+assert.match(js, /Undercollateralized EVM Reserve Vault/, "Missing undercollateralized EVM vault badge in app.js");
+
 console.log("mastercoin-signet smoke test: PASS");

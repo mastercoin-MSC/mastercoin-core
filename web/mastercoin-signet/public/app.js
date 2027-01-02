@@ -474,11 +474,70 @@
     `;
   }
 
+  function renderRiskDisclosureBanner(disclosure, evmReserve, actualSupply) {
+    const disc = disclosure || {
+      backing_model: "undisclosed_offchain",
+      trust_tier_badge: "Undisclosed Off-Chain Custody (Verify Report)",
+      upstream_freeze_risk: true,
+      custody_model: "Undisclosed Reserve Model (bare 72-byte MCPR1 digest)",
+      freeze_risk_summary:
+        "No reserve_report.json disclosure is attached to this anchor. Holders must inspect the published reserve report and dual BIP-340 attestation to determine whether funds rely on a bank, Circle/Tether EVM vault, or bankless mBTC bond.",
+      shielding_note:
+        "Shielding into smsc1/msc1 hides Mastercoin senders, recipients, and internal amounts inside Plonky3 STARKs, but cannot remove upstream issuer/custodian freeze power over the backing reserve.",
+    };
+    const isZeroFreeze = disc.upstream_freeze_risk === false;
+    const badgeCls = isZeroFreeze ? "badge-ok" : "badge-warn";
+    const evm = evmReserve || disc.evm_reserve || null;
+
+    let evmHtml = "";
+    if (evm) {
+      const lc = evm.live_check || {};
+      const expUrl = safeHttpsUrl(evm.vault_explorer_url);
+      let liveBalCell = '<span class="badge badge-warn">RPC Unconfigured</span>';
+      if (lc.ok === true && lc.formatted != null) {
+        if (evm.evm_covers_l1_supply === false) {
+          liveBalCell = `<span class="badge badge-err">${escapeHtml(lc.formatted)} ${escapeHtml(String(evm.asset || "").toUpperCase())} (Undercollateralized)</span>`;
+        } else if (evm.evm_covers_l1_supply === true) {
+          liveBalCell = `<span class="badge badge-ok">${escapeHtml(lc.formatted)} ${escapeHtml(String(evm.asset || "").toUpperCase())} (${fmtNum(evm.evm_coverage_bps)} bps)</span>`;
+        } else {
+          liveBalCell = `<span class="badge badge-brand">${escapeHtml(lc.formatted)} ${escapeHtml(String(evm.asset || "").toUpperCase())}</span>`;
+        }
+      } else if (lc.rpc_error) {
+        liveBalCell = `<span class="badge badge-warn" title="${escapeHtml(lc.rpc_error)}">${escapeHtml(lc.status || "unavailable")}</span>`;
+      }
+      evmHtml = `
+        <div class="mt-sm">
+          ${renderKvGrid([
+            ["EVM Chain", `${escapeHtml(evm.chain_name || evm.chain_id)} (#${escapeHtml(evm.chain_id)})`],
+            ["Token Contract", evm.canonical_token_pinned ? `<span class="badge badge-ok">Canonical Pinned</span> ${escapeHtml(shortHash(evm.token_contract, 8, 6))}` : `<span class="badge badge-warn">Custom ERC-20</span> ${escapeHtml(shortHash(evm.token_contract, 8, 6))}`],
+            ["Vault Address", expUrl ? `<a class="mono-link" target="_blank" rel="noopener noreferrer" href="${escapeHtml(expUrl)}">${escapeHtml(shortHash(evm.vault_address, 10, 8))} &nearr;</a>` : escapeHtml(shortHash(evm.vault_address, 10, 8))],
+            ["Live EVM Balance", liveBalCell],
+            actualSupply != null ? ["Live Mastercoin L1 Supply", escapeHtml(actualSupply)] : ["Live Mastercoin L1 Supply", ""],
+            lc.block_number != null ? ["EVM Block", fmtNum(lc.block_number)] : ["EVM Block", ""],
+          ])}
+        </div>`;
+    }
+
+    return `
+      <div class="status-card${isZeroFreeze ? "" : " warning"} disclosure-card">
+        <div class="disclosure-head">
+          <strong>Trust &amp; Freeze-Risk Disclosure</strong>
+          <span class="badge ${badgeCls}">${escapeHtml(disc.trust_tier_badge || disc.backing_model || "Disclosed")}</span>
+        </div>
+        <div class="disclosure-body">
+          <div><strong>Custody &amp; Freeze Risk:</strong> ${escapeHtml(disc.freeze_risk_summary || "")}</div>
+          <div class="disclosure-sub"><strong>Shielding Boundary (<code>smsc1</code>/<code>msc1</code>):</strong> ${escapeHtml(disc.shielding_note || "")}</div>
+        </div>
+        ${evmHtml}
+      </div>`;
+  }
+
   function renderMcpr1Card(por, txMeta = {}) {
     const isRejected =
       txMeta.invalid === true ||
       por.issuer_authorized === false ||
       por.supply_covered === false ||
+      por.evm_supply_covered === false ||
       por.expired === true;
     let badgeClass = "badge-warn";
     let badgeText = "L1 Digest Commitment (Off-Chain Audit Sig Required)";
@@ -486,11 +545,13 @@
       badgeClass = "badge-err";
       badgeText = por.issuer_authorized === false
         ? "Spoofed MCPR1 (Sender != Property Issuer)"
-        : por.supply_covered === false
-          ? "Undercollateralized vs Actual L1 Supply"
-          : por.expired === true
-            ? "Expired MCPR1 Anchor"
-            : "Consensus Invalid / Rejected";
+        : por.evm_supply_covered === false
+          ? "Undercollateralized EVM Reserve Vault"
+          : por.supply_covered === false
+            ? "Undercollateralized vs Actual L1 Supply"
+            : por.expired === true
+              ? "Expired MCPR1 Anchor"
+              : "Consensus Invalid / Rejected";
     } else if (por.solvency_verified === true && por.auditor_quorum_verified === true) {
       badgeClass = "badge-ok";
       badgeText = "Auditor Dual-Sig + L1 Supply Verified";
@@ -514,6 +575,7 @@
           <span class="badge ${badgeClass}">${escapeHtml(badgeText)}</span>
         </div>
         <div class="sheet-body">
+          ${renderRiskDisclosureBanner(por.backing_disclosure, null, por.actual_l1_supply)}
           ${warnHtml}
           ${renderKvGrid([
             ["Property ID", `#${escapeHtml(por.property)}`],
@@ -565,6 +627,16 @@
       liveCov != null ? ["Live Coverage", `${fmtNum(liveCov)} bps`] : null,
     ].filter(Boolean);
 
+    const pegDisclosure = {
+      backing_model: "bankless_mbtc_bond",
+      trust_tier_badge: "Bankless mBTC Bond — Zero Issuer Freeze",
+      upstream_freeze_risk: false,
+      freeze_risk_summary:
+        "Zero issuer freeze or arbitrary minting on Mastercoin L1. Residual risks: BTC volatility (>16.7% drop below 120% buffer triggers pro-rata haircuts), >50% oracle quorum capture (bounded by rolling circuit breaker), and underlying mBTC bridge vault security.",
+      shielding_note:
+        "Shielding into smsc1/msc1 hides Mastercoin senders, recipients, and internal transfer amounts inside Plonky3 STARKs; transparent Shield/Unshield edges expose the property ID and boundary amounts.",
+    };
+
     const oracles = pg.oracles || dp.oracles || [];
     return `
       <div class="sheet">
@@ -573,6 +645,7 @@
           ${headerBadge}
         </div>
         <div class="sheet-body">
+          ${renderRiskDisclosureBanner(pegDisclosure, null, null)}
           ${renderKvGrid(rows)}
           ${
             oracles.length
@@ -1117,6 +1190,103 @@
     recompute();
   }
 
+  function initProxyPorVerifier() {
+    const evmForm = document.getElementById("evm-check-form");
+    const evmOut = document.getElementById("evm-check-out");
+    if (evmForm && evmOut) {
+      evmForm.addEventListener("submit", async (ev) => {
+        ev.preventDefault();
+        const chainId = String(document.getElementById("evm-chain-id")?.value || "").trim();
+        const asset = String(document.getElementById("evm-asset")?.value || "").trim().toLowerCase();
+        const vault = String(document.getElementById("evm-vault-addr")?.value || "").trim();
+        const propRaw = String(document.getElementById("evm-prop-id")?.value || "").trim();
+        if (!/^0x[0-9a-fA-F]{40}$/.test(vault) || /^0x0{40}$/i.test(vault)) {
+          evmOut.innerHTML = `<div class="status-card error"><strong>Invalid vault address:</strong> enter a non-zero 0x + 40 hex EVM address.</div>`;
+          return;
+        }
+        let path = `/evm-reserve/${encodeURIComponent(chainId)}/${encodeURIComponent(asset)}/${encodeURIComponent(vault)}`;
+        if (propRaw) {
+          if (!/^[1-9][0-9]*$/.test(propRaw)) {
+            evmOut.innerHTML = `<div class="status-card error"><strong>Invalid property ID:</strong> must be a positive integer.</div>`;
+            return;
+          }
+          path += `?property=${encodeURIComponent(propRaw)}`;
+        }
+        evmOut.innerHTML = `<div class="status-card"><span class="spinner"></span><span>Checking canonical EVM ${escapeHtml(asset.toUpperCase())} vault reserve&hellip;</span></div>`;
+        const { ok, data: d } = await apiGet(path);
+        if (!ok) {
+          evmOut.innerHTML = `<div class="status-card error"><strong>Check failed:</strong> ${escapeHtml(d.error || "API error")}</div>`;
+          return;
+        }
+        evmOut.innerHTML = renderRiskDisclosureBanner(d.backing_disclosure, d.evm_reserve, d.actual_l1_supply);
+      });
+    }
+
+    const porForm = document.getElementById("por-inspect-form");
+    const porOut = document.getElementById("por-inspect-out");
+    if (porForm && porOut) {
+      porForm.addEventListener("submit", async (ev) => {
+        ev.preventDefault();
+        const repJson = String(document.getElementById("por-rep-input")?.value || "").trim();
+        const attText = String(document.getElementById("por-att-input")?.value || "").trim();
+        const txid = String(document.getElementById("por-txid-input")?.value || "").trim();
+        if (!repJson) {
+          porOut.innerHTML = `<div class="status-card error"><strong>Missing report:</strong> paste canonical <code>reserve_report.json</code>.</div>`;
+          return;
+        }
+        const payload = { reserve_report_json: repJson };
+        if (attText) payload.attestation = attText;
+        if (txid) payload.txid = txid;
+
+        porOut.innerHTML = `<div class="status-card"><span class="spinner"></span><span>Inspecting disclosure report &amp; cryptographic bindings&hellip;</span></div>`;
+        let resp;
+        let d;
+        try {
+          resp = await fetch(`${API}/por/inspect`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Accept: "application/json" },
+            body: JSON.stringify(payload),
+          });
+          d = await resp.json();
+        } catch {
+          porOut.innerHTML = `<div class="status-card error"><strong>Network error:</strong> could not reach ${escapeHtml(API)}/por/inspect.</div>`;
+          return;
+        }
+        if (!resp.ok) {
+          porOut.innerHTML = `<div class="status-card error"><strong>Validation failed:</strong> ${escapeHtml(d.error || `HTTP ${resp.status}`)}</div>`;
+          return;
+        }
+        const sigCell = d.dual_sig_verified === true
+          ? '<span class="badge badge-ok">Dual BIP-340 Verified</span>'
+          : d.dual_sig_verified === false
+            ? '<span class="badge badge-err">Invalid / Mismatch</span>'
+            : '<span class="badge badge-warn">Run Offline CLI (No Server Key Check)</span>';
+        const shaCell = d.report_sha_matches === true
+          ? '<span class="badge badge-ok">Matches Attestation</span>'
+          : d.report_sha_matches === false
+            ? '<span class="badge badge-err">Mismatch (Tampered!)</span>'
+            : '<span class="badge">Not Provided</span>';
+        const txCell = d.tx_digest_matches === true
+          ? '<span class="badge badge-ok">Matches On-Chain MCPR1</span>'
+          : d.tx_digest_matches === false
+            ? '<span class="badge badge-err">Mismatch / Missing Anchor</span>'
+            : '<span class="badge">Not Provided</span>';
+        const warnings = Array.isArray(d.warnings) ? d.warnings : [];
+        porOut.innerHTML = `
+          ${renderRiskDisclosureBanner(d.backing_disclosure, null, d.actual_l1_supply)}
+          ${renderKvGrid([
+            ["Report SHA-256", escapeHtml(shortHash(d.report_sha256, 12, 10))],
+            ["Attestation Binding", shaCell],
+            ["Dual BIP-340 Signatures", sigCell],
+            ["On-Chain Anchor Match", txCell],
+          ])}
+          ${warnings.length ? `<p class="proxy-warn-note">${warnings.map((w) => escapeHtml(w)).join(" · ")}</p>` : ""}
+          ${d.verify_cli_command ? `<div class="hash-bar mt-sm"><span>${escapeHtml(d.verify_cli_command)}</span>${copyBtn(d.verify_cli_command, "Copy CLI")}</div>` : ""}
+        `;
+      });
+    }
+  }
+
   function route() {
     const h = location.hash || "";
     const p = location.pathname || "";
@@ -1146,6 +1316,7 @@
   function init() {
     initTheme();
     initPegSimulator();
+    initProxyPorVerifier();
 
     const form = document.getElementById("search-form");
     const input = document.getElementById("q");

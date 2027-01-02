@@ -8,10 +8,14 @@ use mastercoin_tx::SecretKey;
 use mastercoin_wire::hex;
 use mastercoin_wire::Network;
 
+use mastercoin_issuer::evm_reserve::{
+    ReserveDisclosureReport, MAX_RESERVE_REPORT_BYTES,
+};
 use mastercoin_issuer::proof_of_reserve::{
     ReserveAttestation, ReserveClaim, ReserveL1Anchor, ISSUER_POR_DIGEST_TAG,
     MAX_POR_FUTURE_SKEW_SECS,
 };
+use mastercoin_wire::hash::sha256;
 
 const MAX_ATTESTATION_FILE_BYTES: usize = 16 * 1024;
 const MAX_WIF_FILE_BYTES: usize = 128;
@@ -34,6 +38,7 @@ pub struct PorCliFields {
     pub issuer_sig: Option<[u8; 64]>,
     pub auditor_sig: Option<[u8; 64]>,
     pub attestation_file: Option<String>,
+    pub report_file: Option<String>,
     pub report_sha256: Option<[u8; 32]>,
     pub attestation_uri_sha256: Option<[u8; 32]>,
     pub timestamp_unix: Option<u64>,
@@ -59,6 +64,7 @@ impl std::fmt::Debug for PorCliFields {
                 &self.auditor_wif_file.as_ref().map(|_| "<redacted>"),
             )
             .field("attestation_file", &self.attestation_file)
+            .field("report_file", &self.report_file)
             .field("now_unix", &self.now_unix)
             .finish()
     }
@@ -179,17 +185,66 @@ fn bind_wif_network(flag: &str, sk: &SecretKey, tag: &str) -> Result<(), String>
     Ok(())
 }
 
+pub fn load_reserve_report_file(
+    path: &str,
+    expected_network: Option<&str>,
+    expected_property: Option<u32>,
+    expected_sha256: Option<[u8; 32]>,
+) -> Result<(ReserveDisclosureReport, [u8; 32]), String> {
+    let raw = read_capped_file(path, MAX_RESERVE_REPORT_BYTES)?;
+    let report = ReserveDisclosureReport::from_canonical_json(&raw)?;
+    let digest = sha256(raw.as_bytes());
+    if let Some(net) = expected_network {
+        if report.network_tag != net {
+            return Err(format!(
+                "reserve report network_tag '{}' does not match --network-tag '{net}'",
+                report.network_tag
+            ));
+        }
+    }
+    if let Some(pid) = expected_property {
+        if report.property_id != pid {
+            return Err(format!(
+                "reserve report property_id {} does not match --property {pid}",
+                report.property_id
+            ));
+        }
+    }
+    if let Some(pin) = expected_sha256 {
+        if digest != pin {
+            return Err(
+                "reserve report SHA-256 does not match expected --report-sha256 / attestation report_sha256"
+                    .to_string(),
+            );
+        }
+    }
+    Ok((report, digest))
+}
+
 fn claim_from_fields(
     fields: &PorCliFields,
     issuer_pubkey: [u8; 32],
     auditor_pubkey: [u8; 32],
 ) -> Result<ReserveClaim, String> {
+    let network_tag = fields
+        .network_tag
+        .clone()
+        .ok_or("--network-tag is required")?;
+    let property_id = fields.property_id.ok_or("--property is required")?;
+    let report_sha256 = if let Some(path) = fields.report_file.as_deref() {
+        let (_, digest) = load_reserve_report_file(
+            path,
+            Some(&network_tag),
+            Some(property_id),
+            fields.report_sha256,
+        )?;
+        digest
+    } else {
+        fields.report_sha256.ok_or("--report-sha256 or --report-file is required")?
+    };
     Ok(ReserveClaim {
-        network_tag: fields
-            .network_tag
-            .clone()
-            .ok_or("--network-tag is required")?,
-        property_id: fields.property_id.ok_or("--property is required")?,
+        network_tag,
+        property_id,
         epoch: fields.epoch.ok_or("--epoch is required")?,
         l1_circulating_atomic: fields
             .l1_circulating_atomic
@@ -200,7 +255,7 @@ fn claim_from_fields(
             .ok_or("--offchain-reserves is required")?,
         issuer_pubkey,
         auditor_pubkey,
-        report_sha256: fields.report_sha256.ok_or("--report-sha256 is required")?,
+        report_sha256,
         attestation_uri_sha256: fields.attestation_uri_sha256.unwrap_or([0u8; 32]),
         timestamp_unix: fields.timestamp_unix.ok_or("--timestamp is required")?,
         expiry_unix: fields.expiry_unix.ok_or("--expiry is required")?,
@@ -694,6 +749,7 @@ pub fn por_fields_are_set(fields: &PorCliFields) -> bool {
         || fields.issuer_sig.is_some()
         || fields.auditor_sig.is_some()
         || fields.attestation_file.is_some()
+        || fields.report_file.is_some()
         || fields.report_sha256.is_some()
         || fields.attestation_uri_sha256.is_some()
         || fields.timestamp_unix.is_some()
@@ -733,6 +789,7 @@ pub fn reject_inapplicable_por_flags(cmd: &str, fields: &PorCliFields) -> Result
             refuse_set("--issuer-sig", fields.issuer_sig.is_some(), cmd)?;
             refuse_set("--auditor-sig", fields.auditor_sig.is_some(), cmd)?;
             refuse_set("--attestation-file", fields.attestation_file.is_some(), cmd)?;
+            refuse_set("--report-file", fields.report_file.is_some(), cmd)?;
             refuse_set("--report-sha256", fields.report_sha256.is_some(), cmd)?;
             refuse_set(
                 "--attestation-uri-sha256",
@@ -839,6 +896,14 @@ fn pin_attestation_to_caller(
         att.claim.offchain_reserves_atomic,
     )?;
     match_opt_hex32("--report-sha256", fields.report_sha256, att.claim.report_sha256)?;
+    if let Some(path) = fields.report_file.as_deref() {
+        load_reserve_report_file(
+            path,
+            Some(&att.claim.network_tag),
+            Some(att.claim.property_id),
+            Some(att.claim.report_sha256),
+        )?;
+    }
     match_opt_hex32(
         "--attestation-uri-sha256",
         fields.attestation_uri_sha256,
@@ -901,8 +966,51 @@ pub fn verify_mcpr1_against_fields(fields: &PorCliFields) -> Result<String, Stri
     let bytes = hex::decode(raw_hex.trim()).map_err(|_| "--mcpr1-hex is not valid hexadecimal")?;
     let anchor = ReserveL1Anchor::decode(&bytes)?;
     anchor.verify_matches_attestation(&att, now)?;
+    let disclosure_suffix = if let Some(path) = fields.report_file.as_deref() {
+        let (rep, _) = load_reserve_report_file(
+            path,
+            Some(&att.claim.network_tag),
+            Some(att.claim.property_id),
+            Some(att.claim.report_sha256),
+        )?;
+        let evm_json = match &rep.evm_reserve {
+            None => "null".to_string(),
+            Some(ptr) => {
+                let snap_blk = ptr
+                    .snapshot_block
+                    .map(|b| b.to_string())
+                    .unwrap_or_else(|| "null".to_string());
+                let snap_bal = ptr
+                    .snapshot_balance_raw
+                    .map(|b| format!("\"{b}\""))
+                    .unwrap_or_else(|| "null".to_string());
+                format!(
+                    "{{\"chain_id\":{},\"asset\":\"{}\",\"token_contract\":\"{}\",\"canonical_token_pinned\":{},\"token_decimals\":{},\"vault_address\":\"{}\",\"vault_kind\":\"{}\",\"snapshot_block\":{},\"snapshot_balance_raw\":{}}}",
+                    ptr.chain_id,
+                    ptr.asset,
+                    mastercoin_issuer::evm_reserve::format_evm_address(&ptr.token_contract),
+                    if ptr.canonical_token_pinned { "true" } else { "false" },
+                    ptr.token_decimals,
+                    mastercoin_issuer::evm_reserve::format_evm_address(&ptr.vault_address),
+                    ptr.vault_kind.as_str(),
+                    snap_blk,
+                    snap_bal,
+                )
+            }
+        };
+        format!(
+            ",\"backing_model\":\"{}\",\"token_label\":\"{}\",\"l1_freeze_enabled\":{},\"evm_reserve\":{},\"risk_disclosure\":{}",
+            rep.backing_model.as_str(),
+            rep.token_label,
+            if rep.l1_freeze_enabled { "true" } else { "false" },
+            evm_json,
+            rep.risk_disclosure().to_json(),
+        )
+    } else {
+        String::new()
+    };
     Ok(format!(
-        "{{\"ok\":true,\"property_id\":{},\"epoch\":{},\"attestation_digest\":\"{}\",\"now_unix\":{},\"issuer_pubkey\":\"{}\",\"auditor_pubkey\":\"{}\",\"network_tag\":\"{}\",\"anchor_source\":\"{}\"}}",
+        "{{\"ok\":true,\"property_id\":{},\"epoch\":{},\"attestation_digest\":\"{}\",\"now_unix\":{},\"issuer_pubkey\":\"{}\",\"auditor_pubkey\":\"{}\",\"network_tag\":\"{}\",\"anchor_source\":\"{}\"{}}}",
         anchor.property_id,
         anchor.epoch,
         hex::encode(&anchor.attestation_digest),
@@ -910,7 +1018,8 @@ pub fn verify_mcpr1_against_fields(fields: &PorCliFields) -> Result<String, Stri
         hex::encode(&att.claim.issuer_pubkey),
         hex::encode(&att.claim.auditor_pubkey),
         att.claim.network_tag,
-        anchor_source
+        anchor_source,
+        disclosure_suffix
     ))
 }
 
@@ -989,6 +1098,7 @@ mod tests {
             offchain_reserves_atomic: Some(1_050_000_000),
             issuer_wif: Some(wif(11)),
             auditor_wif: Some(wif(12)),
+            report_file: None,
             report_sha256: Some(sha256(b"pilot-report")),
             attestation_uri_sha256: Some([0u8; 32]),
             timestamp_unix: Some(1_767_000_000),

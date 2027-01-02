@@ -105,6 +105,47 @@ python3 contrib/mastercoin/tools/signet_musd_demo.py --online
    ```
    *(Or automate the 4-transaction Signet L1 chain once you know the next `--property-id` via `python3 contrib/mastercoin/tools/signet_musd_demo.py --broadcast-signet --utxo "<txid>:<vout>:<sats>:p2wpkh" --wif-file issuer.wif --property-id <next_id>`.)*
 
+### Option B2 — Disclosed EVM USDC / USDT-Backed Proxy Dollar (`mcpr1_reserve_report_v1`)
+
+For teams holding **1:1 public on-chain USDC or USDT** on Ethereum (`1`), Arbitrum One (`42161`), or Base (`8453`) instead of an off-chain bank account, `mastercoin-issuer reserve-report` emits a canonical JSON disclosure document hashed directly into `MCPR1`'s `report_sha256` (zero changes to the 72-byte L1 anchor wire format).
+
+- **Anti-impersonation & canonical pinning:** Rejects exact trademark labels (`USDC`, `USDT`, `USD Coin`, `Tether`), pins canonical mainnet ERC-20 contracts by default, and rejects EVM testnet chain IDs on `mainnet`.
+- **Mandatory risk & shielding disclosure:** Verifiers (`mastercoin-issuer por-verify`, `signet-api.mastercoin.org`, and `signet.mastercoin.org`) always surface a non-suppressible disclosure stating that **Circle/Tether hold a global EVM freeze/blacklist switch over the backing vault** (even inside an immutable contract). Shielding into `smsc1...`/`msc1...` hides Mastercoin senders, recipients, and internal transfer amounts inside Plonky3 STARKs, **but cannot remove upstream Circle/Tether freeze power over the EVM vault or hide Shield/Unshield edge amounts**.
+
+```sh
+# 1. Generate canonical reserve_report.json (binds Arbitrum One canonical USDC vault)
+./rust/target/release/mastercoin-issuer reserve-report \
+  --backing-model evm_usdc_backed --network-tag signet --property 8 \
+  --token-label "mUSD (Arb USDC-backed)" --l1-freeze-enabled true \
+  --evm-chain-id 42161 --evm-vault 0x1111111111111111111111111111111111111111 \
+  --evm-vault-kind multisig --out reserve_report.json
+
+# 2. Dual-sign MC_ISSUER_POR_V1 attestation binding sha256(reserve_report.json)
+./rust/target/release/mastercoin-issuer por-sign \
+  --network-tag signet --property 8 --epoch 1 \
+  --l1-circulating 10000000000000 --offchain-reserves 10500000000000 \
+  --issuer-wif-file issuer.wif --auditor-wif-file auditor.wif \
+  --report-file reserve_report.json \
+  --timestamp "$(date +%s)" --expiry "$(($(date +%s) + 2592000))" \
+  > por_epoch1.json
+
+# 3. Verify offline (fails closed if even 1 byte of reserve_report.json changes)
+./rust/target/release/mastercoin-issuer por-verify \
+  --issuer-pubkey "<issuer_xonly_64hex>" --auditor-pubkey "<auditor_xonly_64hex>" \
+  --network-tag signet --attestation-file por_epoch1.json \
+  --report-file reserve_report.json
+
+# 4. Anchor the 72-byte MCPR1 digest on Bitcoin L1
+./rust/target/release/mastercoin-issuer anchor-por \
+  --issuer-pubkey "<issuer_xonly_64hex>" --auditor-pubkey "<auditor_xonly_64hex>" \
+  --network-tag signet --attestation-file por_epoch1.json \
+  --report-file reserve_report.json \
+  --utxo "<change_txid>:<vout>:<sats>:p2wpkh:@issuer.wif" \
+  --change "<your_tb1q_address>" --rate 2
+```
+
+Operators hosting `contrib/signet-verifier/verifier.py` can enable live EVM `eth_call` `balanceOf()` cross-checks against `omni_getproperty(prop).totaltokens` by setting `SIGNET_EVM_RPC_42161` / `SIGNET_EVM_RPC_8453` / `SIGNET_EVM_RPC_1` (or `SIGNET_EVM_PUBLIC_RPC=1`), and pin published disclosures in `por-disclosures.json` (`SIGNET_POR_DISCLOSURES_JSON`).
+
 ### Option A (Regtest / Feature-Branch Activation): Bankless `120%` `mBTC`-Backed Phase B `mUSD`
 
 Run the full 6-binary bankless `mBTC` + `mUSD` stack locally in one command via [`regtest_peg_e2e.py`](../../contrib/mastercoin/tools/regtest_peg_e2e.py), or step-by-step:

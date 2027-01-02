@@ -243,6 +243,84 @@
           </div>
         </div>
       </div>
+
+      <div id="proxy-por-verifier" class="sheet proxy-sheet">
+        <div class="sheet-head">
+          <div>
+            <h3 class="sheet-title">Disclosed Proxy Dollar &amp; EVM USDC/USDT Reserve Verifier (<code>mcpr1_reserve_report_v1</code>)</h3>
+          </div>
+          <span class="badge badge-warn">Trust &amp; Freeze-Risk Disclosure Required</span>
+        </div>
+        <div class="sheet-body">
+          <p class="peg-intro">
+            Compare all three USD models on Mastercoin and verify a public EVM USDC/USDT reserve vault directly against live Mastercoin L1 supply. <strong>Plonky3 STARK shielding (<code>smsc1...</code>)</strong> hides senders, recipients, and internal amounts across <strong>all three</strong> models &mdash; but <em>cannot</em> remove Circle/Tether&rsquo;s freeze switch over an upstream EVM reserve vault.
+          </p>
+          <div class="kv-grid proxy-grid">
+            <div class="kv-item">
+              <div class="kv-key">Bank / T-Bill MCPR1</div>
+              <div class="kv-val"><span class="badge badge-warn">Custodial Freeze &amp; Audit Risk</span></div>
+            </div>
+            <div class="kv-item">
+              <div class="kv-key">EVM USDC/USDT Proxy MCPR1</div>
+              <div class="kv-val"><span class="badge badge-warn">Circle/Tether Freeze + Wrapper Risk</span></div>
+            </div>
+            <div class="kv-item">
+              <div class="kv-key">Phase B mBTC-Backed mUSD</div>
+              <div class="kv-val"><span class="badge badge-ok">Zero Issuer Freeze (BTC Volatility/Oracle Risk)</span></div>
+            </div>
+          </div>
+
+          <form id="evm-check-form" class="peg-sim-grid" autocomplete="off">
+            <label class="peg-field">
+              <span class="kv-key">EVM Chain</span>
+              <select id="evm-chain-id" class="peg-input mono">
+                <option value="42161">Arbitrum One (42161)</option>
+                <option value="8453">Base (8453)</option>
+                <option value="1">Ethereum Mainnet (1)</option>
+              </select>
+            </label>
+            <label class="peg-field">
+              <span class="kv-key">Canonical Backing Asset</span>
+              <select id="evm-asset" class="peg-input mono">
+                <option value="usdc">USDC (Circle &middot; 6 decimals)</option>
+                <option value="usdt">USDT (Tether &middot; 6 decimals)</option>
+              </select>
+            </label>
+            <label class="peg-field">
+              <span class="kv-key">EVM Vault Address (0x&hellip;)</span>
+              <input id="evm-vault-addr" class="peg-input mono" type="text" placeholder="0x0000000000000000000000000000000000000000" spellcheck="false" />
+            </label>
+            <label class="peg-field">
+              <span class="kv-key">Mastercoin Property ID (optional)</span>
+              <input id="evm-prop-id" class="peg-input mono" type="number" min="1" step="1" placeholder="e.g. 3" />
+            </label>
+            <div class="proxy-actions">
+              <button id="evm-check-btn" type="submit" class="btn btn-primary">Check Live EVM Reserve</button>
+            </div>
+          </form>
+          <div id="evm-check-out" class="proxy-out" aria-live="polite"></div>
+
+          <details class="json-box proxy-details">
+            <summary>Verify Published <code>por_attestation.json</code> &amp; <code>reserve_report.json</code></summary>
+            <form id="por-inspect-form" class="proxy-form" autocomplete="off">
+              <label class="peg-field proxy-field">
+                <span class="kv-key">Canonical <code>reserve_report.json</code> (from <code>mastercoin-issuer reserve-report --out</code>)</span>
+                <textarea id="por-rep-input" class="peg-input mono proxy-input" rows="3" placeholder='{"schema":"mcpr1_reserve_report_v1",...}' spellcheck="false"></textarea>
+              </label>
+              <label class="peg-field proxy-field">
+                <span class="kv-key">Signed <code>por_attestation.json</code> (optional, checks SHA-256 binding)</span>
+                <textarea id="por-att-input" class="peg-input mono proxy-input" rows="3" placeholder='{"tag":"MC_ISSUER_POR_V1",...}' spellcheck="false"></textarea>
+              </label>
+              <label class="peg-field proxy-field-last">
+                <span class="kv-key">Anchored Signet TXID (optional, 64 hex)</span>
+                <input id="por-txid-input" class="peg-input mono proxy-input" type="text" placeholder="e982190e..." spellcheck="false" />
+              </label>
+              <button id="por-inspect-btn" type="submit" class="btn btn-secondary">Inspect Disclosure &amp; Binding</button>
+              <div id="por-inspect-out" class="mt-md" aria-live="polite"></div>
+            </form>
+          </details>
+        </div>
+      </div>
     </section>
   </main>
 

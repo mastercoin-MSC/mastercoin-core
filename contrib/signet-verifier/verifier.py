@@ -12,10 +12,13 @@ Signet only. Never touches mainnet. Never exposes RPC or credentials.
 import base64
 import hashlib
 import html
+import ipaddress
 import json
 import os
 import re
+import socket
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.error
@@ -1207,6 +1210,650 @@ def mc_decode(txid, blockhash=None):
         pass
     return out
 
+# ---------------------------------------------------------------- EVM proxy-dollar & PoR disclosure
+RESERVE_REPORT_SCHEMA = "mcpr1_reserve_report_v1"
+EVM_ADDR_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
+EVM_UINT256_RE = re.compile(r"^0x[0-9a-fA-F]{64}$")
+EVM_HEX_QTY_RE = re.compile(r"^0x(?:0|[1-9a-fA-F][0-9a-fA-F]*)$")
+EVM_ZERO_ADDR = "0x" + ("0" * 40)
+
+CANONICAL_EVM_CHAINS = {
+    1: {
+        "name": "Ethereum Mainnet",
+        "explorer": "https://etherscan.io",
+        "default_rpc": "https://ethereum-rpc.publicnode.com",
+        "testnet": False,
+    },
+    42161: {
+        "name": "Arbitrum One",
+        "explorer": "https://arbiscan.io",
+        "default_rpc": "https://arbitrum-one-rpc.publicnode.com",
+        "testnet": False,
+    },
+    8453: {
+        "name": "Base",
+        "explorer": "https://basescan.org",
+        "default_rpc": "https://base-rpc.publicnode.com",
+        "testnet": False,
+    },
+    11155111: {
+        "name": "Ethereum Sepolia (Testnet)",
+        "explorer": "https://sepolia.etherscan.io",
+        "default_rpc": "",
+        "testnet": True,
+    },
+    421614: {
+        "name": "Arbitrum Sepolia (Testnet)",
+        "explorer": "https://sepolia.arbiscan.io",
+        "default_rpc": "",
+        "testnet": True,
+    },
+    84532: {
+        "name": "Base Sepolia (Testnet)",
+        "explorer": "https://sepolia.basescan.org",
+        "default_rpc": "",
+        "testnet": True,
+    },
+}
+
+CANONICAL_EVM_TOKENS = {
+    (1, "usdt"): ("0xdac17f958d2ee523a2206206994597c13d831ec7", 6),
+    (1, "usdc"): ("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", 6),
+    (42161, "usdt"): ("0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9", 6),
+    (42161, "usdc"): ("0xaf88d065e77c8cc2239327c5edb3a432268e5831", 6),
+    (8453, "usdt"): ("0xfde4c96c8593536e31f229ea8f37b2ada2699bb2", 6),
+    (8453, "usdc"): ("0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", 6),
+}
+
+_FORBIDDEN_PROXY_LABELS = frozenset(("usdc", "usdt", "usd coin", "tether"))
+_EVM_BAL_CACHE = {}
+_EVM_CACHE_LOCK = threading.Lock()
+_EVM_CACHE_TTL_S = 60
+
+
+def evm_balance_to_willets(raw_units, decimals):
+    """Convert raw ERC-20 integer units to 8-decimal Mastercoin willets (floor if decimals > 8)."""
+    if not isinstance(raw_units, int) or isinstance(raw_units, bool) or raw_units < 0:
+        raise ValueError("raw_units must be a non-negative integer")
+    if not isinstance(decimals, int) or isinstance(decimals, bool) or decimals < 0 or decimals > 18:
+        raise ValueError("decimals must be an integer in 0..=18")
+    if decimals <= 8:
+        return raw_units * (10 ** (8 - decimals))
+    return raw_units // (10 ** (decimals - 8))
+
+
+def _fmt_willets_exact(willets):
+    return "%d.%08d" % (willets // 100_000_000, willets % 100_000_000)
+
+
+def _validate_evm_rpc_url(url):
+    """SSRF-safe HTTPS-only validator rejecting loopback/private/link-local/reserved IPs."""
+    if not isinstance(url, str) or not url.startswith("https://"):
+        raise ValueError("EVM RPC URL must use https://")
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").strip()
+    if not host or parsed.username or parsed.password:
+        raise ValueError("EVM RPC URL must have a plain hostname without credentials")
+    if host.lower() in ("localhost", "ip6-localhost"):
+        raise ValueError("EVM RPC URL cannot target localhost")
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or 443, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError("EVM RPC hostname could not be resolved: %s" % str(exc)[:80])
+    if not infos:
+        raise ValueError("EVM RPC hostname resolved to no addresses")
+    for info in infos:
+        ip_str = info[4][0]
+        ip = ipaddress.ip_address(ip_str)
+        if (
+            ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_reserved
+            or ip.is_unspecified
+        ):
+            raise ValueError("EVM RPC URL resolves to disallowed non-public IP %s" % ip_str)
+    return url
+
+
+def _evm_rpc_url_for_chain(chain_id):
+    env_url = os.environ.get("SIGNET_EVM_RPC_%d" % chain_id, "").strip()
+    if env_url:
+        return env_url
+    if os.environ.get("SIGNET_EVM_PUBLIC_RPC", "").strip() == "1":
+        info = CANONICAL_EVM_CHAINS.get(chain_id)
+        if info and info.get("default_rpc"):
+            return info["default_rpc"]
+    return ""
+
+
+def _evm_jsonrpc_post(url, method, params):
+    _validate_evm_rpc_url(url)
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "mastercoin-signet-verifier/1.0",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=8) as resp:
+        raw = resp.read(65536)
+    parsed = json.loads(raw.decode("utf-8"))
+    if not isinstance(parsed, dict):
+        raise ValueError("invalid JSON-RPC response")
+    if parsed.get("error"):
+        raise ValueError(str(parsed["error"])[:120])
+    return parsed.get("result")
+
+
+def fetch_evm_erc20_balance(chain_id, token_contract, vault_address, decimals=6):
+    """Query ERC-20 balanceOf(vault_address) via env-configured SSRF-safe HTTPS JSON-RPC."""
+    tok = str(token_contract or "").lower()
+    vault = str(vault_address or "").lower()
+    if not isinstance(chain_id, int) or chain_id not in CANONICAL_EVM_CHAINS:
+        return {"ok": False, "status": "unsupported_chain", "rpc_error": "unsupported EVM chain_id"}
+    if not EVM_ADDR_RE.match(tok) or tok == EVM_ZERO_ADDR:
+        return {"ok": False, "status": "invalid_token", "rpc_error": "invalid token_contract"}
+    if not EVM_ADDR_RE.match(vault) or vault == EVM_ZERO_ADDR:
+        return {"ok": False, "status": "invalid_vault", "rpc_error": "invalid vault_address"}
+    if not isinstance(decimals, int) or isinstance(decimals, bool) or decimals < 0 or decimals > 18:
+        return {"ok": False, "status": "invalid_decimals", "rpc_error": "decimals must be 0..=18"}
+
+    rpc_url = _evm_rpc_url_for_chain(chain_id)
+    if not rpc_url:
+        return {
+            "ok": False,
+            "status": "rpc_unconfigured",
+            "rpc_error": "Set SIGNET_EVM_RPC_%d or SIGNET_EVM_PUBLIC_RPC=1 to enable live EVM balance checks" % chain_id,
+        }
+
+    cache_key = (chain_id, tok, vault, decimals)
+    now_m = time.monotonic()
+    with _EVM_CACHE_LOCK:
+        cached = _EVM_BAL_CACHE.get(cache_key)
+        if cached and (now_m - cached[0]) < _EVM_CACHE_TTL_S:
+            return dict(cached[1])
+
+    calldata = "0x70a08231" + ("0" * 24) + vault[2:]
+    try:
+        res_hex = _evm_jsonrpc_post(rpc_url, "eth_call", [{"to": tok, "data": calldata}, "latest"])
+        if not isinstance(res_hex, str) or not EVM_UINT256_RE.match(res_hex):
+            raise ValueError("eth_call returned empty or non-uint256 payload")
+        raw_bal = int(res_hex, 16)
+        willets = evm_balance_to_willets(raw_bal, decimals)
+        blk_num = None
+        try:
+            blk_hex = _evm_jsonrpc_post(rpc_url, "eth_blockNumber", [])
+            if isinstance(blk_hex, str) and EVM_HEX_QTY_RE.match(blk_hex):
+                blk_num = int(blk_hex, 16)
+        except Exception:
+            blk_num = None
+        out = {
+            "ok": True,
+            "status": "live",
+            "raw_balance": str(raw_bal),
+            "willets": willets,
+            "formatted": _fmt_willets_exact(willets),
+            "block_number": blk_num,
+            "rpc_error": None,
+        }
+        with _EVM_CACHE_LOCK:
+            if len(_EVM_BAL_CACHE) > 256:
+                _EVM_BAL_CACHE.clear()
+            _EVM_BAL_CACHE[cache_key] = (now_m, out)
+        return dict(out)
+    except Exception as exc:
+        return {"ok": False, "status": "rpc_error", "rpc_error": str(exc)[:140]}
+
+
+def validate_reserve_report_obj(obj):
+    """Validate an mcpr1_reserve_report_v1 dict and return (normalized_obj, canonical_json, sha256_hex)."""
+    if not isinstance(obj, dict):
+        raise ValueError("reserve report must be a JSON object")
+    req_keys = ("schema", "network_tag", "property_id", "token_label", "backing_model", "l1_freeze_enabled", "evm_reserve")
+    if set(obj.keys()) != set(req_keys):
+        raise ValueError("reserve report must contain exact mcpr1_reserve_report_v1 keys")
+    if obj["schema"] != RESERVE_REPORT_SCHEMA:
+        raise ValueError("unsupported reserve report schema")
+    net = obj["network_tag"]
+    if net not in ("mainnet", "testnet", "signet", "regtest"):
+        raise ValueError("invalid network_tag")
+    pid = obj["property_id"]
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid < 1 or pid > 0xFFFFFFFF:
+        raise ValueError("property_id must be integer >= 1")
+    label = obj["token_label"]
+    if (
+        not isinstance(label, str)
+        or not (1 <= len(label) <= 64)
+        or label != label.strip()
+        or any(ord(c) < 0x20 or ord(c) > 0x7E or c in ('"', "\\") for c in label)
+    ):
+        raise ValueError("token_label must be 1..=64 printable ASCII chars without quotes/backslashes")
+    model = obj["backing_model"]
+    if model not in ("bank_custody_usd", "evm_usdc_backed", "evm_usdt_backed", "bankless_mbtc_bond"):
+        raise ValueError("unsupported backing_model")
+    if model in ("evm_usdc_backed", "evm_usdt_backed") and label.strip().lower() in _FORBIDDEN_PROXY_LABELS:
+        raise ValueError("proxy dollar token_label must not impersonate native USDC/USDT/Tether")
+    l1_freeze = obj["l1_freeze_enabled"]
+    if not isinstance(l1_freeze, bool):
+        raise ValueError("l1_freeze_enabled must be boolean")
+    if model == "bankless_mbtc_bond" and l1_freeze:
+        raise ValueError("bankless_mbtc_bond cannot have l1_freeze_enabled=true")
+
+    evm_in = obj["evm_reserve"]
+    evm_norm = None
+    if model in ("evm_usdc_backed", "evm_usdt_backed"):
+        if not isinstance(evm_in, dict):
+            raise ValueError("evm_reserve object is required for EVM-backed models")
+        ekeys = (
+            "chain_id", "asset", "token_contract", "canonical_token_pinned",
+            "token_decimals", "vault_address", "vault_kind", "snapshot_block", "snapshot_balance_raw",
+        )
+        if set(evm_in.keys()) != set(ekeys):
+            raise ValueError("evm_reserve must contain exact canonical keys")
+        cid = evm_in["chain_id"]
+        if not isinstance(cid, int) or isinstance(cid, bool) or cid not in CANONICAL_EVM_CHAINS:
+            raise ValueError("unsupported evm_reserve.chain_id")
+        if net == "mainnet" and CANONICAL_EVM_CHAINS[cid]["testnet"]:
+            raise ValueError("mainnet reserve report refuses testnet EVM chain_id")
+        expected_asset = "usdc" if model == "evm_usdc_backed" else "usdt"
+        asset = evm_in["asset"]
+        if asset != expected_asset:
+            raise ValueError("evm_reserve.asset does not match backing_model")
+        tok = evm_in["token_contract"]
+        if not isinstance(tok, str) or not EVM_ADDR_RE.match(tok) or tok != tok.lower() or tok == EVM_ZERO_ADDR:
+            raise ValueError("evm_reserve.token_contract must be lowercase non-zero 0x address")
+        pinned = evm_in["canonical_token_pinned"]
+        if not isinstance(pinned, bool):
+            raise ValueError("evm_reserve.canonical_token_pinned must be boolean")
+        dec = evm_in["token_decimals"]
+        if not isinstance(dec, int) or isinstance(dec, bool) or dec < 0 or dec > 18:
+            raise ValueError("evm_reserve.token_decimals must be 0..=18")
+        canon = CANONICAL_EVM_TOKENS.get((cid, asset))
+        if canon is not None:
+            if pinned and (tok != canon[0] or dec != canon[1]):
+                raise ValueError("evm_reserve token_contract/decimals do not match pinned canonical token")
+        elif pinned:
+            raise ValueError("testnet EVM chain cannot set canonical_token_pinned=true")
+        vault = evm_in["vault_address"]
+        if not isinstance(vault, str) or not EVM_ADDR_RE.match(vault) or vault != vault.lower() or vault == EVM_ZERO_ADDR:
+            raise ValueError("evm_reserve.vault_address must be lowercase non-zero 0x address")
+        vkind = evm_in["vault_kind"]
+        if vkind not in ("multisig", "immutable_contract", "eoa_custodian"):
+            raise ValueError("invalid evm_reserve.vault_kind")
+        sblk = evm_in["snapshot_block"]
+        if sblk is not None and (not isinstance(sblk, int) or isinstance(sblk, bool) or sblk < 0):
+            raise ValueError("evm_reserve.snapshot_block must be uint or null")
+        sbal = evm_in["snapshot_balance_raw"]
+        if sbal is not None:
+            if not isinstance(sbal, str) or not re.match(r"^(?:0|[1-9][0-9]*)$", sbal):
+                raise ValueError("evm_reserve.snapshot_balance_raw must be canonical decimal string or null")
+        evm_norm = {
+            "chain_id": cid,
+            "asset": asset,
+            "token_contract": tok,
+            "canonical_token_pinned": pinned,
+            "token_decimals": dec,
+            "vault_address": vault,
+            "vault_kind": vkind,
+            "snapshot_block": sblk,
+            "snapshot_balance_raw": sbal,
+        }
+    elif evm_in is not None:
+        raise ValueError("evm_reserve must be null for non-EVM backing_model")
+
+    norm = {
+        "schema": RESERVE_REPORT_SCHEMA,
+        "network_tag": net,
+        "property_id": pid,
+        "token_label": label,
+        "backing_model": model,
+        "l1_freeze_enabled": l1_freeze,
+        "evm_reserve": evm_norm,
+    }
+    canon_json = json.dumps(norm, separators=(",", ":"), ensure_ascii=True)
+    digest_hex = hashlib.sha256(canon_json.encode("utf-8")).hexdigest()
+    return norm, canon_json, digest_hex
+
+
+def build_backing_disclosure(report_obj, live_l1_supply_raw=None, evm_check=None):
+    """Build deterministic, non-suppressible Trust & Freeze-Risk Disclosure metadata."""
+    if not isinstance(report_obj, dict):
+        return {
+            "backing_model": "undisclosed_offchain",
+            "trust_tier_badge": "Undisclosed Off-Chain Custody (Verify Report)",
+            "upstream_freeze_risk": True,
+            "custody_model": "Undisclosed Reserve Model (bare 72-byte MCPR1 digest)",
+            "freeze_risk_summary": "No reserve_report.json disclosure is attached to this anchor. Holders must inspect the published reserve report and dual BIP-340 auditor attestation to determine whether funds rely on a bank, Circle/Tether EVM vault, or bankless mBTC bond.",
+            "shielding_note": "Shielding into smsc1/msc1 hides Mastercoin senders, recipients, and internal amounts inside Plonky3 STARKs, but cannot remove upstream issuer/custodian freeze power over the backing reserve.",
+            "l1_freeze_enabled": None,
+            "token_label": None,
+            "evm_reserve": None,
+        }
+
+    model = report_obj["backing_model"]
+    if model == "evm_usdc_backed":
+        badge = "Proxy Dollar — Circle EVM Freeze Risk"
+        custody = "EVM USDC Vault Proxy (Custodial/Contract Wrapper)"
+        freeze_sum = "Circle holds a global EVM blacklist/freeze switch over USDC; freezing the reserve vault freezes backing even inside an immutable contract. Holders also assume wrapper/bridge custody or smart-contract risk."
+        shield_note = "Shielding into smsc1/msc1 hides Mastercoin senders, recipients, and transfer amounts inside Plonky3 STARKs (and blocks L1 Type 185 freezes on internal transfers), but does NOT remove Circle's upstream freeze power over the EVM vault or hide Shield/Unshield edge amounts."
+        freeze_risk = True
+    elif model == "evm_usdt_backed":
+        badge = "Proxy Dollar — Tether EVM Freeze Risk"
+        custody = "EVM USDT Vault Proxy (Custodial/Contract Wrapper)"
+        freeze_sum = "Tether holds a global EVM blacklist/freeze switch over USDT; freezing the reserve vault freezes backing even inside an immutable contract. Holders also assume wrapper/bridge custody or smart-contract risk."
+        shield_note = "Shielding into smsc1/msc1 hides Mastercoin senders, recipients, and transfer amounts inside Plonky3 STARKs (and blocks L1 Type 185 freezes on internal transfers), but does NOT remove Tether's upstream freeze power over the EVM vault or hide Shield/Unshield edge amounts."
+        freeze_risk = True
+    elif model == "bank_custody_usd":
+        badge = "Bank/T-Bill Custody — Off-Chain Freeze & Audit Risk"
+        custody = "Off-Chain Bank / T-Bill Custody (Dual-Signed MCPR1)"
+        freeze_sum = "Off-chain bank deposits and T-bills carry custodian insolvency, legal seizure, and issuer+auditor collusion risk. Bitcoin L1 cannot inspect bank vaults directly."
+        shield_note = "Shielding into smsc1/msc1 hides Mastercoin senders, recipients, and internal transfer amounts inside Plonky3 STARKs (blocking L1 Type 185 freezes on internal transfers), while transparent Shield/Unshield edges obey L1 freeze rules."
+        freeze_risk = True
+    else:
+        badge = "Bankless mBTC Bond — Zero Issuer Freeze"
+        custody = "Protocol-Locked mBTC Bond (Feature 22 Phase B)"
+        freeze_sum = "Zero issuer freeze or arbitrary minting on Mastercoin L1. Residual risks: BTC volatility (>16.7% drop below 120% buffer triggers pro-rata haircuts), >50% oracle quorum capture (bounded by rolling circuit breaker), and underlying mBTC bridge vault security."
+        shield_note = "Shielding into smsc1/msc1 hides Mastercoin senders, recipients, and internal transfer amounts inside Plonky3 STARKs; transparent Shield/Unshield edges expose the property ID and boundary amounts."
+        freeze_risk = False
+
+    evm_out = None
+    ptr = report_obj.get("evm_reserve")
+    if isinstance(ptr, dict):
+        cid = ptr["chain_id"]
+        cmeta = CANONICAL_EVM_CHAINS.get(cid, {})
+        explorer = cmeta.get("explorer", "")
+        vault = ptr["vault_address"]
+        tok = ptr["token_contract"]
+        evm_out = {
+            "chain_id": cid,
+            "chain_name": cmeta.get("name", "EVM Chain %d" % cid),
+            "asset": ptr["asset"],
+            "token_contract": tok,
+            "canonical_token_pinned": ptr["canonical_token_pinned"],
+            "token_decimals": ptr["token_decimals"],
+            "vault_address": vault,
+            "vault_kind": ptr["vault_kind"],
+            "snapshot_block": ptr.get("snapshot_block"),
+            "snapshot_balance_raw": ptr.get("snapshot_balance_raw"),
+            "vault_explorer_url": ("%s/token/%s?a=%s" % (explorer, tok, vault)) if explorer else None,
+            "live_check": evm_check,
+            "evm_covers_l1_supply": None,
+            "evm_coverage_bps": None,
+        }
+        if isinstance(evm_check, dict) and evm_check.get("ok") and live_l1_supply_raw is not None:
+            bal_w = evm_check["willets"]
+            evm_out["evm_covers_l1_supply"] = bal_w >= live_l1_supply_raw
+            evm_out["evm_coverage_bps"] = (
+                10000 if live_l1_supply_raw == 0 else min((bal_w * 10000) // live_l1_supply_raw, (1 << 64) - 1)
+            )
+
+    return {
+        "backing_model": model,
+        "trust_tier_badge": badge,
+        "upstream_freeze_risk": freeze_risk,
+        "custody_model": custody,
+        "freeze_risk_summary": freeze_sum,
+        "shielding_note": shield_note,
+        "l1_freeze_enabled": report_obj.get("l1_freeze_enabled"),
+        "token_label": report_obj.get("token_label"),
+        "evm_reserve": evm_out,
+    }
+
+
+def load_por_disclosures():
+    """Load optional operator-pinned MCPR1 disclosure reports keyed by attestation_digest."""
+    path = os.environ.get("SIGNET_POR_DISCLOSURES_JSON", STATE_DIR + "/por-disclosures.json")
+    try:
+        st = os.stat(path)
+        if st.st_size <= 0 or st.st_size > 65536:
+            return {}
+        with open(path, encoding="utf-8") as f:
+            raw = json.load(f)
+    except Exception:
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    entries = raw.get("disclosures", raw)
+    if not isinstance(entries, dict):
+        return {}
+    out = {}
+    for k, val in list(entries.items())[:32]:
+        key = str(k).strip().lower()
+        if not TXID_RE.match(key) or not isinstance(val, dict):
+            continue
+        out[key] = val
+    return out
+
+
+def evm_reserve_report(chain_id, asset, vault, prop_id=None):
+    """Public live check for a canonical EVM USDC/USDT vault vs optional Mastercoin L1 property supply."""
+    if chain_id not in (1, 42161, 8453):
+        return 400, {"error": "chain_id must be 1 (Ethereum), 42161 (Arbitrum One), or 8453 (Base)"}
+    asset_l = str(asset or "").lower()
+    if asset_l not in ("usdc", "usdt"):
+        return 400, {"error": "asset must be usdc or usdt"}
+    vault_l = str(vault or "").lower()
+    if not EVM_ADDR_RE.match(vault_l) or vault_l == EVM_ZERO_ADDR:
+        return 400, {"error": "vault must be a non-zero 0x + 40 hex EVM address"}
+    tok_addr, tok_dec = CANONICAL_EVM_TOKENS[(chain_id, asset_l)]
+    live_check = fetch_evm_erc20_balance(chain_id, tok_addr, vault_l, decimals=tok_dec)
+
+    live_supply_raw = None
+    live_supply_str = None
+    prop_name = None
+    prop_issuer = None
+    if prop_id is not None:
+        if not isinstance(prop_id, int) or isinstance(prop_id, bool) or prop_id <= 0:
+            return 400, {"error": "property query parameter must be a positive integer"}
+        try:
+            pi = rpc("mc", "omni_getproperty", [prop_id])
+            if isinstance(pi, dict):
+                prop_name = pi.get("name")
+                prop_issuer = pi.get("issuer")
+                live_supply_str = pi.get("totaltokens")
+                live_supply_raw = _parse_omni_amount_raw(live_supply_str, bool(pi.get("divisible", True)))
+        except Exception:
+            pass
+
+    synth_report = {
+        "schema": RESERVE_REPORT_SCHEMA,
+        "network_tag": "signet",
+        "property_id": prop_id or 1,
+        "token_label": "mUSD (EVM %s-backed)" % asset_l.upper(),
+        "backing_model": "evm_%s_backed" % asset_l,
+        "l1_freeze_enabled": None,
+        "evm_reserve": {
+            "chain_id": chain_id,
+            "asset": asset_l,
+            "token_contract": tok_addr,
+            "canonical_token_pinned": True,
+            "token_decimals": tok_dec,
+            "vault_address": vault_l,
+            "vault_kind": "multisig",
+            "snapshot_block": None,
+            "snapshot_balance_raw": None,
+        },
+    }
+    disc = build_backing_disclosure(synth_report, live_l1_supply_raw=live_supply_raw, evm_check=live_check)
+    return 200, {
+        "ok": True,
+        "property_id": prop_id,
+        "property_name": prop_name,
+        "property_issuer": prop_issuer,
+        "actual_l1_supply": str(live_supply_str) if live_supply_str is not None else None,
+        "actual_l1_supply_raw": live_supply_raw,
+        "backing_disclosure": disc,
+        "evm_reserve": disc["evm_reserve"],
+    }
+
+
+def _try_run_issuer_por_verify(att_obj, report_canon_json, mcpr1_hex=None):
+    """Optionally verify dual BIP-340 Schnorr sigs via SIGNET_ISSUER_BIN (shell=False, 0600 files)."""
+    issuer_bin = os.environ.get("SIGNET_ISSUER_BIN", "").strip()
+    if not issuer_bin or not os.path.isfile(issuer_bin) or not os.access(issuer_bin, os.X_OK):
+        return None, "SIGNET_ISSUER_BIN not configured; run `mastercoin-issuer por-verify` locally to verify dual BIP-340 signatures"
+    try:
+        ipub = str(att_obj["issuer_pubkey"])
+        apub = str(att_obj["auditor_pubkey"])
+        net = str(att_obj["network_tag"])
+        with tempfile.TemporaryDirectory(prefix="mc-por-verify-") as td:
+            os.chmod(td, 0o700)
+            ap = os.path.join(td, "att.json")
+            rp = os.path.join(td, "rep.json")
+            with open(ap, "w", encoding="utf-8") as f:
+                os.chmod(ap, 0o600)
+                f.write(json.dumps(att_obj, separators=(",", ":"), ensure_ascii=True))
+            with open(rp, "w", encoding="utf-8") as f:
+                os.chmod(rp, 0o600)
+                f.write(report_canon_json)
+            cmd = [
+                issuer_bin, "por-verify",
+                "--issuer-pubkey", ipub,
+                "--auditor-pubkey", apub,
+                "--network-tag", net,
+                "--attestation-file", ap,
+                "--report-file", rp,
+            ]
+            if mcpr1_hex and re.match(r"^[0-9a-f]{144}$", mcpr1_hex):
+                cmd.extend(["--mcpr1-hex", mcpr1_hex])
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False)
+            if proc.returncode == 0:
+                return True, None
+            return False, (proc.stderr or proc.stdout or "por-verify failed").strip()[:160]
+    except Exception as exc:
+        return False, str(exc)[:140]
+
+
+def inspect_por_disclosure(body_obj):
+    """Validate pasted reserve_report.json + optional por_attestation.json + optional Signet txid."""
+    if not isinstance(body_obj, dict):
+        return 400, {"ok": False, "error": "request body must be a JSON object"}
+
+    raw_rep_str = body_obj.get("reserve_report_json")
+    rep_obj = body_obj.get("reserve_report")
+    if isinstance(raw_rep_str, str) and raw_rep_str.strip():
+        try:
+            rep_parsed = json.loads(raw_rep_str)
+        except Exception:
+            return 400, {"ok": False, "error": "reserve_report_json is not valid JSON"}
+        try:
+            rep_norm, rep_canon, rep_sha = validate_reserve_report_obj(rep_parsed)
+        except ValueError as exc:
+            return 400, {"ok": False, "error": str(exc)}
+        if raw_rep_str != rep_canon:
+            return 400, {"ok": False, "error": "reserve_report_json must be in exact canonical JSON form (matching mastercoin-issuer reserve-report --out)"}
+    elif isinstance(rep_obj, dict):
+        try:
+            rep_norm, rep_canon, rep_sha = validate_reserve_report_obj(rep_obj)
+        except ValueError as exc:
+            return 400, {"ok": False, "error": str(exc)}
+    else:
+        return 400, {"ok": False, "error": "reserve_report_json (or reserve_report) is required"}
+
+    att = body_obj.get("attestation")
+    if isinstance(att, str) and att.strip():
+        try:
+            att = json.loads(att)
+        except Exception:
+            return 400, {"ok": False, "error": "attestation is not valid JSON"}
+    txid = str(body_obj.get("txid") or "").strip().lower()
+    if txid and not TXID_RE.match(txid):
+        return 400, {"ok": False, "error": "txid must be 64 hex characters"}
+
+    warnings = []
+    report_sha_matches = None
+    mcpr1_hex = None
+    dual_sig_verified = None
+    tx_digest_matches = None
+
+    if att is not None:
+        if not isinstance(att, dict):
+            return 400, {"ok": False, "error": "attestation must be a JSON object"}
+        att_rep_sha = str(att.get("report_sha256") or "").lower()
+        if not TXID_RE.match(att_rep_sha):
+            return 400, {"ok": False, "error": "attestation.report_sha256 must be 64 lowercase hex chars"}
+        report_sha_matches = (att_rep_sha == rep_sha)
+        if not report_sha_matches:
+            warnings.append("SHA-256 of reserve_report.json (%s...) does NOT match attestation.report_sha256 (%s...)" % (rep_sha[:12], att_rep_sha[:12]))
+        if att.get("property_id") != rep_norm["property_id"]:
+            warnings.append("attestation.property_id does not match reserve_report.property_id")
+            report_sha_matches = False
+        if att.get("network_tag") != rep_norm["network_tag"]:
+            warnings.append("attestation.network_tag does not match reserve_report.network_tag")
+            report_sha_matches = False
+        if isinstance(att.get("mcpr1_anchor_hex"), str) and re.match(r"^[0-9a-f]{144}$", att["mcpr1_anchor_hex"]):
+            mcpr1_hex = att["mcpr1_anchor_hex"]
+        if report_sha_matches:
+            dual_sig_verified, verify_note = _try_run_issuer_por_verify(att, rep_canon, mcpr1_hex=mcpr1_hex)
+            if verify_note:
+                warnings.append(verify_note)
+        else:
+            dual_sig_verified = False
+
+    if txid:
+        txr = tx_report(txid)
+        if txr is None:
+            warnings.append("txid not found on local public Signet node")
+            tx_digest_matches = False
+        else:
+            tx_mcpr1 = ((txr.get("mastercoin") or {}).get("decoded_payload") or {}).get("mcpr1")
+            if not tx_mcpr1:
+                warnings.append("Signet transaction does not contain an MCPR1 anchor")
+                tx_digest_matches = False
+            elif att is not None:
+                tx_digest_matches = (tx_mcpr1.get("attestation_digest") == str(att.get("attestation_digest") or "").lower())
+                if not tx_digest_matches:
+                    warnings.append("On-chain MCPR1 attestation_digest does NOT match supplied attestation")
+
+    live_supply_raw = None
+    live_supply_str = None
+    if rep_norm["network_tag"] == "signet":
+        try:
+            pi = rpc("mc", "omni_getproperty", [rep_norm["property_id"]])
+            if isinstance(pi, dict):
+                live_supply_str = pi.get("totaltokens")
+                live_supply_raw = _parse_omni_amount_raw(live_supply_str, bool(pi.get("divisible", True)))
+        except Exception:
+            pass
+
+    evm_check = None
+    if isinstance(rep_norm.get("evm_reserve"), dict):
+        ptr = rep_norm["evm_reserve"]
+        evm_check = fetch_evm_erc20_balance(
+            ptr["chain_id"], ptr["token_contract"], ptr["vault_address"], decimals=ptr["token_decimals"]
+        )
+        if evm_check.get("ok") and live_supply_raw is not None and evm_check["willets"] < live_supply_raw:
+            warnings.append(
+                "Live EVM vault balance (%s) < live Mastercoin L1 supply (%s)"
+                % (evm_check["formatted"], live_supply_str)
+            )
+
+    disc = build_backing_disclosure(rep_norm, live_l1_supply_raw=live_supply_raw, evm_check=evm_check)
+    cli_cmd = (
+        "mastercoin-issuer por-verify --issuer-pubkey <ISSUER_XONLY> --auditor-pubkey <AUDITOR_XONLY> "
+        "--network-tag %s --attestation-file por_attestation.json --report-file reserve_report.json"
+        % rep_norm["network_tag"]
+    )
+    return 200, {
+        "ok": (report_sha_matches is not False and tx_digest_matches is not False and dual_sig_verified is not False),
+        "report_sha256": rep_sha,
+        "report_sha_matches": report_sha_matches,
+        "dual_sig_verified": dual_sig_verified,
+        "tx_digest_matches": tx_digest_matches,
+        "actual_l1_supply": str(live_supply_str) if live_supply_str is not None else None,
+        "actual_l1_supply_raw": live_supply_raw,
+        "backing_disclosure": disc,
+        "verify_cli_command": cli_cmd,
+        "warnings": warnings,
+    }
+
+
 def verify_mcpr1_on_node(por, tx, mc, sender_addr, now_unix=None):
     """Cross-verify an MCPR1 Type 200 L1 digest commitment against live Mastercoin Core state:
       1. Confirmed & consensus-valid on local Signet node
@@ -1214,6 +1861,9 @@ def verify_mcpr1_on_node(por, tx, mc, sender_addr, now_unix=None):
       3. `sender_addr == omni_getproperty(prop)['issuer']` (blocks 3rd-party Type 200 spoofing!)
       4. `l1_circulating_raw >= actual_totaltokens_raw` and `offchain_reserves_raw >= actual_totaltokens_raw`
          (blocks issuers who mint extra L1 tokens not covered by the anchor!).
+      5. If a pinned `mcpr1_reserve_report_v1` disclosure exists for `attestation_digest`,
+         binds it to `report_sha256` (when attestation present) and fails closed if a live EVM
+         vault balance is strictly below live Mastercoin L1 `totaltokens`.
     Note: `solvency_verified` remains False on bare L1 anchors because the dual BIP-340
     auditor signature lives in off-chain `por_attestation.json` (verified via `mastercoin-issuer por-verify`)."""
     now_ts = int(now_unix if now_unix is not None else time.time())
@@ -1248,6 +1898,8 @@ def verify_mcpr1_on_node(por, tx, mc, sender_addr, now_unix=None):
 
     issuer_authorized = None
     supply_covered = None
+    actual_raw = None
+    actual_str = None
     if isinstance(prop_info, dict):
         issuer_addr = prop_info.get("issuer")
         por["issuer_address"] = issuer_addr
@@ -1276,6 +1928,50 @@ def verify_mcpr1_on_node(por, tx, mc, sender_addr, now_unix=None):
                     % (por["l1_circulating"], por["offchain_reserves"], actual_str)
                 )
 
+    # Optional pinned disclosure report lookup (never suppresses risk disclosure!)
+    rep_norm = None
+    evm_check = None
+    evm_supply_covered = None
+    disclosures = load_por_disclosures()
+    entry = disclosures.get(str(por.get("attestation_digest") or "").lower())
+    if isinstance(entry, dict):
+        raw_rep = entry.get("reserve_report_json")
+        raw_rep_obj = entry.get("reserve_report")
+        try:
+            if isinstance(raw_rep, str):
+                rep_norm, rep_canon, rep_sha = validate_reserve_report_obj(json.loads(raw_rep))
+                if raw_rep != rep_canon:
+                    raise ValueError("pinned reserve_report_json is non-canonical")
+            elif isinstance(raw_rep_obj, dict):
+                rep_norm, _, rep_sha = validate_reserve_report_obj(raw_rep_obj)
+            else:
+                raise ValueError("pinned disclosure missing reserve_report_json")
+            att_entry = entry.get("attestation")
+            if isinstance(att_entry, dict):
+                expected_sha = str(att_entry.get("report_sha256") or "").lower()
+                if expected_sha != rep_sha:
+                    raise ValueError("pinned reserve report SHA-256 != attestation.report_sha256")
+            if isinstance(rep_norm.get("evm_reserve"), dict):
+                ptr = rep_norm["evm_reserve"]
+                evm_check = fetch_evm_erc20_balance(
+                    ptr["chain_id"], ptr["token_contract"], ptr["vault_address"], decimals=ptr["token_decimals"]
+                )
+                if evm_check.get("ok") and actual_raw is not None:
+                    evm_supply_covered = evm_check["willets"] >= actual_raw
+                    if not evm_supply_covered:
+                        warnings.append(
+                            "Live EVM vault balance (%s) < live Mastercoin L1 supply (%s)"
+                            % (evm_check["formatted"], actual_str)
+                        )
+        except Exception as exc:
+            rep_norm = None
+            evm_supply_covered = False
+            warnings.append("Invalid pinned reserve disclosure: %s" % str(exc)[:100])
+
+    por["backing_disclosure"] = build_backing_disclosure(
+        rep_norm, live_l1_supply_raw=actual_raw, evm_check=evm_check
+    )
+    por["evm_supply_covered"] = evm_supply_covered
     por["issuer_authorized"] = issuer_authorized
     por["supply_covered"] = supply_covered
     l1_ok = bool(
@@ -1284,6 +1980,7 @@ def verify_mcpr1_on_node(por, tx, mc, sender_addr, now_unix=None):
         and not expired
         and issuer_authorized is True
         and supply_covered is True
+        and evm_supply_covered is not False
     )
     por["l1_anchor_verified"] = l1_ok
     por["solvency_verified"] = False
@@ -1291,7 +1988,7 @@ def verify_mcpr1_on_node(por, tx, mc, sender_addr, now_unix=None):
     if l1_ok:
         por["verification_status"] = "issuer_anchored_l1_supply_verified"
         warnings.append("Off-chain dual-signed auditor attestation must still be verified via `mastercoin-issuer por-verify`")
-    elif issuer_authorized is False or supply_covered is False or expired or omni_valid is False:
+    elif issuer_authorized is False or supply_covered is False or evm_supply_covered is False or expired or omni_valid is False:
         por["verification_status"] = "rejected_or_spoofed"
     else:
         por["verification_status"] = "unverified"
@@ -1769,12 +2466,33 @@ class ApiHandler(BaseHTTPRequestHandler):
         self._send(204, b"", extra={"Access-Control-Allow-Methods": "GET, POST, OPTIONS", "Access-Control-Allow-Headers": "Content-Type"})
 
     def do_POST(self):
+        u = urlparse(self.path)
+        p = u.path.rstrip("/") or "/"
         try:
             if self.role == "faucet":
                 return self.faucet_post()
-            self._send(405, {"error": "read-only API"})
+            if self.role == "api" and p == "/por/inspect":
+                return self.por_inspect_post()
+            self._send(405, {"error": "read-only API (only POST /por/inspect is accepted)"})
         except Exception:
             self._send(500, {"ok": False, "error": "internal error"})
+
+    def por_inspect_post(self):
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return self._send(400, {"ok": False, "error": "invalid Content-Length"})
+        if n < 0:
+            return self._send(400, {"ok": False, "error": "invalid Content-Length"})
+        if n > 16384:
+            return self._send(413, {"ok": False, "error": "request body exceeds 16 KiB limit"})
+        raw = self.rfile.read(n) if n else b""
+        try:
+            body_obj = json.loads(raw.decode("utf-8"))
+        except Exception:
+            return self._send(400, {"ok": False, "error": "request body must be valid UTF-8 JSON"})
+        code, res = inspect_por_disclosure(body_obj)
+        return self._send(code, res)
 
     def do_GET(self):
         u = urlparse(self.path)
@@ -1784,18 +2502,33 @@ class ApiHandler(BaseHTTPRequestHandler):
                 return self.ui_get(p, u)
             if self.role == "faucet":
                 return self.faucet_get(p)
-            return self.api_get(p)
+            return self.api_get(p, u)
         except Exception as e:
             self._send(500, {"error": "internal error", "detail": str(e)[:200]})
 
-    def api_get(self, p):
+    def api_get(self, p, u=None):
         if p == "/":
             return self._send(200, {
                 "name": "Mastercoin Public Signet API (read-only)",
                 "network": "public Bitcoin Signet",
-                "endpoints": ["/blocks/tip/height", "/blocks/tip/hash", "/tx/<txid>", "/address/<addr>", "/verify/<txid>", "/summary", "/health"],
+                "endpoints": ["/blocks/tip/height", "/blocks/tip/hash", "/tx/<txid>", "/address/<addr>", "/verify/<txid>", "/evm-reserve/<chain_id>/<asset>/<vault>", "/por/inspect (POST)", "/summary", "/health"],
                 "ui": "https://signet.mastercoin.org/",
             })
+        m = re.match(r"^/evm-reserve/(\d+)/([^/]+)/([^/]+)$", p)
+        if m:
+            cid = int(m.group(1))
+            asset = m.group(2)
+            vault = m.group(3)
+            prop_id = None
+            if u is not None:
+                qs = parse_qs(u.query or "")
+                raw_prop = (qs.get("property") or [""])[0].strip()
+                if raw_prop:
+                    if not re.match(r"^[1-9][0-9]*$", raw_prop):
+                        return self._send(400, {"error": "property query parameter must be a positive integer"})
+                    prop_id = int(raw_prop)
+            code, res = evm_reserve_report(cid, asset, vault, prop_id=prop_id)
+            return self._send(code, res)
         if p == "/blocks/tip/height":
             return self._send(200, str(btc_tip()), "text/plain")
         if p == "/blocks/tip/hash":

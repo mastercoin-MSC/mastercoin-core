@@ -1267,6 +1267,82 @@ details.json-box summary::-webkit-details-marker {
   margin-bottom: 20px;
 }
 
+.mt-sm {
+  margin-top: 10px;
+}
+
+.mt-md {
+  margin-top: 12px;
+}
+
+.disclosure-card {
+  margin: 12px 0;
+  display: block;
+}
+
+.disclosure-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.disclosure-body {
+  font-size: 0.9rem;
+  line-height: 1.45;
+}
+
+.disclosure-sub {
+  margin-top: 4px;
+  color: var(--muted);
+}
+
+.proxy-sheet {
+  margin-top: 20px;
+}
+
+.proxy-grid {
+  margin-bottom: 16px;
+}
+
+.proxy-actions {
+  display: flex;
+  align-items: flex-end;
+}
+
+.proxy-out {
+  margin-top: 16px;
+}
+
+.proxy-details {
+  margin-top: 16px;
+}
+
+.proxy-form {
+  padding: 14px;
+}
+
+.proxy-field {
+  display: block;
+  margin-bottom: 10px;
+}
+
+.proxy-field-last {
+  display: block;
+  margin-bottom: 12px;
+}
+
+.proxy-input {
+  width: 100%;
+}
+
+.proxy-warn-note {
+  margin: 8px 0 0;
+  color: var(--muted);
+}
+
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; animation: none !important; scroll-behavior: auto !important; }
 }

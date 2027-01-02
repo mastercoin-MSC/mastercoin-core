@@ -6,6 +6,10 @@ use std::env;
 use std::net::SocketAddr;
 use std::process::ExitCode;
 
+use mastercoin_issuer::evm_reserve::{
+    canonical_evm_token, parse_evm_address, BackingModel, EvmReservePointer, EvmVaultKind,
+    ReserveDisclosureReport, RESERVE_REPORT_SCHEMA,
+};
 use mastercoin_issuer::rpc_client::jsonrpc_has_error;
 use mastercoin_issuer::{
     add_delegate, anchor_reserve_attestation, attest_price, batch_send_to_many, bind_pq_recovery,
@@ -30,10 +34,11 @@ fn usage() {
 
 Usage:
   mastercoin-issuer report --proxy <host:port> --api-key <key> --property <id> [--auditor-view-key <id>]
-  mastercoin-issuer por-sign --network-tag <tag> --property <id> --epoch <n> --l1-circulating <willets> --offchain-reserves <willets> [--l2-shielded <willets>] [--issuer-wif <wif>|--issuer-wif-file <path>] [--auditor-wif <wif>|--auditor-wif-file <path>] [--issuer-pubkey <64hex>] [--auditor-pubkey <64hex>] [--issuer-sig <128hex>] --report-sha256 <64hex> [--attestation-uri-sha256 <64hex>] --timestamp <unix> --expiry <unix> [--now <unix>]
+  mastercoin-issuer reserve-report --backing-model <bank_custody_usd|evm_usdc_backed|evm_usdt_backed|bankless_mbtc_bond> --network-tag <tag> --property <id> --token-label <label> [--l1-freeze-enabled <true|false>] [--evm-chain-id <id> --evm-vault <0x40hex> [--evm-vault-kind <multisig|immutable_contract|eoa_custodian>] [--evm-token-contract <0x40hex>] [--evm-decimals <u8>] [--allow-custom-erc20] [--evm-block-number <n>] [--evm-observed-balance <u128>]] [--out <path>]
+  mastercoin-issuer por-sign --network-tag <tag> --property <id> --epoch <n> --l1-circulating <willets> --offchain-reserves <willets> [--l2-shielded <willets>] [--issuer-wif <wif>|--issuer-wif-file <path>] [--auditor-wif <wif>|--auditor-wif-file <path>] [--issuer-pubkey <64hex>] [--auditor-pubkey <64hex>] [--issuer-sig <128hex>] (--report-sha256 <64hex> | --report-file <path>) [--attestation-uri-sha256 <64hex>] --timestamp <unix> --expiry <unix> [--now <unix>]
   mastercoin-issuer por-decode --mcpr1-hex <144hex> [--now <unix>]
-  mastercoin-issuer por-verify --issuer-pubkey <64hex> --auditor-pubkey <64hex> --network-tag <tag> [--mcpr1-hex <144hex>] [--attestation-file <path>] [--issuer-sig <128hex> --auditor-sig <128hex> --property <id> --epoch <n> --l1-circulating <willets> --offchain-reserves <willets> --report-sha256 <64hex> --timestamp <unix> --expiry <unix>] [--now <unix>]
-  mastercoin-issuer anchor-por --issuer-pubkey <64hex> --auditor-pubkey <64hex> --network-tag <tag> [--attestation-file <path>] [--property <id> --epoch <n> --l1-circulating <willets> --offchain-reserves <willets> [--issuer-wif <wif>|--issuer-wif-file <path>] [--auditor-wif <wif>|--auditor-wif-file <path>] --report-sha256 <64hex> --timestamp <unix> --expiry <unix>] [--now <unix>] <funding-flags> [<broadcast-flags>]
+  mastercoin-issuer por-verify --issuer-pubkey <64hex> --auditor-pubkey <64hex> --network-tag <tag> [--mcpr1-hex <144hex>] [--attestation-file <path>] [--report-file <path>] [--issuer-sig <128hex> --auditor-sig <128hex> --property <id> --epoch <n> --l1-circulating <willets> --offchain-reserves <willets> --report-sha256 <64hex> --timestamp <unix> --expiry <unix>] [--now <unix>]
+  mastercoin-issuer anchor-por --issuer-pubkey <64hex> --auditor-pubkey <64hex> --network-tag <tag> [--attestation-file <path>] [--report-file <path>] [--property <id> --epoch <n> --l1-circulating <willets> --offchain-reserves <willets> [--issuer-wif <wif>|--issuer-wif-file <path>] [--auditor-wif <wif>|--auditor-wif-file <path>] (--report-sha256 <64hex> | --report-file <path>) --timestamp <unix> --expiry <unix>] [--now <unix>] <funding-flags> [<broadcast-flags>]
   mastercoin-issuer issue-managed --name <name> [--category <c>] [--subcategory <s>] [--url <u>] [--data <d>] [--ecosystem 1] [--divisible] <funding-flags> [<broadcast-flags>]
   mastercoin-issuer enable-freezing --property <id> <funding-flags> [<broadcast-flags>]
   mastercoin-issuer disable-freezing --property <id> <funding-flags> [<broadcast-flags>]
@@ -298,6 +303,18 @@ fn parse_common_and_build(
     let mut property_type: u16 = 2; // divisible by default for stablecoins
     let mut auditor_vk: Option<String> = None;
     let mut por = PorCliFields::default();
+    let mut backing_model: Option<BackingModel> = None;
+    let mut token_label: Option<String> = None;
+    let mut l1_freeze_enabled = false;
+    let mut evm_chain_id: Option<u64> = None;
+    let mut evm_vault: Option<[u8; 20]> = None;
+    let mut evm_vault_kind: Option<EvmVaultKind> = None;
+    let mut evm_token_contract: Option<[u8; 20]> = None;
+    let mut evm_decimals: Option<u8> = None;
+    let mut allow_custom_erc20 = false;
+    let mut evm_block_number: Option<u64> = None;
+    let mut evm_observed_balance: Option<u128> = None;
+    let mut out_path: Option<String> = None;
 
     let mut issuer_inputs = Vec::new();
     let mut fee_inputs = Vec::new();
@@ -637,6 +654,95 @@ fn parse_common_and_build(
                 por.attestation_file =
                     Some(args.get(i).ok_or("missing --attestation-file")?.clone());
             }
+            "--report-file" => {
+                i += 1;
+                por.report_file = Some(args.get(i).ok_or("missing --report-file")?.clone());
+            }
+            "--backing-model" => {
+                i += 1;
+                backing_model = Some(BackingModel::parse(
+                    args.get(i).ok_or("missing --backing-model")?,
+                )?);
+            }
+            "--token-label" => {
+                i += 1;
+                token_label = Some(args.get(i).ok_or("missing --token-label")?.clone());
+            }
+            "--l1-freeze-enabled" => {
+                i += 1;
+                l1_freeze_enabled = match args
+                    .get(i)
+                    .ok_or("missing --l1-freeze-enabled")?
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "true" | "1" | "yes" => true,
+                    "false" | "0" | "no" => false,
+                    _ => return Err("--l1-freeze-enabled must be true or false".to_string()),
+                };
+            }
+            "--evm-chain-id" => {
+                i += 1;
+                evm_chain_id = Some(
+                    args.get(i)
+                        .ok_or("missing --evm-chain-id")?
+                        .parse()
+                        .map_err(|_| "invalid --evm-chain-id")?,
+                );
+            }
+            "--evm-vault" => {
+                i += 1;
+                evm_vault = Some(parse_evm_address(
+                    "--evm-vault",
+                    args.get(i).ok_or("missing --evm-vault")?,
+                )?);
+            }
+            "--evm-vault-kind" => {
+                i += 1;
+                evm_vault_kind = Some(EvmVaultKind::parse(
+                    args.get(i).ok_or("missing --evm-vault-kind")?,
+                )?);
+            }
+            "--evm-token-contract" => {
+                i += 1;
+                evm_token_contract = Some(parse_evm_address(
+                    "--evm-token-contract",
+                    args.get(i).ok_or("missing --evm-token-contract")?,
+                )?);
+            }
+            "--evm-decimals" => {
+                i += 1;
+                evm_decimals = Some(
+                    args.get(i)
+                        .ok_or("missing --evm-decimals")?
+                        .parse()
+                        .map_err(|_| "invalid --evm-decimals")?,
+                );
+            }
+            "--allow-custom-erc20" => allow_custom_erc20 = true,
+            "--evm-block-number" => {
+                i += 1;
+                evm_block_number = Some(
+                    args.get(i)
+                        .ok_or("missing --evm-block-number")?
+                        .parse()
+                        .map_err(|_| "invalid --evm-block-number")?,
+                );
+            }
+            "--evm-observed-balance" => {
+                i += 1;
+                evm_observed_balance = Some(
+                    args.get(i)
+                        .ok_or("missing --evm-observed-balance")?
+                        .parse()
+                        .map_err(|_| "invalid --evm-observed-balance")?,
+                );
+            }
+            "--out" => {
+                i += 1;
+                out_path = Some(args.get(i).ok_or("missing --out")?.clone());
+            }
             "--report-sha256" => {
                 i += 1;
                 por.report_sha256 = Some(parse_hex32(
@@ -738,7 +844,7 @@ fn parse_common_and_build(
         api_key = Some(read_cli_secret_file(&path, "API key")?);
     }
 
-    if matches!(cmd, "report" | "por-sign" | "por-decode" | "por-verify")
+    if matches!(cmd, "report" | "reserve-report" | "por-sign" | "por-decode" | "por-verify")
         && (broadcast
             || !issuer_inputs.is_empty()
             || !fee_inputs.is_empty()
@@ -750,6 +856,141 @@ fn parse_common_and_build(
         return Err(format!(
             "{cmd} is read-only and rejects --broadcast/--utxo/--fee-utxo/--change"
         ));
+    }
+
+    let reserve_report_flags_set = backing_model.is_some()
+        || token_label.is_some()
+        || l1_freeze_enabled
+        || evm_chain_id.is_some()
+        || evm_vault.is_some()
+        || evm_vault_kind.is_some()
+        || evm_token_contract.is_some()
+        || evm_decimals.is_some()
+        || allow_custom_erc20
+        || evm_block_number.is_some()
+        || evm_observed_balance.is_some()
+        || out_path.is_some();
+    if cmd != "reserve-report" && reserve_report_flags_set {
+        return Err(format!("{cmd} refuses reserve-report flags"));
+    }
+
+    if cmd == "reserve-report" {
+        if por.epoch.is_some()
+            || por.l1_circulating_atomic.is_some()
+            || por.l2_shielded_locked_atomic.is_some()
+            || por.offchain_reserves_atomic.is_some()
+            || por.issuer_wif.is_some()
+            || por.auditor_wif.is_some()
+            || por.issuer_wif_file.is_some()
+            || por.auditor_wif_file.is_some()
+            || por.issuer_pubkey.is_some()
+            || por.auditor_pubkey.is_some()
+            || por.issuer_sig.is_some()
+            || por.auditor_sig.is_some()
+            || por.attestation_file.is_some()
+            || por.report_file.is_some()
+            || por.report_sha256.is_some()
+            || por.attestation_uri_sha256.is_some()
+            || por.timestamp_unix.is_some()
+            || por.expiry_unix.is_some()
+            || por.now_unix.is_some()
+            || por.mcpr1_hex.is_some()
+        {
+            return Err("reserve-report only accepts --backing-model, --network-tag, --property, --token-label, --l1-freeze-enabled, --evm-*, --allow-custom-erc20, and --out".to_string());
+        }
+        let model = backing_model.ok_or("--backing-model is required")?;
+        let network_tag = por
+            .network_tag
+            .clone()
+            .ok_or("--network-tag is required")?;
+        let pid = property_id.ok_or("--property is required")?;
+        let label = token_label.ok_or("--token-label is required")?;
+
+        let evm_reserve = if let Some(asset) = model.expected_evm_asset() {
+            let chain_id = evm_chain_id.ok_or("--evm-chain-id is required for EVM-backed models")?;
+            let vault_address = evm_vault.ok_or("--evm-vault is required for EVM-backed models")?;
+            let vault_kind = evm_vault_kind.unwrap_or(EvmVaultKind::Multisig);
+            let (token_contract, token_decimals, canonical_token_pinned) =
+                if let Some((canon_addr, canon_dec)) = canonical_evm_token(chain_id, asset) {
+                    if allow_custom_erc20 {
+                        let tok = evm_token_contract.unwrap_or(canon_addr);
+                        let dec = evm_decimals.unwrap_or(canon_dec);
+                        (tok, dec, false)
+                    } else {
+                        let tok = evm_token_contract.unwrap_or(canon_addr);
+                        let dec = evm_decimals.unwrap_or(canon_dec);
+                        (tok, dec, true)
+                    }
+                } else {
+                    let tok = evm_token_contract.ok_or(
+                        "--evm-token-contract is required for testnet/non-canonical EVM chain IDs",
+                    )?;
+                    let dec = evm_decimals.unwrap_or(6);
+                    (tok, dec, false)
+                };
+            Some(EvmReservePointer {
+                chain_id,
+                asset: asset.to_string(),
+                token_contract,
+                canonical_token_pinned,
+                token_decimals,
+                vault_address,
+                vault_kind,
+                snapshot_block: evm_block_number,
+                snapshot_balance_raw: evm_observed_balance,
+            })
+        } else {
+            if evm_chain_id.is_some()
+                || evm_vault.is_some()
+                || evm_vault_kind.is_some()
+                || evm_token_contract.is_some()
+                || evm_decimals.is_some()
+                || allow_custom_erc20
+                || evm_block_number.is_some()
+                || evm_observed_balance.is_some()
+            {
+                return Err(format!(
+                    "--evm-* flags are not allowed for backing_model '{}'",
+                    model.as_str()
+                ));
+            }
+            None
+        };
+
+        let report = ReserveDisclosureReport {
+            schema: RESERVE_REPORT_SCHEMA.to_string(),
+            network_tag,
+            property_id: pid,
+            token_label: label,
+            backing_model: model,
+            l1_freeze_enabled,
+            evm_reserve,
+        };
+        let canonical = report.to_canonical_json()?;
+        let digest_hex = hex::encode(&report.report_sha256()?);
+        let risk = report.risk_disclosure();
+        if let Some(ref p) = out_path {
+            std::fs::write(p, canonical.as_bytes())
+                .map_err(|e| format!("cannot write --out file: {e}"))?;
+            println!(
+                "{{\"ok\":true,\"report_sha256\":\"{}\",\"out_path\":\"{}\",\"backing_model\":\"{}\",\"risk_disclosure\":{},\"report\":{}}}",
+                digest_hex,
+                mastercoin_issuer::rpc_client::escape_json_str(p),
+                report.backing_model.as_str(),
+                risk.to_json(),
+                canonical,
+            );
+        } else {
+            println!(
+                "{{\"ok\":true,\"report_sha256\":\"{}\",\"backing_model\":\"{}\",\"risk_disclosure\":{},\"canonical_json\":\"{}\",\"report\":{}}}",
+                digest_hex,
+                report.backing_model.as_str(),
+                risk.to_json(),
+                mastercoin_issuer::rpc_client::escape_json_str(&canonical),
+                canonical,
+            );
+        }
+        return Ok(None);
     }
 
     if matches!(cmd, "por-sign" | "por-decode" | "por-verify" | "anchor-por") {
