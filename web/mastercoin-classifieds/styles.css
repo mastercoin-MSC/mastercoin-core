@@ -16,8 +16,13 @@ button.secondary{background:#22282e}
 .price{font-size:18px;font-weight:700}
 .meta{color:#aeb8c0;font-size:13px}
 .trust{background:#17251b;border:1px solid #2c4a35;border-radius:6px;padding:6px 8px;font-size:13px;margin:8px 0}
-.badge{display:inline-block;border:1px solid #5a4a1f;border-radius:999px;padding:1px 8px;font-size:12px}
+.badge{display:inline-block;border:1px solid #5a4a1f;border-radius:999px;padding:1px 8px;font-size:12px;margin-right:6px}
+.badge-record{border-color:#35604a;background:#17251b;color:#9de0b5}
 .quarantined{color:#ff9c9c}
+.sorter-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:6px 10px;margin:6px 0;background:#1a1e23;border:1px solid #303841;border-radius:8px;flex-wrap:wrap}
+.sorter-row.quarantined{border-color:#6b2b2b;background:#23181a}
+.sorter-score{font-variant-numeric:tabular-nums;font-weight:700;padding:1px 8px;border-radius:999px;border:1px solid #35604a;background:#17251b;font-size:12px}
+.sorter-row.quarantined .sorter-score{border-color:#7d3333;background:#301b1b;color:#ff9c9c}
 .photo{height:64px;background:#242a30;border-radius:6px;display:grid;place-items:center;color:#8fa0ad;font-size:12px;margin-bottom:8px;word-break:break-all;padding:6px}
 pre{white-space:pre-wrap;word-break:break-all;background:#0c0e10;padding:10px;border-radius:6px}
 #qr-host svg{background:#fff}

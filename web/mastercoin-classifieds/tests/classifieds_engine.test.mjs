@@ -542,3 +542,222 @@ test("hygiene & app.js UI safety invariants (no unsafe DOM sinks, CSP, no CDN, s
   // Verify app.js never leaks undecrypted TrustedCircle count via merged.listings.length
   assert.equal(app.includes("merged.listings.length"), false);
 });
+
+test("scoreSorters ranks honest coverage #1, penalizes omission & revoked exposure, and zeroes quarantined sorters", () => {
+  const s1 = priv(1);
+  const s2 = priv(2);
+  const s3 = priv(3);
+  const l1 = signed({ listingId: "l-1", title: "Bike", sellerPubkey: E.privToPubHex(s1) }, s1);
+  const l2 = signed({ listingId: "l-2", title: "Desk", sellerPubkey: E.privToPubHex(s2) }, s2);
+  const lScam = signed({ listingId: "scam-1", title: "Scam", sellerPubkey: E.privToPubHex(s3) }, s3);
+  const lSold = signed({ listingId: "sold-1", title: "Old", sellerPubkey: E.privToPubHex(s1) }, s1);
+  const tomb = E.signTombstone(
+    { listingId: "sold-1", kind: "SoldOut", revision: 2, sellerPubkey: E.privToPubHex(s1) },
+    s1,
+  );
+  const tampered = { ...l1, priceAtomic: "1" };
+
+  const responses = [
+    { indexerId: "best-honest", listings: [l1, l2], tombstones: [tomb] },
+    { indexerId: "omitting", listings: [l1], tombstones: [tomb] },
+    { indexerId: "scam-host", listings: [l1, l2, lScam], tombstones: [tomb] },
+    { indexerId: "rogue", listings: [tampered, lSold], tombstones: [] },
+  ];
+  const merged = E.mergeIndexerResults(responses, { now: NOW });
+  const ranked = E.scoreSorters(responses, merged, { revokedSellers: new Set([E.privToPubHex(s3)]) });
+
+  assert.equal(ranked[0].indexerId, "best-honest");
+  assert.equal(ranked[0].honestyScore, 100);
+  assert.equal(ranked[0].quarantined, false);
+  const byId = new Map(ranked.map((r) => [r.indexerId, r]));
+  assert.equal(byId.get("omitting").omissionCount, 1);
+  assert.equal(byId.get("omitting").honestyScore, 95);
+  assert.equal(byId.get("scam-host").revokedSellerExposure, 1);
+  assert.equal(byId.get("scam-host").honestyScore, 90);
+  assert.equal(byId.get("rogue").quarantined, true);
+  assert.equal(byId.get("rogue").honestyScore, 0);
+});
+
+test("filterListings enforces revokedSellers hard-exclusion and enabledIndexers seenOn toggle", () => {
+  const s1 = priv(1);
+  const s2 = priv(2);
+  const l1 = signed({ listingId: "a-1", title: "Only A", sellerPubkey: E.privToPubHex(s1) }, s1);
+  const l2 = signed({ listingId: "b-1", title: "Only B", sellerPubkey: E.privToPubHex(s2) }, s2);
+  const merged = E.mergeIndexerResults(
+    [
+      { indexerId: "sorter-a", listings: [l1], tombstones: [] },
+      { indexerId: "sorter-b", listings: [l2], tombstones: [] },
+    ],
+    { now: NOW },
+  );
+
+  // Revoking seller 1 hard-excludes l1 even when both sorters are enabled
+  const afterRevoke = E.filterListings(merged.listings, {
+    revokedSellers: new Set([E.privToPubHex(s1)]),
+    seenOnByKey: merged.seenOn,
+  });
+  assert.deepEqual(afterRevoke.map((x) => x.listingId), ["b-1"]);
+
+  // Disabling sorter-b shows only listings seen on sorter-a
+  const onlyA = E.filterListings(merged.listings, {
+    enabledIndexers: new Set(["sorter-a"]),
+    seenOnByKey: merged.seenOn,
+  });
+  assert.deepEqual(onlyA.map((x) => x.listingId), ["a-1"]);
+  assert.deepEqual(onlyA[0].seenOn, ["sorter-a"]);
+
+  // Disabling all sorters yields empty list
+  const none = E.filterListings(merged.listings, {
+    enabledIndexers: new Set(),
+    seenOnByKey: merged.seenOn,
+  });
+  assert.equal(none.length, 0);
+});
+
+test("buildWalletHandoffUrl validates schemes, loopback rules, and blocks SSRF/userinfo/injection", () => {
+  const pk = E.privToPubHex(priv(1));
+  const link = E.buildCommerceLinkUri({
+    kind: "pay",
+    pk,
+    asset: "MSC",
+    amt: 100n,
+    net: "signet",
+    rails: ["msc-l1"],
+    exp: 1800000000,
+  });
+
+  const prod = E.buildWalletHandoffUrl(link.uri);
+  assert.equal(prod, `https://wallet.mastercoin.org/#commerce=${encodeURIComponent(link.uri)}`);
+  const local = E.buildWalletHandoffUrl(link.uri, "http://127.0.0.1:8080");
+  assert.ok(local.startsWith("http://127.0.0.1:8080/#commerce="));
+
+  // Rejected URI schemes & wallet base URLs
+  assert.throws(() => E.buildWalletHandoffUrl("javascript:alert(1)"));
+  assert.throws(() => E.buildWalletHandoffUrl("https://evil.example/pay"));
+  assert.throws(() => E.buildWalletHandoffUrl(link.uri, "javascript:alert(1)"));
+  assert.throws(() => E.buildWalletHandoffUrl(link.uri, "http://wallet.mastercoin.org"));
+  assert.throws(() => E.buildWalletHandoffUrl(link.uri, "https://user:pass@wallet.mastercoin.org"));
+  assert.throws(() => E.buildWalletHandoffUrl(link.uri, "https://169.254.169.254"));
+  assert.throws(() => E.buildWalletHandoffUrl(link.uri, "https://10.0.0.1"));
+  assert.throws(() => E.buildWalletHandoffUrl(link.uri, "https://wallet.mastercoin.org?evil=1"));
+  assert.throws(() => E.buildWalletHandoffUrl(link.uri, "https://wallet.mastercoin.org#frag"));
+});
+
+test("verifyDcanRecordProvenance validates 65-byte DCAN v1 anchor, owner, vault status, and anti-stranger-release legal holds", () => {
+  const ownerPub = E.privToPubHex(priv(1));
+  const otherPub = E.privToPubHex(priv(2));
+  const chainHashHex = E.sha256Hex(E.utf8ToBytes("bike-chain-event-1"));
+  const anchor = E.encodeDcanRecordAnchor({ epochSeq: 9n, entryCount: 1, chainHashHex, profile: E.DCAN_RECORD_PROFILE });
+  assert.equal(anchor.dcanHex.length, 130);
+  assert.ok(anchor.dcanHex.startsWith("4443414e01"));
+
+  const baseRec = {
+    vaultId: "vault-bike-1",
+    vaultStatus: "Active",
+    ownerPubkey: ownerPub,
+    dcanHex: anchor.dcanHex,
+    chainHashHex,
+    profile: E.DCAN_RECORD_PROFILE,
+    legalHolds: [],
+    holdReleases: [],
+  };
+
+  const ok = E.verifyDcanRecordProvenance(baseRec, ownerPub);
+  assert.equal(ok.ok, true);
+  assert.equal(ok.verified, true);
+  assert.equal(ok.legalHoldActive, false);
+  assert.equal(ok.epochSeq, "9");
+
+  // Owner mismatch, inactive vault, Merkle mismatch, profile mismatch
+  assert.equal(E.verifyDcanRecordProvenance(baseRec, otherPub).code, "deny/owner_mismatch");
+  assert.equal(E.verifyDcanRecordProvenance({ ...baseRec, vaultStatus: "Frozen" }, ownerPub).code, "deny/vault_not_active");
+  assert.equal(E.verifyDcanRecordProvenance({ ...baseRec, chainHashHex: "ff".repeat(32) }, ownerPub).code, "deny/merkle_mismatch");
+  assert.equal(E.verifyDcanRecordProvenance({ ...baseRec, profile: "mastercoin-title/v1" }, ownerPub).code, "deny/profile_mismatch");
+
+  // Stranger release, cross-vault release, and pre-dated release MUST NOT clear hold
+  const heldRec = {
+    ...baseRec,
+    legalHolds: [{ holdId: "hold-1", vaultId: "vault-bike-1", placedBy: "court-a", placedUnix: "1800000100" }],
+    holdReleases: [
+      { holdId: "hold-1", vaultId: "vault-bike-1", releasedBy: "stranger", releasedUnix: "1800000200" },
+      { holdId: "hold-1", vaultId: "vault-other", releasedBy: "court-a", releasedUnix: "1800000200" },
+      { holdId: "hold-1", vaultId: "vault-bike-1", releasedBy: "court-a", releasedUnix: "1800000099" },
+    ],
+  };
+  const denied = E.verifyDcanRecordProvenance(heldRec, ownerPub);
+  assert.equal(denied.verified, false);
+  assert.equal(denied.legalHoldActive, true);
+  assert.equal(denied.code, "deny/legal_hold_active");
+  assert.deepEqual(
+    denied.rejectedReleases.map((r) => r.reason),
+    ["stranger_release_denied", "cross_vault_release", "release_before_hold"],
+  );
+
+  // Legitimate release from same authority & vault at >= placedUnix clears hold
+  const cleared = E.verifyDcanRecordProvenance({
+    ...heldRec,
+    holdReleases: [
+      ...heldRec.holdReleases,
+      { holdId: "hold-1", vaultId: "vault-bike-1", releasedBy: "court-a", releasedUnix: "1800000100" },
+    ],
+  }, ownerPub);
+  assert.equal(cleared.verified, true);
+  assert.equal(cleared.legalHoldActive, false);
+});
+
+test("filterListings enforces legal-hold hard-exclusion & recordVerifiedOnly; scoreSorters quarantines legal-hold-suppression", () => {
+  const s1 = priv(1);
+  const s2 = priv(2);
+  const s3 = priv(3);
+  const p1 = E.privToPubHex(s1);
+  const p2 = E.privToPubHex(s2);
+  const p3 = E.privToPubHex(s3);
+
+  const lVerified = signed({ listingId: "rec-ok", title: "Verified Bike", sellerPubkey: p1 }, s1);
+  const lUnanchored = signed({ listingId: "unanchored", title: "Plain Sofa", sellerPubkey: p2 }, s2);
+  const lHeld = signed({ listingId: "held-1", title: "Held Laptop", sellerPubkey: p3 }, s3);
+
+  const chOk = E.sha256Hex(E.utf8ToBytes("ev-ok"));
+  const chHeld = E.sha256Hex(E.utf8ToBytes("ev-held"));
+  const aOk = E.encodeDcanRecordAnchor({ epochSeq: 1n, entryCount: 1, chainHashHex: chOk });
+  const aHeld = E.encodeDcanRecordAnchor({ epochSeq: 2n, entryCount: 1, chainHashHex: chHeld });
+
+  const recordStates = new Map([
+    [`${p1}:rec-ok`, {
+      vaultId: "v-ok", vaultStatus: "Active", ownerPubkey: p1, dcanHex: aOk.dcanHex, chainHashHex: chOk,
+      legalHolds: [], holdReleases: [],
+    }],
+    [`${p3}:held-1`, {
+      vaultId: "v-held", vaultStatus: "Active", ownerPubkey: p3, dcanHex: aHeld.dcanHex, chainHashHex: chHeld,
+      legalHolds: [{ holdId: "h-9", vaultId: "v-held", placedBy: "authority", placedUnix: "1800000000" }],
+      holdReleases: [],
+    }],
+  ]);
+
+  const responses = [
+    { indexerId: "honest-suppressor", listings: [lVerified, lUnanchored], tombstones: [] },
+    { indexerId: "hold-violator", listings: [lVerified, lUnanchored, lHeld], tombstones: [] },
+  ];
+  const merged = E.mergeIndexerResults(responses, { now: NOW });
+
+  // Legal-hold item is hard-excluded even when recordVerifiedOnly is false
+  const all = E.filterListings(merged.listings, { recordStates, recordVerifiedOnly: false });
+  assert.deepEqual(all.map((x) => x.listingId).sort(), ["rec-ok", "unanchored"]);
+  assert.equal(all.find((x) => x.listingId === "rec-ok").recordProvenance.verified, true);
+  assert.equal(all.find((x) => x.listingId === "unanchored").recordProvenance, undefined);
+
+  // recordVerifiedOnly keeps only DCAN-verified listings
+  const onlyRec = E.filterListings(merged.listings, { recordStates, recordVerifiedOnly: true });
+  assert.deepEqual(onlyRec.map((x) => x.listingId), ["rec-ok"]);
+
+  // Sorter serving held item is quarantined with 0/100; honest sorter omitting held item scores 100/100
+  const ranked = E.scoreSorters(responses, merged, { recordStates });
+  const byId = new Map(ranked.map((r) => [r.indexerId, r]));
+  assert.equal(byId.get("honest-suppressor").honestyScore, 100);
+  assert.equal(byId.get("honest-suppressor").quarantined, false);
+  assert.equal(byId.get("honest-suppressor").omissionCount, 0);
+  assert.equal(byId.get("hold-violator").quarantined, true);
+  assert.equal(byId.get("hold-violator").honestyScore, 0);
+  assert.equal(byId.get("hold-violator").legalHoldExposure, 1);
+  assert.ok(byId.get("hold-violator").reasons.includes("legal-hold-suppression"));
+});

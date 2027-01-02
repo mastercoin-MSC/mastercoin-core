@@ -23,6 +23,9 @@ export const TOMBSTONE_DOMAIN = "Mastercoin:ClassifiedsTombstone:v1\0";
 export const TRUSTED_CIRCLE_BOX_DOMAIN = "Mastercoin/TrustedCircleBox/v1\0";
 export const TRUSTED_CIRCLE_STREAM_DOMAIN = "Mastercoin/TrustedCircleStream/v1\0";
 export const TRUSTED_CIRCLE_ENVELOPE_DOMAIN = "Mastercoin:TrustedCircleEnvelope:v1\0";
+export const DCAN_RECORD_PROFILE = "mastercoin-record-contract/v1";
+export const DCAN_ANCHOR_BYTES = 65;
+export const DCAN_MERKLE_LEAF_PREFIX = "\x00sj-chain-hash-v1\n";
 
 export const CATEGORIES = ["vehicles", "electronics", "furniture", "tools", "bikes", "books", "tickets", "free", "other"];
 export const DELIVERIES = ["pickup", "same-day", "shipped"];
@@ -837,6 +840,7 @@ export function mergeIndexerResults(responses, opts = {}) {
   }
 
   const best = new Map();
+  const seenOnByKey = new Map();
   let duplicatesRemoved = 0;
   for (const r of responses) {
     for (const l of (r.listings || [])) {
@@ -891,30 +895,466 @@ export function mergeIndexerResults(responses, opts = {}) {
         continue;
       }
 
+      if (!seenOnByKey.has(key)) seenOnByKey.set(key, new Set());
       const prev = best.get(key);
       if (prev) {
         duplicatesRemoved++;
         if (cleanEntry.revision > prev.revision) {
           best.set(key, cleanEntry);
+          seenOnByKey.set(key, new Set([r.indexerId]));
         } else if (
           cleanEntry.revision === prev.revision &&
           entryCanonical(cleanEntry) !== entryCanonical(prev)
         ) {
           quarantine(r.indexerId, "conflicting-revision");
+        } else if (cleanEntry.revision === prev.revision) {
+          seenOnByKey.get(key).add(r.indexerId);
         }
       } else {
         best.set(key, cleanEntry);
+        seenOnByKey.get(key).add(r.indexerId);
       }
     }
   }
 
   for (const [indexerId, reasons] of qmap) quarantined.push({ indexerId, reasons });
+  const seenOn = Object.create(null);
+  for (const [key, set] of seenOnByKey) {
+    seenOn[key] = [...set].sort();
+  }
   return {
     listings: [...best.values()],
+    seenOn,
     tombstonesApplied: [...tomb.values()],
     quarantined,
     duplicatesRemoved,
   };
+}
+
+function normalizeSellerSet(input) {
+  const out = new Set();
+  if (!input) return out;
+  if (input instanceof Set || Array.isArray(input)) {
+    for (const v of input) {
+      if (typeof v === "string" && v.length > 0) out.add(v);
+    }
+    return out;
+  }
+  if (typeof input === "object") {
+    for (const k of Object.keys(input)) {
+      if (Object.prototype.hasOwnProperty.call(input, k) && input[k] === true) out.add(k);
+    }
+  }
+  return out;
+}
+
+function lookupSeenOn(seenOnMap, entry) {
+  if (Array.isArray(entry && entry.seenOn)) return entry.seenOn;
+  if (!seenOnMap || !entry) return [];
+  const key = `${entry.sellerPubkey}:${entry.listingId}`;
+  if (seenOnMap instanceof Map) return seenOnMap.get(key) || [];
+  if (typeof seenOnMap === "object" && Object.prototype.hasOwnProperty.call(seenOnMap, key)) {
+    return Array.isArray(seenOnMap[key]) ? seenOnMap[key] : [];
+  }
+  return [];
+}
+
+function hasCtrlChars(s) {
+  return /[\x00-\x1f\x7f]/.test(s);
+}
+
+function parseExactU64(val, field) {
+  let v;
+  if (typeof val === "bigint") {
+    v = val;
+  } else if (typeof val === "string") {
+    if (!isCanonicalDecimalStr(val)) throw new Error(`${field} must be canonical decimal integer`);
+    v = BigInt(val);
+  } else if (typeof val === "number") {
+    if (!Number.isSafeInteger(val) || val < 1) throw new Error(`${field} must be positive safe integer`);
+    v = BigInt(val);
+  } else {
+    throw new Error(`${field} must be a positive integer`);
+  }
+  if (v < 1n || v > 0xffffffffffffffffn) {
+    throw new Error(`${field} out of u64 range`);
+  }
+  return v;
+}
+
+export function encodeDcanRecordAnchor({
+  epochSeq,
+  entryCount = 1,
+  chainHashHex,
+  profile = DCAN_RECORD_PROFILE,
+} = {}) {
+  const epochBig = parseExactU64(epochSeq, "epochSeq");
+  if (!Number.isSafeInteger(entryCount) || entryCount < 1 || entryCount > 50000) {
+    throw new Error("DCAN entryCount must be an integer in 1..=50000");
+  }
+  if (typeof chainHashHex !== "string" || !/^[0-9a-f]{64}$/.test(chainHashHex)) {
+    throw new Error("chainHashHex must be 64 lowercase hex chars");
+  }
+  if (typeof profile !== "string" || profile.length === 0 || profile.length > 256 || hasCtrlChars(profile)) {
+    throw new Error("DCAN profile must be a non-empty printable string (<= 256 chars)");
+  }
+  const merkleRootBytes = sha256(concat(utf8ToBytes(DCAN_MERKLE_LEAF_PREFIX), utf8ToBytes(chainHashHex)));
+  if (merkleRootBytes.every((b) => b === 0)) {
+    throw new Error("DCAN merkleRoot must not be all zeros");
+  }
+  const profileDigest16 = sha256(utf8ToBytes(profile)).subarray(0, 16);
+  const out = new Uint8Array(DCAN_ANCHOR_BYTES);
+  out[0] = 0x44; // D
+  out[1] = 0x43; // C
+  out[2] = 0x41; // A
+  out[3] = 0x4e; // N
+  out[4] = 1;
+  out.set(u64be(epochBig), 5);
+  out.set(u32be(entryCount), 13);
+  out.set(merkleRootBytes, 17);
+  out.set(profileDigest16, 49);
+  return {
+    dcanHex: bytesToHex(out),
+    merkleRootHex: bytesToHex(merkleRootBytes),
+    profileDigestHex: bytesToHex(profileDigest16),
+    epochSeq: epochBig.toString(),
+    entryCount,
+    profile,
+  };
+}
+
+export function verifyDcanRecordProvenance(record, expectedSellerPubkey = null) {
+  const activeHolds = [];
+  const rejectedReleases = [];
+  try {
+    if (!record || typeof record !== "object" || Array.isArray(record)) {
+      return { ok: false, verified: false, legalHoldActive: false, code: "deny/malformed_record", error: "record must be an object", activeHolds, rejectedReleases };
+    }
+    const vaultId = record.vaultId;
+    if (typeof vaultId !== "string" || vaultId.length === 0 || vaultId.length > 128 || hasCtrlChars(vaultId)) {
+      return { ok: false, verified: false, legalHoldActive: false, code: "deny/invalid_vault_id", error: "invalid vaultId", activeHolds, rejectedReleases };
+    }
+    if (typeof record.dcanHex !== "string" || record.dcanHex.length !== DCAN_ANCHOR_BYTES * 2 || !/^[0-9a-f]+$/.test(record.dcanHex)) {
+      return { ok: false, verified: false, legalHoldActive: false, code: "deny/invalid_dcan_anchor", error: "dcanHex must be 130 lowercase hex chars", activeHolds, rejectedReleases };
+    }
+    const raw = hexToBytes(record.dcanHex);
+    if (raw[0] !== 0x44 || raw[1] !== 0x43 || raw[2] !== 0x41 || raw[3] !== 0x4e || raw[4] !== 1) {
+      return { ok: false, verified: false, legalHoldActive: false, code: "deny/invalid_dcan_anchor", error: "invalid DCAN v1 magic or version", activeHolds, rejectedReleases };
+    }
+    const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+    const epochSeq = view.getBigUint64(5, false);
+    const entryCount = view.getUint32(13, false);
+    if (epochSeq < 1n || entryCount !== 1) {
+      return { ok: false, verified: false, legalHoldActive: false, code: "deny/invalid_dcan_anchor", error: "DCAN epochSeq must be >= 1 and entryCount must be 1", activeHolds, rejectedReleases };
+    }
+    const rootBytes = raw.subarray(17, 49);
+    if (rootBytes.every((b) => b === 0)) {
+      return { ok: false, verified: false, legalHoldActive: false, code: "deny/invalid_dcan_anchor", error: "zero DCAN merkleRoot", activeHolds, rejectedReleases };
+    }
+    if (typeof record.chainHashHex !== "string" || !/^[0-9a-f]{64}$/.test(record.chainHashHex)) {
+      return { ok: false, verified: false, legalHoldActive: false, code: "deny/invalid_chain_hash", error: "chainHashHex must be 64 lowercase hex chars", activeHolds, rejectedReleases };
+    }
+    const expectedRoot = sha256(concat(utf8ToBytes(DCAN_MERKLE_LEAF_PREFIX), utf8ToBytes(record.chainHashHex)));
+    if (!ctEqBytes(rootBytes, expectedRoot)) {
+      return { ok: false, verified: false, legalHoldActive: false, code: "deny/merkle_mismatch", error: "DCAN merkleRoot does not match chainHashHex", activeHolds, rejectedReleases };
+    }
+    const profile = record.profile ?? DCAN_RECORD_PROFILE;
+    if (typeof profile !== "string" || profile.length === 0 || profile.length > 256 || hasCtrlChars(profile)) {
+      return { ok: false, verified: false, legalHoldActive: false, code: "deny/invalid_profile", error: "invalid DCAN profile", activeHolds, rejectedReleases };
+    }
+    const expectedDigest = sha256(utf8ToBytes(profile)).subarray(0, 16);
+    if (!ctEqBytes(raw.subarray(49, 65), expectedDigest)) {
+      return { ok: false, verified: false, legalHoldActive: false, code: "deny/profile_mismatch", error: "DCAN profileDigest mismatch", activeHolds, rejectedReleases };
+    }
+    if (record.vaultStatus !== "Active") {
+      return { ok: false, verified: false, legalHoldActive: false, code: "deny/vault_not_active", error: "vaultStatus must be Active", activeHolds, rejectedReleases };
+    }
+    if (expectedSellerPubkey !== null && expectedSellerPubkey !== undefined) {
+      validatePubkeyHex(expectedSellerPubkey);
+      if (typeof record.ownerPubkey !== "string") {
+        return { ok: false, verified: false, legalHoldActive: false, code: "deny/owner_mismatch", error: "missing ownerPubkey", activeHolds, rejectedReleases };
+      }
+      validatePubkeyHex(record.ownerPubkey);
+      if (!ctEqBytes(hexToBytes(record.ownerPubkey), hexToBytes(expectedSellerPubkey))) {
+        return { ok: false, verified: false, legalHoldActive: false, code: "deny/owner_mismatch", error: "ownerPubkey mismatch", activeHolds, rejectedReleases };
+      }
+    }
+
+    const holds = Array.isArray(record.legalHolds) ? record.legalHolds : [];
+    const releases = Array.isArray(record.holdReleases) ? record.holdReleases : [];
+    for (const hold of holds) {
+      if (!hold || typeof hold !== "object") {
+        return { ok: false, verified: false, legalHoldActive: true, code: "deny/malformed_hold", error: "malformed legal hold", activeHolds, rejectedReleases };
+      }
+      if (hold.vaultId !== vaultId) {
+        return { ok: false, verified: false, legalHoldActive: true, code: "deny/cross_vault_hold", error: "legal hold vaultId mismatch", activeHolds, rejectedReleases };
+      }
+      if (typeof hold.holdId !== "string" || !hold.holdId.length || typeof hold.placedBy !== "string" || !hold.placedBy.length || hasCtrlChars(hold.placedBy)) {
+        return { ok: false, verified: false, legalHoldActive: true, code: "deny/malformed_hold", error: "hold missing holdId or placedBy", activeHolds, rejectedReleases };
+      }
+      const placedUnix = parseExactU64(hold.placedUnix, "placedUnix");
+      let cleared = false;
+      for (const rel of releases) {
+        if (!rel || typeof rel !== "object" || rel.holdId !== hold.holdId) continue;
+        if (rel.vaultId !== hold.vaultId) {
+          rejectedReleases.push({ holdId: hold.holdId, reason: "cross_vault_release" });
+          continue;
+        }
+        if (typeof rel.releasedBy !== "string" || !ctEqBytes(utf8ToBytes(rel.releasedBy), utf8ToBytes(hold.placedBy))) {
+          rejectedReleases.push({ holdId: hold.holdId, reason: "stranger_release_denied" });
+          continue;
+        }
+        let releasedUnix;
+        try {
+          releasedUnix = parseExactU64(rel.releasedUnix, "releasedUnix");
+        } catch {
+          rejectedReleases.push({ holdId: hold.holdId, reason: "invalid_release_timestamp" });
+          continue;
+        }
+        if (releasedUnix < placedUnix) {
+          rejectedReleases.push({ holdId: hold.holdId, reason: "release_before_hold" });
+          continue;
+        }
+        cleared = true;
+        break;
+      }
+      if (!cleared) {
+        activeHolds.push({ holdId: hold.holdId, vaultId: hold.vaultId, placedBy: hold.placedBy });
+      }
+    }
+    if (activeHolds.length > 0) {
+      return {
+        ok: false,
+        verified: false,
+        legalHoldActive: true,
+        code: "deny/legal_hold_active",
+        error: `deny/legal_hold_active: ${activeHolds.length} active hold(s)`,
+        vaultId,
+        profile,
+        epochSeq: epochSeq.toString(),
+        dcanHex: record.dcanHex,
+        merkleRootHex: bytesToHex(rootBytes),
+        activeHolds,
+        rejectedReleases,
+      };
+    }
+    return {
+      ok: true,
+      verified: true,
+      legalHoldActive: false,
+      code: null,
+      error: null,
+      vaultId,
+      profile,
+      epochSeq: epochSeq.toString(),
+      dcanHex: record.dcanHex,
+      merkleRootHex: bytesToHex(rootBytes),
+      activeHolds: [],
+      rejectedReleases,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      verified: false,
+      legalHoldActive: false,
+      code: "deny/dcan_anchor",
+      error: err instanceof Error ? err.message : String(err),
+      activeHolds,
+      rejectedReleases,
+    };
+  }
+}
+
+function lookupRecordState(recordStates, entry) {
+  if (!recordStates || !entry || typeof entry.sellerPubkey !== "string" || typeof entry.listingId !== "string") {
+    return null;
+  }
+  const key = `${entry.sellerPubkey}:${entry.listingId}`;
+  const raw = recordStates instanceof Map
+    ? recordStates.get(key)
+    : (typeof recordStates === "object" && Object.prototype.hasOwnProperty.call(recordStates, key))
+      ? recordStates[key]
+      : null;
+  if (!raw || typeof raw !== "object") return null;
+  if (typeof raw.dcanHex === "string" && raw.verified === undefined) {
+    return verifyDcanRecordProvenance(raw, entry.sellerPubkey);
+  }
+  return {
+    verified: raw.verified === true,
+    legalHoldActive: raw.legalHoldActive === true,
+    vaultId: typeof raw.vaultId === "string" ? raw.vaultId : null,
+    profile: typeof raw.profile === "string" ? raw.profile : DCAN_RECORD_PROFILE,
+    epochSeq: raw.epochSeq !== undefined && raw.epochSeq !== null ? String(raw.epochSeq) : null,
+    dcanHex: typeof raw.dcanHex === "string" ? raw.dcanHex : null,
+  };
+}
+
+export function scoreSorters(responses, merged, opts = {}) {
+  if (!Array.isArray(responses)) throw new Error("responses array");
+  const revoked = normalizeSellerSet(opts.revokedSellers);
+  const recordStates = opts.recordStates || null;
+  const qMap = new Map();
+  for (const q of (merged && Array.isArray(merged.quarantined) ? merged.quarantined : [])) {
+    qMap.set(q.indexerId, Array.isArray(q.reasons) ? [...q.reasons] : []);
+  }
+  const allListings = merged && Array.isArray(merged.listings) ? merged.listings : [];
+  const seenOnMap = merged && merged.seenOn ? merged.seenOn : null;
+  const nonRevokedListings = allListings.filter((l) => {
+    if (revoked.has(l.sellerPubkey)) return false;
+    const rec = lookupRecordState(recordStates, l);
+    if (rec && rec.legalHoldActive) return false;
+    return true;
+  });
+  const tombKeySet = new Set(
+    (merged && Array.isArray(merged.tombstonesApplied) ? merged.tombstonesApplied : []).map(
+      (t) => `${t.sellerPubkey}:${t.listingId}`,
+    ),
+  );
+
+  const ids = new Set();
+  const respById = new Map();
+  for (const r of responses) {
+    if (!r || typeof r.indexerId !== "string" || !r.indexerId.length) continue;
+    ids.add(r.indexerId);
+    if (!respById.has(r.indexerId)) respById.set(r.indexerId, r);
+  }
+  for (const qId of qMap.keys()) ids.add(qId);
+
+  const rows = [];
+  for (const indexerId of ids) {
+    const reasons = qMap.get(indexerId) ? [...qMap.get(indexerId)] : [];
+    let verifiedCount = 0;
+    let omissionCount = 0;
+    for (const l of nonRevokedListings) {
+      const seen = lookupSeenOn(seenOnMap, l);
+      if (seen.includes(indexerId)) {
+        verifiedCount += 1;
+      } else {
+        omissionCount += 1;
+      }
+    }
+
+    const r = respById.get(indexerId);
+    let tombstonesSupplied = 0;
+    if (r && Array.isArray(r.tombstones)) {
+      const seenTombs = new Set();
+      for (const t of r.tombstones) {
+        if (!t || typeof t !== "object") continue;
+        const tk = `${t.sellerPubkey}:${t.listingId}`;
+        if (tombKeySet.has(tk) && !seenTombs.has(tk)) {
+          seenTombs.add(tk);
+          tombstonesSupplied += 1;
+        }
+      }
+    }
+
+    let revokedSellerExposure = 0;
+    let legalHoldExposure = 0;
+    if (r && Array.isArray(r.listings)) {
+      const seenRev = new Set();
+      const seenHeld = new Set();
+      for (const l of r.listings) {
+        if (l && typeof l.sellerPubkey === "string" && revoked.has(l.sellerPubkey)) {
+          const rk = `${l.sellerPubkey}:${l.listingId}`;
+          if (!seenRev.has(rk)) {
+            seenRev.add(rk);
+            revokedSellerExposure += 1;
+          }
+        }
+        const rec = lookupRecordState(recordStates, l);
+        if (rec && rec.legalHoldActive) {
+          const hk = `${l.sellerPubkey}:${l.listingId}`;
+          if (!seenHeld.has(hk)) {
+            seenHeld.add(hk);
+            legalHoldExposure += 1;
+          }
+        }
+      }
+    }
+    if (legalHoldExposure > 0 && !reasons.includes("legal-hold-suppression")) {
+      reasons.push("legal-hold-suppression");
+    }
+
+    const quarantined = reasons.length > 0;
+    const honestyScore = quarantined
+      ? 0
+      : Math.max(0, Math.min(100, 100 - revokedSellerExposure * 10 - Math.min(15, omissionCount * 5)));
+
+    rows.push({
+      indexerId,
+      honestyScore,
+      quarantined,
+      reasons,
+      verifiedCount,
+      omissionCount,
+      tombstonesSupplied,
+      revokedSellerExposure,
+      legalHoldExposure,
+    });
+  }
+
+  rows.sort((a, b) => {
+    if (a.quarantined !== b.quarantined) return a.quarantined ? 1 : -1;
+    if (b.honestyScore !== a.honestyScore) return b.honestyScore - a.honestyScore;
+    if (b.verifiedCount !== a.verifiedCount) return b.verifiedCount - a.verifiedCount;
+    if (b.tombstonesSupplied !== a.tombstonesSupplied) return b.tombstonesSupplied - a.tombstonesSupplied;
+    return a.indexerId.localeCompare(b.indexerId);
+  });
+  return rows;
+}
+
+function isBlockedWalletHost(hostname) {
+  const h = hostname.toLowerCase();
+  if (h === "localhost" || h === "127.0.0.1") return false;
+  if (h.startsWith("[") || h.includes(":")) return true;
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(h)) return true;
+  if (h.endsWith(".local") || h.endsWith(".internal") || h.endsWith(".localhost")) return true;
+  return false;
+}
+
+export function buildWalletHandoffUrl(uri, walletBaseUrl = "https://wallet.mastercoin.org") {
+  if (typeof uri !== "string" || uri.length === 0 || uri.length > 2048 || /[\x00-\x1f\x7f]/.test(uri)) {
+    throw new Error("Invalid commerce URI for wallet handoff");
+  }
+  if (
+    !uri.startsWith("mastercoin://pay?") &&
+    !uri.startsWith("mastercoin://escrow?") &&
+    !uri.startsWith("mastercoin-draft://pay?")
+  ) {
+    throw new Error("Unsupported URI scheme for wallet handoff");
+  }
+  if (typeof walletBaseUrl !== "string" || walletBaseUrl.trim().length === 0) {
+    throw new Error("Invalid wallet base URL");
+  }
+  const baseTrim = walletBaseUrl.trim();
+  if (/[\x00-\x1f\x7f\\]/.test(baseTrim)) {
+    throw new Error("Invalid characters in wallet base URL");
+  }
+  let parsed;
+  try {
+    parsed = new URL(baseTrim);
+  } catch {
+    throw new Error("Malformed wallet base URL");
+  }
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    throw new Error("Wallet base URL must not contain userinfo, query, or fragment");
+  }
+  const host = parsed.hostname.toLowerCase();
+  const isLoopback = host === "127.0.0.1" || host === "localhost";
+  if (parsed.protocol === "http:") {
+    if (!isLoopback) {
+      throw new Error("Plaintext http:// wallet base URL allowed only on loopback (127.0.0.1/localhost)");
+    }
+  } else if (parsed.protocol === "https:") {
+    if (isBlockedWalletHost(host)) {
+      throw new Error(`Disallowed private or literal IP wallet host '${host}'`);
+    }
+  } else {
+    throw new Error(`Disallowed wallet URL scheme '${parsed.protocol}'`);
+  }
+  const basePath = parsed.pathname.replace(/\/+$/, "");
+  const normalized = `${parsed.protocol}//${parsed.host}${basePath}`;
+  return `${normalized}/#commerce=${encodeURIComponent(uri)}`;
 }
 
 function lookupLocalWotTrust(wotScores, sellerPubkey) {
@@ -961,6 +1401,7 @@ export function publicView(l, { circleKeyHex = null, wotScores = null } = {}) {
     trustedCircle: !!item.trustedCircle,
     trust: lookupLocalWotTrust(wotScores, item.sellerPubkey),
     sig: item.sig,
+    ...(Array.isArray(l.seenOn) ? { seenOn: [...l.seenOn] } : {}),
   };
 }
 
@@ -970,10 +1411,35 @@ export function filterListings(listings, f = {}) {
     : null;
   if (f.zip3) validateZip3(f.zip3);
   if (f.geohash) validateGeohash(f.geohash);
+  const revoked = normalizeSellerSet(f.revokedSellers);
+  const recordStates = f.recordStates || null;
+  const recordVerifiedOnly = f.recordVerifiedOnly === true;
+  const enabledIdx =
+    f.enabledIndexers === undefined || f.enabledIndexers === null
+      ? null
+      : normalizeSellerSet(f.enabledIndexers);
   const out = [];
   for (const l of listings) {
     const v = publicView(l, { circleKeyHex: f.circleKeyHex || null, wotScores: f.wotScores || null });
     if (!v) continue;
+    if (revoked.has(v.sellerPubkey)) continue;
+    const rec = lookupRecordState(recordStates, v);
+    if (rec && rec.legalHoldActive) continue;
+    if (recordVerifiedOnly && !(rec && rec.verified)) continue;
+    if (rec && rec.verified) {
+      v.recordProvenance = {
+        verified: true,
+        vaultId: rec.vaultId,
+        profile: rec.profile,
+        epochSeq: rec.epochSeq,
+        dcanHex: rec.dcanHex,
+      };
+    }
+    const seenOn = lookupSeenOn(f.seenOnByKey, l);
+    if (enabledIdx !== null) {
+      if (!seenOn.some((id) => enabledIdx.has(id))) continue;
+    }
+    if (seenOn.length > 0 && !v.seenOn) v.seenOn = [...seenOn];
     if (
       f.query &&
       !(
