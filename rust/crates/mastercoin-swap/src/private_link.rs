@@ -32,7 +32,7 @@ use std::path::Path;
 use std::sync::atomic::{compiler_fence, AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mastercoin_wire::hash::sha256;
 use mastercoin_wire::hex;
@@ -44,10 +44,20 @@ use crate::swap_leg::SwapError;
 
 pub const MAX_PRIVATE_PLAINTEXT_BYTES: usize = 131_068; // 128 KiB - 4-byte length prefix
 pub const MAX_ENVELOPE_WIRE_BYTES: usize = 140_000;
+pub const MAX_ENVELOPE_CLOCK_SKEW_SECS: u64 = 120;
+const ENVELOPE_TS_MAGIC: &[u8; 4] = b"PLTS";
+const ENVELOPE_TS_HEADER_LEN: usize = 12; // "PLTS" (4B) || unix_secs_be (8B)
 const PADDING_BUCKETS: &[usize] = &[512, 4_096, 16_384, 65_536, 131_072];
-const MAX_REPLAY_CACHE: usize = 4_096;
+const MAX_REPLAY_CACHE: usize = 65_536;
 const MAX_CONCURRENT_CONNS: usize = 16;
 const REQUEST_DEADLINE: Duration = Duration::from_secs(15);
+
+fn now_unix_secs() -> Result<u64, SwapError> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .map_err(|_| SwapError::InvalidState("system clock precedes UNIX epoch".into()))
+}
 
 #[inline(never)]
 fn zeroize_bytes(buf: &mut [u8]) {
@@ -827,13 +837,29 @@ impl PendingClientSession {
     }
 }
 
-/// Seal a request payload pinned to `link.peer_xonly_pk` with fresh ephemeral `secp256k1` ECDH
-/// and fixed-bucket padding.
+/// Seal a request payload pinned to `link.peer_xonly_pk` with fresh ephemeral `secp256k1` ECDH,
+/// an authenticated timestamp header (`"PLTS" || unix_secs_be`), and fixed-bucket padding.
 pub fn seal_private_request(
     link: &MastercoinConnectLink,
     plaintext: &[u8],
 ) -> Result<(PrivateRequestEnvelope, PendingClientSession), SwapError> {
+    seal_private_request_at(link, plaintext, now_unix_secs()?)
+}
+
+/// Deterministic timestamp variant of [`seal_private_request`] (embeds `now_unix_secs` inside the
+/// AEAD-authenticated plaintext so replays outside [`MAX_ENVELOPE_CLOCK_SKEW_SECS`] fail even after
+/// cache eviction or daemon restarts).
+pub fn seal_private_request_at(
+    link: &MastercoinConnectLink,
+    plaintext: &[u8],
+    now_unix_secs: u64,
+) -> Result<(PrivateRequestEnvelope, PendingClientSession), SwapError> {
     link.validate()?;
+    if plaintext.len() > MAX_PRIVATE_PLAINTEXT_BYTES - ENVELOPE_TS_HEADER_LEN {
+        return Err(SwapError::InvalidProof(
+            "private request plaintext exceeds limit after timestamp header".into(),
+        ));
+    }
     let server_pt = AffinePoint::lift_x(&link.peer_xonly_pk)
         .ok_or_else(|| SwapError::InvalidProof("invalid server x-only pubkey".into()))?;
 
@@ -862,7 +888,12 @@ pub fn seal_private_request(
         derive_session_keys(&shared_x, &eph_pub_33, &link.peer_xonly_pk, &nonce, &link.network);
     zeroize_bytes(&mut shared_x);
 
-    let mut padded = pad_to_fixed_bucket(plaintext)?;
+    let mut framed = Vec::with_capacity(ENVELOPE_TS_HEADER_LEN + plaintext.len());
+    framed.extend_from_slice(ENVELOPE_TS_MAGIC);
+    framed.extend_from_slice(&now_unix_secs.to_be_bytes());
+    framed.extend_from_slice(plaintext);
+    let mut padded = pad_to_fixed_bucket(&framed)?;
+    zeroize_bytes(&mut framed);
     let req_aad = envelope_aad(
         b"Mastercoin:PrivateLink:Req:v1:",
         &link.network,
@@ -903,9 +934,15 @@ pub fn seal_private_request(
 // 5. Private-Link HTTP/1.1 Server & Fail-Closed Client
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, PartialEq, Eq)]
+enum ReplayReject {
+    Duplicate,
+    CapacityFull,
+}
+
 struct ReplayCache {
     seen: HashSet<[u8; 32]>,
-    order: VecDeque<[u8; 32]>,
+    order: VecDeque<([u8; 32], u64)>,
 }
 
 impl ReplayCache {
@@ -916,17 +953,32 @@ impl ReplayCache {
         }
     }
 
-    fn insert_once(&mut self, token: [u8; 32]) -> bool {
-        if !self.seen.insert(token) {
-            return false;
-        }
-        self.order.push_back(token);
-        while self.order.len() > MAX_REPLAY_CACHE {
-            if let Some(old) = self.order.pop_front() {
-                self.seen.remove(&old);
+    fn insert_once(&mut self, token: [u8; 32], now_unix: u64) -> Result<(), ReplayReject> {
+        while let Some(&(_, exp)) = self.order.front() {
+            if exp < now_unix {
+                if let Some((old, _)) = self.order.pop_front() {
+                    self.seen.remove(&old);
+                }
+            } else {
+                break;
             }
         }
-        true
+        if self.seen.contains(&token) {
+            return Err(ReplayReject::Duplicate);
+        }
+        // Fail closed rather than evicting live unexpired tokens (RT-M2).
+        if self.seen.len() >= MAX_REPLAY_CACHE {
+            return Err(ReplayReject::CapacityFull);
+        }
+        self.seen.insert(token);
+        // An accepted envelope may carry client_ts up to now_unix + SKEW, and stays within
+        // the acceptance window until client_ts + SKEW <= now_unix + 2 * SKEW. Retaining until
+        // now_unix + 2 * SKEW keeps FIFO pruning O(1) while closing the future-skew replay gap.
+        self.order.push_back((
+            token,
+            now_unix.saturating_add(MAX_ENVELOPE_CLOCK_SKEW_SECS.saturating_mul(2)),
+        ));
+        Ok(())
     }
 }
 
@@ -1195,22 +1247,6 @@ fn handle_private_conn<F: Fn(&[u8]) -> Vec<u8>>(
     };
     zeroize_bytes(&mut req_key);
 
-    // Replay check on (eph_pub || nonce) ONLY AFTER AEAD authentication succeeds,
-    // so unauthenticated attackers cannot poison or evict the bounded replay cache.
-    let mut replay_pre = [0u8; 45];
-    replay_pre[0..33].copy_from_slice(&env.eph_pub_33);
-    replay_pre[33..45].copy_from_slice(&env.nonce);
-    let replay_token = sha256(&replay_pre);
-    {
-        let mut cache = id.replay.lock().unwrap_or_else(|e| e.into_inner());
-        if !cache.insert_once(replay_token) {
-            zeroize_bytes(&mut padded_pt);
-            zeroize_bytes(&mut resp_key);
-            write_raw(stream, "409 Conflict", b"replayed envelope");
-            return;
-        }
-    }
-
     let plaintext = match unpad_from_fixed_bucket(&padded_pt) {
         Ok(p) => {
             zeroize_bytes(&mut padded_pt);
@@ -1224,7 +1260,47 @@ fn handle_private_conn<F: Fn(&[u8]) -> Vec<u8>>(
         }
     };
 
-    let resp_plain = handler(&plaintext);
+    if plaintext.len() < ENVELOPE_TS_HEADER_LEN || &plaintext[0..4] != ENVELOPE_TS_MAGIC {
+        zeroize_bytes(&mut resp_key);
+        write_raw(stream, "401 Unauthorized", b"missing envelope timestamp header");
+        return;
+    }
+    let client_ts = u64::from_be_bytes(plaintext[4..12].try_into().unwrap());
+    let Ok(now) = now_unix_secs() else {
+        zeroize_bytes(&mut resp_key);
+        write_raw(stream, "503 Service Unavailable", b"clock unavailable");
+        return;
+    };
+    if now.abs_diff(client_ts) > MAX_ENVELOPE_CLOCK_SKEW_SECS {
+        zeroize_bytes(&mut resp_key);
+        write_raw(stream, "401 Unauthorized", b"envelope timestamp outside skew window");
+        return;
+    }
+
+    // Replay check on (eph_pub || nonce) ONLY AFTER AEAD authentication AND timestamp
+    // validation succeed, so attackers cannot poison or evict the replay cache (RT-M2).
+    let mut replay_pre = [0u8; 45];
+    replay_pre[0..33].copy_from_slice(&env.eph_pub_33);
+    replay_pre[33..45].copy_from_slice(&env.nonce);
+    let replay_token = sha256(&replay_pre);
+    {
+        let mut cache = id.replay.lock().unwrap_or_else(|e| e.into_inner());
+        match cache.insert_once(replay_token, now) {
+            Ok(()) => {}
+            Err(ReplayReject::Duplicate) => {
+                zeroize_bytes(&mut resp_key);
+                write_raw(stream, "409 Conflict", b"replayed envelope");
+                return;
+            }
+            Err(ReplayReject::CapacityFull) => {
+                zeroize_bytes(&mut resp_key);
+                write_raw(stream, "503 Service Unavailable", b"replay cache full");
+                return;
+            }
+        }
+    }
+
+    let resp_plain = handler(&plaintext[ENVELOPE_TS_HEADER_LEN..]);
     let Ok(mut resp_padded) = pad_to_fixed_bucket(&resp_plain) else {
         zeroize_bytes(&mut resp_key);
         write_raw(stream, "500 Internal Server Error", b"response too large");
@@ -1668,5 +1744,44 @@ impl PrivateLinkServer {
                 })
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_cache_prunes_expired_and_fails_closed_at_capacity() {
+        let mut cache = ReplayCache::new();
+        let t0 = 1_700_000_000u64;
+        for i in 0..MAX_REPLAY_CACHE {
+            let mut tok = [0u8; 32];
+            tok[0..8].copy_from_slice(&(i as u64).to_le_bytes());
+            assert_eq!(cache.insert_once(tok, t0), Ok(()));
+        }
+        // Duplicate unexpired token rejected as Duplicate
+        let first = [0u8; 32];
+        assert_eq!(cache.insert_once(first, t0 + 10), Err(ReplayReject::Duplicate));
+        // Distinct token while cache is full of unexpired tokens MUST fail closed (never evict!)
+        let overflow = [0xffu8; 32];
+        assert_eq!(
+            cache.insert_once(overflow, t0 + 10),
+            Err(ReplayReject::CapacityFull)
+        );
+        // Existing token must still be present across the full 2 * SKEW window (future-skew safety)
+        assert_eq!(
+            cache.insert_once(first, t0 + MAX_ENVELOPE_CLOCK_SKEW_SECS),
+            Err(ReplayReject::Duplicate)
+        );
+        assert_eq!(
+            cache.insert_once(first, t0 + MAX_ENVELOPE_CLOCK_SKEW_SECS * 2),
+            Err(ReplayReject::Duplicate)
+        );
+        // Once strictly past 2 * SKEW, expired tokens are pruned and new tokens succeed
+        assert_eq!(
+            cache.insert_once(overflow, t0 + MAX_ENVELOPE_CLOCK_SKEW_SECS * 2 + 1),
+            Ok(())
+        );
     }
 }
