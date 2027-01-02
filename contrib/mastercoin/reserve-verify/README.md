@@ -122,10 +122,76 @@ responses used for each read are saved next to the snapshot under
 `raw/`, each with endpoint, height and hash in its `_meta`. `SHA256SUMS`
 covers the outputs. The snapshot header carries the Merkle root.
 
-The format reserves a later BTC-address-balance leaf type
-(`btc_address_balance`, slice 2). It is **not built** here; only
-`chain_supply` leaves are produced, and the verifier rejects unknown
-leaf types.
+The `btc_address_balance` leaf type (slice 2, below) is optional:
+snapshots without it (the original v1 shape) still verify, and the
+verifier rejects unknown leaf types.
+
+## BTC address balances (`btc_address_balance` leaf)
+
+An optional input file lists Bitcoin addresses plus where the list
+came from:
+
+```json
+{"source": "<where this list came from>", "addresses": ["<address>", "..."]}
+```
+
+The list is **user-supplied**: this tool does not claim any address
+belongs to Tether or to anyone else. With `--btc-addresses`, one
+`btc_address_balance` leaf (chain name `bitcoin`, so it sorts first
+under the existing leaf-ordering rule: leaves ordered by chain name)
+joins the Merkle tree. Without the input, no BTC leaf is produced.
+
+It records, per address, the balance in **satoshis** (decimal-string
+integers), their sum (`total_balance_satoshis`), and the Bitcoin
+block height and hash. BTC amounts are kept entirely separate from
+the USDT totals, do not enter any MCPR1 amount, and are not proof of
+solvency. This shows coins existed at those addresses at that
+height. It does **not** prove who controls them — proof of control
+by signed messages is out of scope. This is not an audit.
+
+Supported mainnet address types: P2PKH, P2SH, P2WPKH, P2WSH and
+P2TR (every standard type the sources below return). Testnet and
+other witness versions are rejected. Duplicate addresses —
+including equivalent spellings such as uppercase vs lowercase
+bech32, which decode to the same payload — invalid addresses,
+negative amounts, floats, and sums over 21,000,000 BTC in satoshis
+are rejected. The input list is bounded at 1,000 addresses.
+Addresses are recorded sorted by their normalized form, which is
+the leaf's deterministic ordering (verified offline).
+
+### BTC sources (configurable, no API keys)
+
+- **Your own Bitcoin node (preferred)**, `--btc-source-type
+  bitcoin-node-rpc --btc-endpoint <your node URL>`: reads the tip,
+  runs `scantxoutset start` with `addr(<address>)` descriptors,
+  attributes each returned UTXO to an address by its output script,
+  and reads the tip again. Balances from this source are labelled
+  `chain`. RPC credentials, if needed, come only from environment
+  variables named by `--btc-rpc-user-env` / `--btc-rpc-pass-env`;
+  they are never stored in this repo or printed. Node BTC amounts
+  are stored in raw responses as decimal strings so satoshis are
+  recomputed exactly (never via binary floats).
+- **Public explorer**, `--btc-source-type explorer --btc-endpoint
+  <API base>` (default `https://mempool.space/api`): reads the tip
+  and each address (Esplora shape, integer-satoshi `chain_stats`),
+  then reads the tip again. This is **explorer-derived data** from a
+  third party: its values are labelled `third-party-index`, never
+  `chain`, and never presented as a read from your own node.
+
+The exact source type and endpoint are recorded in the leaf and in
+the raw response `_meta`. Public endpoints are trusted for what they
+return unless you run your own node.
+
+Both sources are **tip-only**. If the tip changes during a read, the
+read retries up to 3 times and then fails. Neither source can read
+an older height, so `verify --refetch` against a BTC leaf fails
+clearly when the recorded height is no longer the tip.
+
+Raw BTC responses are saved at `raw/bitcoin_raw.json` (with
+endpoint, height and hash in `_meta`) and covered by `SHA256SUMS`.
+Offline verify recomputes every per-address balance and the sum
+from that raw response; `verify --refetch` re-reads the source at
+the tip (see the tip-only limit above).
 
 ## Merkle tree
 
@@ -191,6 +257,16 @@ python3 reserve_verify.py snapshot --out out/ \
 python3 reserve_verify.py snapshot --fixtures fixtures --out out/ \
   --treasury treasury.json --published published.json
 
+# BTC balances from recorded (synthetic) fixture + user-supplied list
+python3 reserve_verify.py snapshot --fixtures fixtures --out out/ \
+  --btc-addresses fixtures/bitcoin_addresses.json
+
+# BTC balances live from your own node (preferred) or an explorer
+python3 reserve_verify.py snapshot --out out/ --btc-addresses btc.json \
+  --btc-source-type bitcoin-node-rpc --btc-endpoint http://127.0.0.1:8332
+python3 reserve_verify.py snapshot --out out/ --btc-addresses btc.json \
+  --btc-source-type explorer --btc-endpoint https://mempool.space/api
+
 # Anchor payload (keys via env, never committed). NOT broadcast.
 ISSUER_SK=<hex> AUDITOR_SK=<hex> python3 reserve_verify.py anchor \
   --snapshot out/snapshot.json --out out/ \
@@ -249,6 +325,12 @@ Tron/Omni block during a read; historical Tron/Omni refetch; raw
 `_meta.source` not `chain`; a synthetic flag disagreeing with raw
 data. Positive checks cover Tron `"visible": true` and error
 surfacing, and Omni whole-number `totaltokens` conversion.
+BTC (`test_btc_balances.py`): altered per-address
+balance; altered sum; wrong height or hash; duplicate address
+counted twice (including uppercase/lowercase bech32 duplicates at
+input time); an address the source cannot parse / missing from the
+raw response; missing raw response; explorer data mislabelled as
+`chain`; tip-only `--refetch` of an older height.
 
 ## Fixtures
 
@@ -261,7 +343,10 @@ test data. Replacing the main positive fixtures with real recorded
 responses is **NOT DONE**: the sandbox used for this change could not
 reach public endpoints, and no recorded response was fabricated.
 **LIVE READ NOT TESTED** in CI. No Omni fixture exists: Omni
-is `NOT READ` in fixture mode.
+is `NOT READ` in fixture mode. `fixtures/bitcoin_raw.json` is likewise
+**synthetic** (invented balances at height 900000, labelled as such);
+a real recorded BTC response is **NOT DONE**, and a live BTC read is
+**NOT TESTED**.
 
 ## Limits
 
@@ -272,6 +357,10 @@ is `NOT READ` in fixture mode.
   covered.
 - Public RPC endpoints are trusted for what they return unless you run
   your own node.
+- BTC balances show coins existed at the listed (user-supplied)
+  addresses at that height only. They do not prove who controls the
+  addresses, do not claim any address belongs to Tether, and are not
+  proof of solvency. BTC sources are tip-only (no older heights).
 - The MCPR1 anchor's 0/0 amounts make no solvency claim.
 - MCPR1 carries the attestation digest, not the report hash:
   verification needs the off-chain attestation.
