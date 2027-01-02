@@ -1298,3 +1298,403 @@ export function exportLedgerCsv(orders) {
   }
   return rows.join("\r\n") + "\r\n";
 }
+
+// ---- Mastercoin Records (DCAN v1) Ownership & Warranty Transfer Bundle ----
+
+export const RECORD_CONTRACT_DCAN_PROFILE = "mastercoin-record-contract/v1";
+export const TITLE_DCAN_PROFILE = "mastercoin-title/v1";
+export const DCAN_ANCHOR_BYTES = 65;
+export const DCAN_CLASS_C_OP_RETURN_BYTES = 75;
+export const DCAN_MERKLE_LEAF_PREFIX = "\x00sj-chain-hash-v1\n";
+
+const DCAN_MAGIC_BYTES = new Uint8Array([0x44, 0x43, 0x41, 0x4e]); // "DCAN"
+const OMNI_MAGIC_BYTES = new Uint8Array([0x6f, 0x6d, 0x6e, 0x69]); // "omni"
+const ANYDATA_TYPE_BYTES = new Uint8Array([0x00, 0x00, 0x00, 0xc8]); // v0, type 200
+const MAX_WARRANTY_DAYS = 36_500;
+const MAX_U64 = 0xffff_ffff_ffff_ffffn;
+const LOWER_HEX64_RE = /^[0-9a-f]{64}$/;
+const EPOCH_DEC_RE = /^[1-9]\d*$/;
+const SECP256K1_P = 0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2fn;
+const FORBIDDEN_TRANSFER_PII_KEYS = Object.freeze([
+  "merchantName",
+  "merchant_name",
+  "merchantAddress",
+  "merchant_address",
+  "memo",
+  "paymentUri",
+  "payment_uri",
+  "email",
+  "phone",
+  "street",
+  "customer_name",
+]);
+
+function ctStrEqual(a, b) {
+  if (typeof a !== "string" || typeof b !== "string") return false;
+  const ab = utf8ToBytes(a);
+  const bb = utf8ToBytes(b);
+  if (ab.length !== bb.length) return false;
+  let diff = 0;
+  for (let i = 0; i < ab.length; i++) {
+    diff |= ab[i] ^ bb[i];
+  }
+  return diff === 0;
+}
+
+function concatBytes(...arrays) {
+  let total = 0;
+  for (const arr of arrays) total += arr.length;
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const arr of arrays) {
+    out.set(arr, off);
+    off += arr.length;
+  }
+  return out;
+}
+
+function bytesToHex(bytes) {
+  let hex = "";
+  for (let i = 0; i < bytes.length; i++) {
+    hex += bytes[i].toString(16).padStart(2, "0");
+  }
+  return hex;
+}
+
+function hexToBytes(hex, expectedBytes) {
+  if (typeof hex !== "string" || hex.length === 0 || hex.length % 2 !== 0 || !/^[0-9a-f]+$/.test(hex)) {
+    throw new Error("Expected canonical lowercase hex string");
+  }
+  const len = hex.length / 2;
+  if (expectedBytes !== undefined && len !== expectedBytes) {
+    throw new Error(`Expected ${expectedBytes} bytes, got ${len}`);
+  }
+  const out = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+function canonicalJson(value) {
+  if (value === null || typeof value === "boolean") {
+    return JSON.stringify(value);
+  }
+  if (typeof value === "string") {
+    return JSON.stringify(value);
+  }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      throw new Error("Non-finite number is forbidden in canonical JSON");
+    }
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return "[" + value.map((v) => {
+      if (v === undefined) {
+        throw new Error("undefined value is forbidden in canonical JSON array");
+      }
+      return canonicalJson(v);
+    }).join(",") + "]";
+  }
+  if (typeof value === "object") {
+    const keys = Object.keys(value).sort();
+    const parts = [];
+    for (const k of keys) {
+      if (value[k] === undefined) continue;
+      parts.push(`${JSON.stringify(k)}:${canonicalJson(value[k])}`);
+    }
+    return "{" + parts.join(",") + "}";
+  }
+  throw new Error(`Unsupported value type '${typeof value}' in canonical JSON`);
+}
+
+function parseEpochSeq(val) {
+  let v;
+  if (typeof val === "bigint") {
+    v = val;
+  } else if (typeof val === "string") {
+    if (!EPOCH_DEC_RE.test(val)) {
+      throw new Error("epochSeq must be a canonical positive decimal integer");
+    }
+    v = BigInt(val);
+  } else if (typeof val === "number") {
+    if (!Number.isSafeInteger(val) || val < 1) {
+      throw new RangeError("epochSeq must be a positive safe integer");
+    }
+    v = BigInt(val);
+  } else {
+    throw new TypeError("epochSeq must be a positive BigInt, decimal string, or safe integer");
+  }
+  if (v < 1n || v > MAX_U64) {
+    throw new RangeError("epochSeq must be in 1..=18446744073709551615");
+  }
+  return v;
+}
+
+function modPow(base, exp, mod) {
+  let result = 1n;
+  let b = base % mod;
+  let e = exp;
+  while (e > 0n) {
+    if ((e & 1n) === 1n) {
+      result = (result * b) % mod;
+    }
+    e >>= 1n;
+    b = (b * b) % mod;
+  }
+  return result;
+}
+
+function isValidCompressedPubkeyHex(hex) {
+  if (typeof hex !== "string" || !/^(02|03)[0-9a-f]{64}$/.test(hex)) {
+    return false;
+  }
+  const x = BigInt("0x" + hex.slice(2));
+  if (x <= 0n || x >= SECP256K1_P) return false;
+  const rhs = (((x * x) % SECP256K1_P) * x + 7n) % SECP256K1_P;
+  const y = modPow(rhs, (SECP256K1_P + 1n) >> 2n, SECP256K1_P);
+  return (y * y) % SECP256K1_P === rhs;
+}
+
+function encodeDcanV1AndOpReturn({ epochBig, merkleRootHex, profileDigestHex }) {
+  const rootBytes = hexToBytes(merkleRootHex, 32);
+  if (rootBytes.every((b) => b === 0)) {
+    throw new Error("DCAN merkleRoot must not be all zeros");
+  }
+  const digestBytes = hexToBytes(profileDigestHex, 16);
+  const dcan = new Uint8Array(DCAN_ANCHOR_BYTES);
+  dcan.set(DCAN_MAGIC_BYTES, 0);
+  dcan[4] = 1;
+  const dv = new DataView(dcan.buffer);
+  dv.setBigUint64(5, epochBig, false);
+  dv.setUint32(13, 1, false);
+  dcan.set(rootBytes, 17);
+  dcan.set(digestBytes, 49);
+
+  const payload = concatBytes(OMNI_MAGIC_BYTES, ANYDATA_TYPE_BYTES, dcan);
+  const script = new Uint8Array(DCAN_CLASS_C_OP_RETURN_BYTES);
+  script[0] = 0x6a; // OP_RETURN
+  script[1] = payload.length; // 0x49 (73 bytes)
+  script.set(payload, 2);
+
+  return {
+    dcanHex: bytesToHex(dcan),
+    opReturnHex: bytesToHex(script),
+  };
+}
+
+/**
+ * Builds a zero-PII Mastercoin Records (DCAN v1) ownership & warranty transfer
+ * bundle anchored to a 65-byte DCAN v1 payload and 75-byte Class C OP_RETURN script.
+ * Refuses voided/unpaid orders fail-closed.
+ */
+export function buildPosRecordTransferBundle(order, options = {}) {
+  if (!order || !order.invoice || typeof order.invoice.totalAtomic !== "bigint") {
+    throw new TypeError("Valid order record is required");
+  }
+  if (order.status !== "paid") {
+    throw new Error("Record transfer bundle can only be issued for paid orders (voided/unpaid orders rejected)");
+  }
+  if (!options || typeof options !== "object" || Array.isArray(options)) {
+    throw new TypeError("options must be a plain object");
+  }
+
+  const warrantyDays = options.warrantyDays ?? 365;
+  assertSafeIntRange(warrantyDays, 0, MAX_WARRANTY_DAYS, "warrantyDays");
+
+  const profile = options.profile ?? RECORD_CONTRACT_DCAN_PROFILE;
+  assertNoControlChars(profile, "profile");
+  if (profile.length === 0 || profile.length > 256 || profile !== profile.trim()) {
+    throw new Error("profile must be a non-empty trimmed printable string (<= 256 chars)");
+  }
+
+  const epochBig = parseEpochSeq(options.epochSeq ?? 1n);
+
+  const vaultId = options.vaultId ?? `pos-vault-${order.invoiceId.toLowerCase()}`;
+  assertNoControlChars(vaultId, "vaultId");
+  if (vaultId.length === 0 || vaultId.length > 128) {
+    throw new Error("vaultId must be a non-empty printable string (<= 128 chars)");
+  }
+
+  const itemSerialHash = options.itemSerialHash ?? null;
+  if (itemSerialHash !== null && (typeof itemSerialHash !== "string" || !LOWER_HEX64_RE.test(itemSerialHash))) {
+    throw new Error("itemSerialHash must be 64 lowercase hex characters or null");
+  }
+
+  const settlementTxid = options.settlementTxid ?? null;
+  if (settlementTxid !== null && (typeof settlementTxid !== "string" || !LOWER_HEX64_RE.test(settlementTxid))) {
+    throw new Error("settlementTxid must be 64 lowercase hex characters or null");
+  }
+
+  const sellerPubkey = options.sellerPubkey ?? null;
+  if (sellerPubkey !== null && !isValidCompressedPubkeyHex(sellerPubkey)) {
+    throw new Error("sellerPubkey must be a valid 33-byte compressed secp256k1 pubkey hex or null");
+  }
+
+  const buyerPubkey = options.buyerPubkey ?? null;
+  if (buyerPubkey !== null && !isValidCompressedPubkeyHex(buyerPubkey)) {
+    throw new Error("buyerPubkey must be a valid 33-byte compressed secp256k1 pubkey hex or null");
+  }
+
+  if (sellerPubkey !== null && buyerPubkey !== null && ctStrEqual(sellerPubkey, buyerPubkey)) {
+    throw new Error("buyerPubkey must differ from sellerPubkey");
+  }
+
+  const event = Object.freeze({
+    schema: "mastercoin-pos-record-transfer-event-v1",
+    invoice_id: order.invoiceId,
+    vault_id: vaultId,
+    receipt_commitment_sha256: sha256Hex(canonicalOrderPayloadForHash(order)),
+    asset: order.invoice.asset,
+    total_atomic: order.invoice.totalAtomic.toString(),
+    item_count: order.invoice.items.length,
+    warranty_days: warrantyDays,
+    item_serial_hash: itemSerialHash,
+    seller_pubkey: sellerPubkey,
+    buyer_pubkey: buyerPubkey,
+    settlement_txid: settlementTxid,
+    profile,
+    issued_at_unix: String(Math.floor(order.createdAtMs / 1000)),
+  });
+
+  const chainHash = sha256Hex(canonicalJson(event));
+  const merkleRootHex = sha256Hex(concatBytes(utf8ToBytes(DCAN_MERKLE_LEAF_PREFIX), utf8ToBytes(chainHash)));
+  const profileDigestHex = sha256Hex(utf8ToBytes(profile)).slice(0, 32);
+  const { dcanHex, opReturnHex } = encodeDcanV1AndOpReturn({ epochBig, merkleRootHex, profileDigestHex });
+
+  const bundleData = {
+    schema: "mastercoin-pos-record-transfer/v1",
+    invoiceId: order.invoiceId,
+    vaultId,
+    profile,
+    epochSeq: epochBig.toString(),
+    entryCount: 1,
+    warrantyDays,
+    event,
+    chainHash,
+    merkleRootHex,
+    profileDigestHex,
+    dcanHex,
+    opReturnHex,
+  };
+
+  return Object.freeze({
+    ...bundleData,
+    json: JSON.stringify(bundleData, null, 2),
+  });
+}
+
+/**
+ * Fail-closed verifier for POS DCAN v1 ownership/warranty transfer bundles.
+ * Recomputes chainHash, merkleRootHex, profileDigestHex, 65-byte DCAN anchor,
+ * and 75-byte Class C OP_RETURN script, and rejects any forbidden PII keys.
+ */
+export function verifyPosRecordTransferBundle(bundle) {
+  try {
+    if (!bundle || typeof bundle !== "object" || Array.isArray(bundle)) {
+      return { ok: false, error: "Bundle must be a plain object" };
+    }
+    if (bundle.schema !== "mastercoin-pos-record-transfer/v1") {
+      return { ok: false, error: "Unsupported transfer bundle schema" };
+    }
+    if (bundle.entryCount !== 1) {
+      return { ok: false, error: "entryCount must be 1" };
+    }
+    const ev = bundle.event;
+    if (!ev || typeof ev !== "object" || Array.isArray(ev)) {
+      return { ok: false, error: "Missing transfer event object" };
+    }
+    if (ev.schema !== "mastercoin-pos-record-transfer-event-v1") {
+      return { ok: false, error: "Unsupported transfer event schema" };
+    }
+
+    for (const badKey of FORBIDDEN_TRANSFER_PII_KEYS) {
+      if (Object.prototype.hasOwnProperty.call(ev, badKey)) {
+        return { ok: false, error: `Forbidden PII key '${badKey}' present in transfer event` };
+      }
+    }
+
+    if (typeof bundle.invoiceId !== "string" || !INVOICE_ID_RE.test(bundle.invoiceId) || ev.invoice_id !== bundle.invoiceId) {
+      return { ok: false, error: "invoiceId mismatch or invalid format" };
+    }
+    if (typeof bundle.vaultId !== "string" || bundle.vaultId.length === 0 || bundle.vaultId.length > 128 || CONTROL_CHAR_RE.test(bundle.vaultId) || ev.vault_id !== bundle.vaultId) {
+      return { ok: false, error: "vaultId mismatch or invalid format" };
+    }
+    if (typeof bundle.profile !== "string" || bundle.profile.length === 0 || bundle.profile.length > 256 || CONTROL_CHAR_RE.test(bundle.profile) || bundle.profile !== bundle.profile.trim() || ev.profile !== bundle.profile) {
+      return { ok: false, error: "profile mismatch or invalid format" };
+    }
+    assertSafeIntRange(bundle.warrantyDays, 0, MAX_WARRANTY_DAYS, "warrantyDays");
+    if (ev.warranty_days !== bundle.warrantyDays) {
+      return { ok: false, error: "warrantyDays mismatch" };
+    }
+    const epochBig = parseEpochSeq(bundle.epochSeq);
+
+    assertSupportedAsset(ev.asset);
+    if (typeof ev.total_atomic !== "string" || !ATOMIC_STRING_RE.test(ev.total_atomic)) {
+      return { ok: false, error: "Invalid event total_atomic" };
+    }
+    assertAtomicBigInt(BigInt(ev.total_atomic), "total_atomic", { allowZero: false });
+    assertSafeIntRange(ev.item_count, 1, MAX_ITEM_QUANTITY, "item_count");
+    if (typeof ev.receipt_commitment_sha256 !== "string" || !LOWER_HEX64_RE.test(ev.receipt_commitment_sha256)) {
+      return { ok: false, error: "Invalid receipt_commitment_sha256" };
+    }
+    if (typeof ev.issued_at_unix !== "string" || !ATOMIC_STRING_RE.test(ev.issued_at_unix)) {
+      return { ok: false, error: "Invalid issued_at_unix" };
+    }
+    if (ev.item_serial_hash !== null && (typeof ev.item_serial_hash !== "string" || !LOWER_HEX64_RE.test(ev.item_serial_hash))) {
+      return { ok: false, error: "Invalid item_serial_hash" };
+    }
+    if (ev.settlement_txid !== null && (typeof ev.settlement_txid !== "string" || !LOWER_HEX64_RE.test(ev.settlement_txid))) {
+      return { ok: false, error: "Invalid settlement_txid" };
+    }
+    if (ev.seller_pubkey !== null && !isValidCompressedPubkeyHex(ev.seller_pubkey)) {
+      return { ok: false, error: "Invalid seller_pubkey" };
+    }
+    if (ev.buyer_pubkey !== null && !isValidCompressedPubkeyHex(ev.buyer_pubkey)) {
+      return { ok: false, error: "Invalid buyer_pubkey" };
+    }
+    if (ev.seller_pubkey !== null && ev.buyer_pubkey !== null && ctStrEqual(ev.seller_pubkey, ev.buyer_pubkey)) {
+      return { ok: false, error: "buyer_pubkey must differ from seller_pubkey" };
+    }
+
+    const expectedChainHash = sha256Hex(canonicalJson(ev));
+    if (!ctStrEqual(bundle.chainHash, expectedChainHash)) {
+      return { ok: false, error: "chainHash mismatch" };
+    }
+    const expectedMerkleRootHex = sha256Hex(concatBytes(utf8ToBytes(DCAN_MERKLE_LEAF_PREFIX), utf8ToBytes(expectedChainHash)));
+    if (!ctStrEqual(bundle.merkleRootHex, expectedMerkleRootHex)) {
+      return { ok: false, error: "merkleRootHex mismatch" };
+    }
+    const expectedProfileDigestHex = sha256Hex(utf8ToBytes(bundle.profile)).slice(0, 32);
+    if (!ctStrEqual(bundle.profileDigestHex, expectedProfileDigestHex)) {
+      return { ok: false, error: "profileDigestHex mismatch" };
+    }
+    const { dcanHex, opReturnHex } = encodeDcanV1AndOpReturn({
+      epochBig,
+      merkleRootHex: expectedMerkleRootHex,
+      profileDigestHex: expectedProfileDigestHex,
+    });
+    if (!ctStrEqual(bundle.dcanHex, dcanHex)) {
+      return { ok: false, error: "dcanHex mismatch" };
+    }
+    if (!ctStrEqual(bundle.opReturnHex, opReturnHex)) {
+      return { ok: false, error: "opReturnHex mismatch" };
+    }
+
+    return {
+      ok: true,
+      dcanBytes: DCAN_ANCHOR_BYTES,
+      opReturnBytes: DCAN_CLASS_C_OP_RETURN_BYTES,
+      epochSeq: epochBig.toString(),
+      profile: bundle.profile,
+      merkleRootHex: expectedMerkleRootHex,
+      profileDigestHex: expectedProfileDigestHex,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}

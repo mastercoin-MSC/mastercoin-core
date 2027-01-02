@@ -8,12 +8,17 @@ import {
   ATOMIC_DECIMALS,
   ATOMIC_SCALE,
   CANONICAL_URI_PARAMS,
+  DCAN_ANCHOR_BYTES,
+  DCAN_CLASS_C_OP_RETURN_BYTES,
   DRAFT_PAY_SCHEME,
   MAX_ATOMIC_AMOUNT,
+  RECORD_CONTRACT_DCAN_PROFILE,
   RETIRED_ADDRESS_PREFIXES,
   SUPPORTED_ASSET_CODES,
+  TITLE_DCAN_PROFILE,
   UNDO_WINDOW_MS,
   buildPaymentUri,
+  buildPosRecordTransferBundle,
   calculateInvoice,
   createCartItem,
   createOrderRecord,
@@ -30,6 +35,7 @@ import {
   sha256Hex,
   splitInvoice,
   validateRecipientAddress,
+  verifyPosRecordTransferBundle,
   voidOrder,
 } from "../pos_engine.mjs";
 
@@ -535,4 +541,115 @@ test("Static security hygiene: strict CSP, zero inline scripts/styles, zero inne
     assert.doesNotMatch(appJs, sink, `Forbidden sink ${sink} found in app.js`);
     assert.doesNotMatch(engineJs, sink, `Forbidden sink ${sink} found in pos_engine.mjs`);
   }
+});
+
+// ---- 10. Mastercoin Records (DCAN v1) Ownership & Warranty Transfer Bundle ----
+
+const SELLER_PUBKEY = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"; // G
+const BUYER_PUBKEY = "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5"; // 2G
+const OFF_CURVE_PUBKEY = "02" + "00".repeat(31) + "05";
+
+function makePaidOrder(invoiceId = "POS-7001") {
+  const inv = calculateInvoice({
+    items: [{ sku: "MUG-05", name: "Ceramic Pour-Over Mug", unitPriceAtomic: 2_400_000_000n, quantity: 1 }],
+    asset: "MSC",
+    taxBps: 825,
+    tipBps: 1000,
+  });
+  const uri = buildPaymentUri({
+    address: VALID_ADDR,
+    amountAtomic: inv.totalAtomic,
+    asset: "MSC",
+    invoiceId,
+    memo: "Secret VIP customer note 555-0199",
+    merchant: "Sapphire Secret Roasters",
+  });
+  return createOrderRecord({
+    invoiceId,
+    invoice: inv,
+    merchantName: "Sapphire Secret Roasters",
+    merchantAddress: VALID_ADDR,
+    paymentUri: uri,
+    memo: "Secret VIP customer note 555-0199",
+    createdAtMs: 1_700_000_000_000,
+  });
+}
+
+test("buildPosRecordTransferBundle emits exact 65B DCAN v1 & 75B OP_RETURN with zero PII", () => {
+  const order = makePaidOrder("POS-7001");
+  const serialHash = sha256Hex("serial-mug-001");
+  const txid = sha256Hex("settlement-tx-001");
+
+  for (const profile of [RECORD_CONTRACT_DCAN_PROFILE, TITLE_DCAN_PROFILE]) {
+    const bundle = buildPosRecordTransferBundle(order, {
+      profile,
+      warrantyDays: 730,
+      epochSeq: 42n,
+      itemSerialHash: serialHash,
+      settlementTxid: txid,
+      sellerPubkey: SELLER_PUBKEY,
+      buyerPubkey: BUYER_PUBKEY,
+    });
+
+    assert.equal(bundle.dcanHex.length, DCAN_ANCHOR_BYTES * 2);
+    assert.ok(bundle.dcanHex.startsWith("4443414e01"));
+    assert.equal(bundle.opReturnHex.length, DCAN_CLASS_C_OP_RETURN_BYTES * 2);
+    assert.ok(bundle.opReturnHex.startsWith("6a496f6d6e69000000c84443414e01"));
+    assert.ok(bundle.opReturnHex.endsWith(bundle.dcanHex));
+
+    // Zero PII must appear anywhere in exported JSON.
+    assert.equal(bundle.json.includes(order.merchantName), false);
+    assert.equal(bundle.json.includes(order.merchantAddress), false);
+    assert.equal(bundle.json.includes(order.memo), false);
+    assert.equal(bundle.json.includes(order.paymentUri), false);
+
+    // Round-trip through JSON.parse and verify key-order independence.
+    const parsed = JSON.parse(bundle.json);
+    const res = verifyPosRecordTransferBundle(parsed);
+    assert.equal(res.ok, true);
+    assert.equal(res.dcanBytes, 65);
+    assert.equal(res.opReturnBytes, 75);
+    assert.equal(res.epochSeq, "42");
+    assert.equal(res.profile, profile);
+
+    const reorderedEvent = Object.fromEntries(Object.entries(parsed.event).reverse());
+    assert.equal(verifyPosRecordTransferBundle({ ...parsed, event: reorderedEvent }).ok, true);
+  }
+});
+
+test("buildPosRecordTransferBundle rejects voided orders and invalid options", () => {
+  const order = makePaidOrder("POS-7002");
+  const voided = voidOrder(order, { reason: "Returned", nowMs: order.createdAtMs + 1000 });
+
+  assert.throws(() => buildPosRecordTransferBundle(voided), /paid orders/);
+  assert.throws(() => buildPosRecordTransferBundle(order, { warrantyDays: -1 }));
+  assert.throws(() => buildPosRecordTransferBundle(order, { warrantyDays: 36501 }));
+  assert.throws(() => buildPosRecordTransferBundle(order, { warrantyDays: 1.5 }));
+  assert.throws(() => buildPosRecordTransferBundle(order, { epochSeq: 0n }));
+  assert.throws(() => buildPosRecordTransferBundle(order, { epochSeq: "01" }));
+  assert.throws(() => buildPosRecordTransferBundle(order, { itemSerialHash: "bad" }));
+  assert.throws(() => buildPosRecordTransferBundle(order, { settlementTxid: "A".repeat(64) }));
+  assert.throws(() => buildPosRecordTransferBundle(order, { sellerPubkey: OFF_CURVE_PUBKEY }));
+  assert.throws(() => buildPosRecordTransferBundle(order, { buyerPubkey: "04" + "00".repeat(32) }));
+  assert.throws(() => buildPosRecordTransferBundle(order, { sellerPubkey: SELLER_PUBKEY, buyerPubkey: SELLER_PUBKEY }));
+});
+
+test("verifyPosRecordTransferBundle fails closed on tampering and injected PII keys", () => {
+  const order = makePaidOrder("POS-7003");
+  const parsed = JSON.parse(buildPosRecordTransferBundle(order, {
+    warrantyDays: 180,
+    epochSeq: "7",
+    sellerPubkey: SELLER_PUBKEY,
+    buyerPubkey: BUYER_PUBKEY,
+  }).json);
+
+  assert.equal(verifyPosRecordTransferBundle(parsed).ok, true);
+  assert.equal(verifyPosRecordTransferBundle({ ...parsed, event: { ...parsed.event, total_atomic: "1" } }).ok, false);
+  assert.equal(verifyPosRecordTransferBundle({ ...parsed, chainHash: "00".repeat(32) }).ok, false);
+  assert.equal(verifyPosRecordTransferBundle({ ...parsed, merkleRootHex: "11".repeat(32) }).ok, false);
+  assert.equal(verifyPosRecordTransferBundle({ ...parsed, dcanHex: parsed.dcanHex.slice(0, -1) + (parsed.dcanHex.endsWith("0") ? "1" : "0") }).ok, false);
+  assert.equal(verifyPosRecordTransferBundle({ ...parsed, opReturnHex: parsed.opReturnHex.slice(0, -1) + (parsed.opReturnHex.endsWith("0") ? "1" : "0") }).ok, false);
+  assert.equal(verifyPosRecordTransferBundle({ ...parsed, profile: TITLE_DCAN_PROFILE }).ok, false);
+  assert.equal(verifyPosRecordTransferBundle({ ...parsed, event: { ...parsed.event, email: "a@b.com" } }).ok, false);
+  assert.equal(verifyPosRecordTransferBundle({ ...parsed, event: { ...parsed.event, memo: "leaked" } }).ok, false);
 });
