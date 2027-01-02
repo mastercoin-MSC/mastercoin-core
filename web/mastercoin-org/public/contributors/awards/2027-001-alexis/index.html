@@ -10,7 +10,7 @@
 <meta name="referrer" content="no-referrer">
 <meta name="description" content="Mastercoin Record 2027-001: 1 MSC recorded award for Alexis (hypothesis-next), GPG-signed and anchored in Bitcoin block 982,651.">
 <title>Award 2027-001 — Alexis — Mastercoin Record</title>
-<link rel="stylesheet" href="/contributors.css">
+<link rel="stylesheet" href="/contributors.css?v=20270102a">
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <link rel="canonical" href="https://mastercoin.org/contributors/awards/2027-001-alexis/" />
   <meta property="og:type" content="website" />
@@ -112,13 +112,16 @@
    <div class="record-section verify-panel" id="verify-panel"
         data-record="alexis-award-record.json"
         data-ots="alexis-award-record.json.ots"
+        data-sig="alexis-award-record.json.asc"
+        data-pubkey="/pgp-updates.asc"
+        data-expected-fpr="1507464E056535359A5AB43F3A9BF5AC2D3312B6"
         data-expected-sha="7b715cca14127aabc232ac35fdf6ca57dd020a9d708a816c2af094677e47d4a9"
         data-expected-height="982651"
         data-expected-merkle="95e24ef4ff2889bff016d2159ea58c6437e92ca96a910a16f3791ce3395efecb">
     <div class="verify-head">
      <div>
       <h2>Cryptographic Verification</h2>
-      <p class="record-dim">Recomputed 100% locally in your browser using Web Crypto — zero external API calls.</p>
+      <p class="record-dim">Recomputed 100% locally in your browser using pure-JS Ed25519 + Web Crypto — zero external API calls.</p>
      </div>
      <button type="button" class="record-btn js-only" id="btn-verify-record">Re-verify locally</button>
     </div>
@@ -138,6 +141,15 @@
      </div>
      <p class="verify-detail" id="verify-ots-detail">Detached OTS proof (2,587 bytes) upgraded with Bitcoin block header attestation for mainnet block #982,651.</p>
      <code class="verify-code" id="verify-merkle-root">95e24ef4ff2889bff016d2159ea58c6437e92ca96a910a16f3791ce3395efecb</code>
+     <details class="record-details merkle-details" id="merkle-explorer" hidden>
+      <summary id="merkle-explorer-summary">Explore OpenTimestamps Merkle path</summary>
+      <div class="merkle-explorer-body">
+       <div class="merkle-meta" id="merkle-meta"></div>
+       <div class="merkle-anchor-card" id="merkle-leaf"></div>
+       <ol class="merkle-steps" id="merkle-steps"></ol>
+       <div class="merkle-anchor-card" id="merkle-root-box"></div>
+      </div>
+     </details>
      <div class="verify-links">
       <a href="https://mempool.space/block/00000000000000000001e6732470f02850842a3d021692369041550b0efe7f7c" target="_blank" rel="noopener">Cross-check BTC #982,651 on mempool.space ↗</a>
       <a href="https://blockstream.info/block/00000000000000000001e6732470f02850842a3d021692369041550b0efe7f7c" target="_blank" rel="noopener">blockstream.info ↗</a>
@@ -146,10 +158,11 @@
 
     <div class="verify-row">
      <div class="verify-row-top">
-      <strong>3. OpenPGP Detached Signature</strong>
-      <span class="verify-pill verify-pill-static">Verify offline via GPG</span>
+      <strong>3. OpenPGP Detached Signature (Ed25519)</strong>
+      <span class="verify-pill verify-pill-pending" id="verify-pgp-status">Verify offline via GPG</span>
      </div>
-     <p class="verify-detail">Signed <code>2027-01-01 17:24:28 UTC</code> by EdDSA key <code>1507 464E 0565 3535 9A5A B43F 3A9B F5AC 2D33 12B6</code> (<code>antonyvo@mastercoin.org</code>).</p>
+     <p class="verify-detail" id="verify-pgp-detail">Signed <code>2027-01-01 17:24:28 UTC</code> by EdDSA key <code>1507 464E 0565 3535 9A5A B43F 3A9B F5AC 2D33 12B6</code> (<code>antonyvo@mastercoin.org</code>).</p>
+     <code class="verify-code verify-code-spaced" id="verify-pgp-fpr" hidden></code>
      <div class="verify-links">
       <a href="/pgp-updates.asc">Download /pgp-updates.asc</a>
       <a href="alexis-award-record.json.asc">Download .asc signature</a>
@@ -206,7 +219,8 @@ ots verify alexis-award-record.json.ots</pre>
 </section>
 </main>
 <script src="/contributors.js"></script>
-<script src="/contributors/awards/award-viewer.js?v=20270102d"></script>
+<script src="/crypto-verify.js?v=20270102a"></script>
+<script src="/contributors/awards/award-viewer.js?v=20270102e"></script>
   <script src="/ux.js?v=20270102c"></script>
 </body>
 </html>

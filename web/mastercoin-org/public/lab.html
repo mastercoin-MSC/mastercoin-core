@@ -1,0 +1,360 @@
+<!DOCTYPE html>
+<html lang="en" id="top">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="theme-color" content="#005b99" />
+  <meta name="referrer" content="no-referrer" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'" />
+  <script src="/theme-init.js"></script>
+  <title>Protocol Wire &amp; Unified msc1 Codec Lab — Mastercoin</title>
+  <meta name="description" content="Client-side BIP-350 Bech32m msc1/smsc1 inspector with click-to-flip mutation matrix, Class C OP_RETURN builder and disassembler, and omnicored reference output router." />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="stylesheet" href="/styles.css?v=20270102e" />
+  <link rel="stylesheet" href="/lab.css?v=20270102a" />
+  <link rel="canonical" href="https://mastercoin.org/lab.html" />
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="Mastercoin" />
+  <meta property="og:title" content="Protocol Wire &amp; Unified msc1 Codec Lab — Mastercoin" />
+  <meta property="og:description" content="Client-side BIP-350 Bech32m msc1/smsc1 inspector with click-to-flip mutation matrix, Class C OP_RETURN builder and disassembler, and omnicored reference output router." />
+  <meta property="og:url" content="https://mastercoin.org/lab.html" />
+  <meta property="og:image" content="https://mastercoin.org/og/default.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Protocol Wire &amp; Unified msc1 Codec Lab — Mastercoin" />
+  <meta name="twitter:description" content="Client-side BIP-350 Bech32m msc1/smsc1 inspector with click-to-flip mutation matrix, Class C OP_RETURN builder and disassembler, and omnicored reference output router." />
+  <meta name="twitter:image" content="https://mastercoin.org/og/default.png" />
+</head>
+<body>
+  <header class="nav-wrap">
+    <div class="container">
+      <nav class="nav" aria-label="Primary navigation">
+        <a class="brand" href="/">
+          <span class="brand-mark"><img src="/logo.svg" alt="Mastercoin emblem" width="32" height="32" /></span>
+          <span>Mastercoin</span>
+        </a>
+        <div class="nav-links">
+          <a href="/docs/">Docs</a>
+          <a href="/updates/">Updates</a>
+          <a href="/download.html">Download</a>
+          <a href="/security.html">Security</a>
+          <a href="/contribute.html">Contribute</a>
+          <a href="https://signet.mastercoin.org/">Signet</a>
+        </div>
+        <div class="nav-actions">
+          <button type="button" class="icon-btn" id="btn-theme" aria-label="Switch color theme" title="Switch color theme">
+            <svg class="icon-sun" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4"></circle>
+              <path d="M12 2.5v2M12 19.5v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2.5 12h2M19.5 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+            </svg>
+            <svg class="icon-moon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true">
+              <path d="M15.2 3.2A8.8 8.8 0 1 0 20.8 15 7 7 0 0 1 15.2 3.2z"></path>
+            </svg>
+          </button>
+          <a class="btn btn-primary btn-wallet-nav" href="https://wallet.mastercoin.org/">Open Wallet</a>
+          <button type="button" class="icon-btn menu-toggle" id="btn-menu" aria-label="Toggle menu" aria-expanded="false" aria-controls="mobile-drawer">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+              <path d="M4 7h16M4 12h16M4 17h16"></path>
+            </svg>
+          </button>
+        </div>
+      </nav>
+    </div>
+    <div class="mobile-drawer" id="mobile-drawer">
+      <a href="/">Overview</a>
+      <a href="/docs/">Docs &amp; Specs</a>
+      <a href="/updates/">Updates</a>
+      <a href="/download.html">Download</a>
+      <a href="/security.html">Security &amp; PGP</a>
+      <a href="/integrate.html">Integrate</a>
+      <a href="/contribute.html">Contribute</a>
+      <a href="/contributors.html">Hall of Contributors</a>
+      <a href="/status.html">Live Status</a>
+      <span class="mobile-drawer-sep">Apps &amp; Live Networks</span>
+      <a href="https://wallet.mastercoin.org/">Web Wallet →</a>
+      <a href="https://faucet.mastercoin.org/">Signet Faucet →</a>
+      <a href="https://signet.mastercoin.org/">Signet Verifier →</a>
+      <a href="https://records-demo.mastercoin.org/">Record Vault Demo →</a>
+    </div>
+  </header>
+
+  <main class="lab-main">
+    <section class="block">
+      <div class="container">
+        <div class="section-head">
+          <p class="kicker">Offline-First · Zero Network Calls · Parity with mastercoin-wire</p>
+          <h1>Protocol Wire &amp; Unified <code>msc1</code> Codec Lab</h1>
+          <p class="section-lede">
+            Inspect BIP-350 Bech32m <code>msc1</code>/<code>smsc1</code> addresses with a click-to-flip mutation matrix, encode or disassemble Class C <code>OP_RETURN</code> payloads with exact <code>BigInt</code> <code>u64</code> math, and simulate <code>omnicored</code> reference output routing in your browser.
+          </p>
+          <div class="lab-hero-meta">
+            <span class="lab-pill-tag">BECH32M_CONST = 0x2bc830a3</span>
+            <span class="lab-pill-tag">BABY_BEAR_P = 0x78000001</span>
+            <span class="lab-pill-tag">MAX_OP_RETURN_RELAY = 83 B</span>
+          </div>
+        </div>
+
+        <div class="lab-shell" id="wire-lab-app">
+          <div class="lab-tabs" role="tablist" aria-label="Wire lab tools">
+            <button type="button" class="lab-tab" id="tab-msc1" role="tab" aria-selected="true" aria-controls="panel-msc1" data-lab-tab="msc1">
+              1 · Unified msc1 Inspector
+            </button>
+            <button type="button" class="lab-tab" id="tab-wire" role="tab" aria-selected="false" aria-controls="panel-wire" data-lab-tab="wire">
+              2 · Class C OP_RETURN Lab
+            </button>
+            <button type="button" class="lab-tab" id="tab-router" role="tab" aria-selected="false" aria-controls="panel-router" data-lab-tab="router">
+              3 · Reference Output Router
+            </button>
+          </div>
+
+          <!-- TAB 1: Unified msc1 / smsc1 Bech32m Inspector & Bit-Flip Lab -->
+          <section class="lab-panel" id="panel-msc1" role="tabpanel" aria-labelledby="tab-msc1" data-lab-panel="msc1">
+            <div class="lab-toolbar">
+              <div class="lab-preset-row" aria-label="Spec section 6.1 golden vectors">
+                <button type="button" class="lab-preset-btn" data-addr-preset="V0_MAINNET">V0_MAINNET</button>
+                <button type="button" class="lab-preset-btn" data-addr-preset="V0_SIGNET">V0_SIGNET</button>
+                <button type="button" class="lab-preset-btn" data-addr-preset="V1_MAINNET">V1_MAINNET</button>
+                <button type="button" class="lab-preset-btn" data-addr-preset="V1_SIGNET">V1_SIGNET</button>
+              </div>
+              <div class="lab-preset-row">
+                <button type="button" class="lab-mini-btn" id="msc1-reset">Reset vector</button>
+                <button type="button" class="lab-mini-btn" id="msc1-copy">Copy address</button>
+                <button type="button" class="lab-mini-btn" id="msc1-copy-link">Copy #addr link</button>
+              </div>
+            </div>
+
+            <label class="lab-field">
+              <span class="lab-field-label">Unified Bech32m address (direct MSB-first 8→5 bit packing, no SegWit witness version)</span>
+              <textarea id="msc1-input" class="lab-textarea" rows="2" spellcheck="false" autocomplete="off" autocapitalize="off"></textarea>
+            </label>
+
+            <div id="msc1-status" class="lab-banner is-ok" role="status" aria-live="polite"></div>
+
+            <div class="lab-subhead">
+              <h3>Click-any-character Mutation Matrix</h3>
+              <div class="lab-legend" aria-hidden="true">
+                <span class="lab-dot role-hrp">HRP</span>
+                <span class="lab-dot role-sep">Sep '1'</span>
+                <span class="lab-dot role-version">Ver</span>
+                <span class="lab-dot role-data">Payload</span>
+                <span class="lab-dot role-checksum">Checksum</span>
+                <span class="lab-dot role-flipped">Flipped</span>
+              </div>
+            </div>
+            <div id="msc1-matrix" class="lab-matrix" aria-label="Address character mutation buttons"></div>
+
+            <div id="msc1-summary" class="lab-kv-grid"></div>
+
+            <details class="lab-details">
+              <summary>Encode custom v0 / v1 unified address</summary>
+              <div class="lab-form-grid">
+                <label class="lab-field">
+                  <span class="lab-field-label">Network</span>
+                  <select id="enc-net" class="lab-input">
+                    <option value="mainnet">Mainnet (msc1 · 63c / 116c)</option>
+                    <option value="signet">Signet (smsc1 · 64c / 117c)</option>
+                    <option value="testnet">Testnet (tmsc1 · 64c / 117c)</option>
+                    <option value="regtest">Regtest (rmsc1 · 64c / 117c)</option>
+                  </select>
+                </label>
+                <label class="lab-field">
+                  <span class="lab-field-label">Receiver version</span>
+                  <select id="enc-ver" class="lab-input">
+                    <option value="0">v0 · ShieldedStarkV0 (0x00, 33 B)</option>
+                    <option value="1">v1 · ShieldedMcqrV1 (0x01, 66 B)</option>
+                  </select>
+                </label>
+                <label class="lab-field lab-kv-wide">
+                  <span class="lab-field-label">pk_hash — 8 comma-separated BabyBear u32 limbs OR 64 hex chars</span>
+                  <input id="enc-limbs" class="lab-input" type="text" value="11, 22, 33, 44, 55, 66, 77, 88" spellcheck="false" />
+                </label>
+                <div class="lab-v1-wrap" id="enc-v1-wrap" hidden>
+                  <label class="lab-field">
+                    <span class="lab-field-label">mcqr_scheme (v1)</span>
+                    <select id="enc-scheme" class="lab-input">
+                      <option value="1">0x01 · HashMerkleWotsSha256</option>
+                      <option value="2">0x02 · SlhDsaSha2_128s</option>
+                      <option value="3">0x03 · QsbScriptSha256</option>
+                    </select>
+                  </label>
+                  <label class="lab-field">
+                    <span class="lab-field-label">mcqr_pq_root (32 B hex, non-zero)</span>
+                    <input id="enc-root" class="lab-input" type="text" value="101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f" spellcheck="false" />
+                  </label>
+                </div>
+              </div>
+              <div class="lab-enc-actions">
+                <button type="button" class="btn btn-primary" id="enc-build">Encode &amp; load into Inspector</button>
+              </div>
+              <div id="enc-status" class="lab-banner msc-facts-spaced" role="status" aria-live="polite">
+                <strong>Ready</strong>
+                <span>Validates BabyBear limb bounds (&lt; 2,013,265,921), non-zero pk_hash, and v1 MCQR scheme/root fail-closed.</span>
+              </div>
+            </details>
+          </section>
+
+          <!-- TAB 2: Class C OP_RETURN Builder & Disassembler -->
+          <section class="lab-panel" id="panel-wire" role="tabpanel" aria-labelledby="tab-wire" data-lab-panel="wire" hidden>
+            <div class="lab-toolbar">
+              <div class="lab-preset-row" aria-label="Class C golden presets">
+                <button type="button" class="lab-preset-btn" data-wire-preset="simple_send_v0">Type 0 (v0)</button>
+                <button type="button" class="lab-preset-btn" data-wire-preset="simple_send_v1">Type 0 (v1)</button>
+                <button type="button" class="lab-preset-btn" data-wire-preset="send_to_many">Type 7</button>
+                <button type="button" class="lab-preset-btn" data-wire-preset="savings_mark">Type 10</button>
+                <button type="button" class="lab-preset-btn" data-wire-preset="savings_sweep">Type 11 (sweep)</button>
+                <button type="button" class="lab-preset-btn" data-wire-preset="savings_clawback">Type 11 (clawback)</button>
+                <button type="button" class="lab-preset-btn" data-wire-preset="savings_finalize">Type 11 (finalize)</button>
+                <button type="button" class="lab-preset-btn" data-wire-preset="rate_limit_mark">Type 12</button>
+                <button type="button" class="lab-preset-btn" data-wire-preset="rate_limit_remove">Type 14</button>
+              </div>
+              <button type="button" class="lab-mini-btn" id="wire-copy-link">Copy #wire link</button>
+            </div>
+
+            <div class="lab-wire-split">
+              <div class="lab-box">
+                <label class="lab-field">
+                  <span class="lab-field-label">Message type</span>
+                  <select id="wire-kind" class="lab-input">
+                    <option value="simple_send_v0">Type 0 · Simple Send v0 (16 B raw)</option>
+                    <option value="simple_send_v1">Type 0 v1 · Reversible Simple Send (20 B raw · parked)</option>
+                    <option value="send_to_many">Type 7 · SendToMany (9 + 9×count B raw)</option>
+                    <option value="savings_mark">Type 10 · Savings Mark (10 B raw · parked)</option>
+                    <option value="savings_compromised">Type 11 · Savings Compromised (26/37/38 B · parked)</option>
+                    <option value="rate_limit_mark">Type 12 · Rate-Limit Mark (24 B raw · parked)</option>
+                    <option value="rate_limit_remove">Type 14 · Rate-Limit Remove (8 B raw · parked)</option>
+                  </select>
+                </label>
+                <div id="wire-fields" class="lab-box-fields"></div>
+              </div>
+
+              <div class="lab-box">
+                <label class="lab-field">
+                  <span class="lab-field-label">Raw Omni payload hex OR full 6a... OP_RETURN script hex</span>
+                  <textarea id="wire-hex-input" class="lab-textarea" rows="3" spellcheck="false" autocomplete="off" autocapitalize="off"></textarea>
+                </label>
+                <div class="lab-hex-card">
+                  <div class="lab-hex-head">
+                    <span>Canonical raw payload</span>
+                    <button type="button" class="lab-mini-btn" id="wire-copy-hex">Copy raw hex</button>
+                  </div>
+                  <code id="wire-raw-out">—</code>
+                </div>
+                <div class="lab-hex-card">
+                  <div class="lab-hex-head">
+                    <span>Framed Class C OP_RETURN scriptPubKey</span>
+                    <button type="button" class="lab-mini-btn" id="wire-copy-script">Copy script hex</button>
+                  </div>
+                  <code id="wire-script-out">—</code>
+                </div>
+              </div>
+            </div>
+
+            <div id="wire-status" class="lab-banner is-ok" role="status" aria-live="polite"></div>
+
+            <div class="lab-budget-wrap">
+              <div class="lab-subhead">
+                <h3>83-byte <code>MAX_OP_RETURN_RELAY</code> Budget</h3>
+                <span class="lab-field-label">Framing: 6a + canonical push + 6f6d6e69 ("omni") + payload</span>
+              </div>
+              <canvas id="wire-budget-canvas" class="lab-budget-canvas" width="640" height="44" aria-label="OP_RETURN byte budget bar"></canvas>
+              <div id="wire-budget-text" class="lab-budget-text"></div>
+            </div>
+
+            <div class="lab-subhead">
+              <h3>Clickable Byte Slices</h3>
+              <span class="lab-field-label">Select any slice to inspect offset &amp; exact field decoding</span>
+            </div>
+            <div id="wire-slices" class="lab-slices"></div>
+            <div id="wire-slice-detail" class="lab-slice-detail"></div>
+          </section>
+
+          <!-- TAB 3: Class C Reference Output Router -->
+          <section class="lab-panel" id="panel-router" role="tabpanel" aria-labelledby="tab-router" data-lab-panel="router" hidden>
+            <div class="lab-toolbar">
+              <div class="lab-preset-row">
+                <button type="button" class="lab-preset-btn" id="router-preset-safe">Safe layout (Recipient highest)</button>
+                <button type="button" class="lab-preset-btn" id="router-preset-bug">Simulate change-last misroute</button>
+              </div>
+              <div class="lab-preset-row">
+                <button type="button" class="lab-mini-btn" id="router-toggle-exodus">Hide Exodus output</button>
+                <button type="button" class="lab-mini-btn" id="router-toggle-change">Hide BTC Change output</button>
+              </div>
+            </div>
+
+            <label class="lab-check-row">
+              <input type="checkbox" id="router-reuse-sender" />
+              <span>Emulate <code>omnicore.cpp:1162</code> when BTC Change reuses exact <code>vin[0]</code> sender address (drops <em>first</em> sender output; off by default because HD wallets send change to a fresh address)</span>
+            </label>
+
+            <div id="router-banner" class="lab-banner is-ok" role="status" aria-live="polite"></div>
+
+            <div id="router-outputs" class="lab-router-list" aria-label="Mock Bitcoin transaction outputs"></div>
+          </section>
+        </div>
+
+        <div class="lab-notes-grid msc-facts-spaced">
+          <article class="pillar">
+            <span class="pillar-num">SPEC PARITY</span>
+            <h3><code>mastercoin-wire/src/unified_addr.rs</code></h3>
+            <p>Strict BIP-350 Bech32m with direct MSB-first 8→5 bit packing, single-case checks, zero-pad enforcement, BabyBear modulus validation, and network-isolated HRPs.</p>
+          </article>
+          <article class="pillar">
+            <span class="pillar-num">EXACT MATH</span>
+            <h3><code>mastercoin-wire/src/payload.rs</code></h3>
+            <p>All <code>u64</code> quantities use native JavaScript <code>BigInt</code> so amounts above <code>2^53</code> never lose precision. Types 0v1, 10, 11, 12, and 14 are wire-live only; L1 consensus remains parked.</p>
+          </article>
+          <article class="pillar">
+            <span class="pillar-num">CONSENSUS GOTCHA</span>
+            <h3><code>src/omnicore/omnicore.cpp</code></h3>
+            <p><code>omnicored</code> ignores <code>OP_RETURN</code> and <code>ExodusAddress</code>, then selects the highest-<code>vout</code> spendable output. Placing fresh BTC change last silently misroutes tokens.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container footer-grid">
+      <div>
+        <div class="brand footer-brand">
+          <span class="brand-mark"><img src="/logo.svg" alt="Mastercoin emblem" width="30" height="30" /></span>
+          <span>Mastercoin</span>
+        </div>
+        <p class="footer-copy">
+          Open-source MIT software. Maintained fork of Omni Core on Bitcoin. Preserving historical Omni v0.12.0.1 consensus with DCO-governed open contributions.
+        </p>
+        <div class="footer-social"><a class="footer-social-link" href="https://github.com/mastercoin-MSC" target="_blank" rel="noopener noreferrer" aria-label="Mastercoin on GitHub"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true" focusable="false"><path d="M10.226 17.284c-2.965-.36-5.054-2.493-5.054-5.256 0-1.123.404-2.336 1.078-3.144-.292-.741-.247-2.314.09-2.965.898-.112 2.111.36 2.83 1.01.853-.269 1.752-.404 2.853-.404 1.1 0 1.999.135 2.807.382.696-.629 1.932-1.1 2.83-.988.315.606.36 2.179.067 2.942.72.854 1.101 2 1.101 3.167 0 2.763-2.089 4.852-5.098 5.234.763.494 1.28 1.572 1.28 2.807v2.336c0 .674.561 1.056 1.235.786 4.066-1.55 7.255-5.615 7.255-10.646C23.5 6.188 18.334 1 11.978 1 5.62 1 .5 6.188.5 12.545c0 4.986 3.167 9.12 7.435 10.669.606.225 1.19-.18 1.19-.786V20.63a2.9 2.9 0 0 1-1.078.224c-1.483 0-2.359-.808-2.987-2.313-.247-.607-.517-.966-1.034-1.033-.27-.023-.359-.135-.359-.27 0-.27.45-.471.898-.471.652 0 1.213.404 1.797 1.235.45.651.921.943 1.483.943.561 0 .92-.202 1.437-.719.382-.381.674-.718.944-.943"/></svg></a><a class="footer-social-link" href="https://discord.gg/MDj3gHpMA9" target="_blank" rel="noopener noreferrer" aria-label="Mastercoin Discord"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true" focusable="false"><path d="M20.317 4.3698a19.7913 19.7913 0 00-4.8851-1.5152.0741.0741 0 00-.0785.0371c-.211.3753-.4447.8648-.6083 1.2495-1.8447-.2762-3.68-.2762-5.4868 0-.1636-.3933-.4058-.8742-.6177-1.2495a.077.077 0 00-.0785-.037 19.7363 19.7363 0 00-4.8852 1.515.0699.0699 0 00-.0321.0277C.5334 9.0458-.319 13.5799.0992 18.0578a.0824.0824 0 00.0312.0561c2.0528 1.5076 4.0413 2.4228 5.9929 3.0294a.0777.0777 0 00.0842-.0276c.4616-.6304.8731-1.2952 1.226-1.9942a.076.076 0 00-.0416-.1057c-.6528-.2476-1.2743-.5495-1.8722-.8923a.077.077 0 01-.0076-.1277c.1258-.0943.2517-.1923.3718-.2914a.0743.0743 0 01.0776-.0105c3.9278 1.7933 8.18 1.7933 12.0614 0a.0739.0739 0 01.0785.0095c.1202.099.246.1981.3728.2924a.077.077 0 01-.0066.1276 12.2986 12.2986 0 01-1.873.8914.0766.0766 0 00-.0407.1067c.3604.698.7719 1.3628 1.225 1.9932a.076.076 0 00.0842.0286c1.961-.6067 3.9495-1.5219 6.0023-3.0294a.077.077 0 00.0313-.0552c.5004-5.177-.8382-9.6739-3.5485-13.6604a.061.061 0 00-.0312-.0286zM8.02 15.3312c-1.1825 0-2.1569-1.0857-2.1569-2.419 0-1.3332.9555-2.4189 2.157-2.4189 1.2108 0 2.1757 1.0952 2.1568 2.419 0 1.3332-.9555 2.4189-2.1569 2.4189zm7.9748 0c-1.1825 0-2.1569-1.0857-2.1569-2.419 0-1.3332.9554-2.4189 2.1569-2.4189 1.2108 0 2.1757 1.0952 2.1568 2.419 0 1.3332-.946 2.4189-2.1568 2.4189Z"/></svg></a></div>
+      </div>
+
+      <div class="footer-cols">
+        <div class="footer-col">
+          <h4>Protocol</h4>
+          <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/README.md" target="_blank" rel="noopener">Documentation Map</a>
+          <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/MASTERCOIN-SPEC.md" target="_blank" rel="noopener">v2 Specification</a>
+          <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/REVIVAL-ROADMAP.md" target="_blank" rel="noopener">Revival Roadmap</a>
+          <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/FEATURE-GATES.md" target="_blank" rel="noopener">Feature Gates</a>
+        </div>
+        <div class="footer-col">
+          <h4>Products</h4>
+          <a href="https://wallet.mastercoin.org/">Web Wallet PWA</a>
+          <a href="https://signet.mastercoin.org/">Signet Verifier</a>
+          <a href="https://faucet.mastercoin.org/">Signet Faucet</a>
+          <a href="https://records-demo.mastercoin.org/">Record Vault Demo</a>
+        </div>
+        <div class="footer-col">
+          <h4>Developers &amp; Heritage</h4>
+          <a href="/updates/">Updates</a>
+          <a href="/contributors.html">Hall of Contributors</a>
+          <a href="/integrate.html">Integrate (5 min)</a>
+          <a href="https://github.com/mastercoin-MSC/mastercoin-core/issues/299" target="_blank" rel="noopener">Security Audit (#299)</a>
+        </div>
+      </div>
+    </div>
+  </footer>
+  <script src="/updates/theme.js?v=20270102c"></script>
+  <script src="/ux.js?v=20270102e"></script>
+  <script src="/wire-lab.js?v=20270102a" defer></script>
+</body>
+</html>

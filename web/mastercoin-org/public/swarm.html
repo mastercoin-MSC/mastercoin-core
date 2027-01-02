@@ -1,0 +1,389 @@
+<!DOCTYPE html>
+<html lang="en" id="top">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="theme-color" content="#005b99" />
+  <meta name="referrer" content="no-referrer" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self' https://api.github.com https://signet-api.mastercoin.org; object-src 'none'; base-uri 'none'; form-action 'none'" />
+  <script src="/theme-init.js"></script>
+  <title>Swarm Heartbeat &amp; 2-Minute QA Mission Control — Mastercoin</title>
+  <meta name="description" content="Live Mastercoin Core engineering heartbeat, recently merged PRs, and prioritized 2-minute QA queue with copy-paste AI agent prompts and isolated worktree checks." />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="apple-touch-icon" href="/logo-256.png" />
+  <link rel="alternate" type="application/atom+xml" title="Mastercoin Updates" href="/updates/feed.xml" />
+  <link rel="stylesheet" href="/styles.css?v=20270102e" />
+  <link rel="stylesheet" href="/swarm.css?v=20270102a" />
+  <link rel="canonical" href="https://mastercoin.org/swarm.html" />
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="Mastercoin" />
+  <meta property="og:title" content="Swarm Heartbeat &amp; 2-Minute QA Mission Control — Mastercoin" />
+  <meta property="og:description" content="Jump straight into Mastercoin QA with no claiming needed: live GitHub PR queue, Signet block tip, 1-click AI agent prompts, and isolated 2-minute CLI checks." />
+  <meta property="og:url" content="https://mastercoin.org/swarm.html" />
+  <meta property="og:image" content="https://mastercoin.org/og/default.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Swarm Heartbeat &amp; 2-Minute QA Mission Control — Mastercoin" />
+  <meta name="twitter:description" content="Jump straight into Mastercoin QA with no claiming needed: live GitHub PR queue, Signet block tip, 1-click AI agent prompts, and isolated 2-minute CLI checks." />
+  <meta name="twitter:image" content="https://mastercoin.org/og/default.png" />
+</head>
+<body>
+  <header class="nav-wrap">
+    <div class="container">
+      <nav class="nav" aria-label="Primary navigation">
+        <a class="brand" href="/">
+          <span class="brand-mark"><img src="/logo.svg" alt="Mastercoin emblem" width="32" height="32" /></span>
+          <span>Mastercoin</span>
+        </a>
+        <div class="nav-links">
+          <a href="/docs/">Docs</a>
+          <a href="/updates/">Updates</a>
+          <a href="/download.html">Download</a>
+          <a href="/security.html">Security</a>
+          <a href="/contribute.html">Contribute</a>
+          <a href="https://signet.mastercoin.org/">Signet</a>
+        </div>
+        <div class="nav-actions">
+          <button type="button" class="icon-btn" id="btn-theme" aria-label="Switch color theme" title="Switch color theme">
+            <svg class="icon-sun" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4"></circle>
+              <path d="M12 2.5v2M12 19.5v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2.5 12h2M19.5 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l1.41 1.41"></path>
+            </svg>
+            <svg class="icon-moon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true">
+              <path d="M15.2 3.2A8.8 8.8 0 1 0 20.8 15 7 7 0 0 1 15.2 3.2z"></path>
+            </svg>
+          </button>
+          <a class="btn btn-primary btn-wallet-nav" href="https://wallet.mastercoin.org/">Open Wallet</a>
+          <button type="button" class="icon-btn menu-toggle" id="btn-menu" aria-label="Toggle menu" aria-expanded="false" aria-controls="mobile-drawer">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+              <path d="M4 7h16M4 12h16M4 17h16"></path>
+            </svg>
+          </button>
+        </div>
+      </nav>
+    </div>
+    <div class="mobile-drawer" id="mobile-drawer">
+      <a href="/">Overview</a>
+      <a href="/docs/">Docs &amp; Specs</a>
+      <a href="/updates/">Updates</a>
+      <a href="/download.html">Download</a>
+      <a href="/security.html">Security &amp; PGP</a>
+      <a href="/integrate.html">Integrate</a>
+      <a href="/contribute.html">Contribute</a>
+      <a href="/contributors.html">Hall of Contributors</a>
+      <a href="/status.html">Live Status</a>
+      <a href="/swarm.html" aria-current="page">Swarm Heartbeat &amp; QA</a>
+      <span class="mobile-drawer-sep">Apps &amp; Live Networks</span>
+      <a href="https://wallet.mastercoin.org/">Web Wallet →</a>
+      <a href="https://faucet.mastercoin.org/">Signet Faucet →</a>
+      <a href="https://signet.mastercoin.org/">Signet Verifier →</a>
+      <a href="https://records-demo.mastercoin.org/">Record Vault Demo →</a>
+    </div>
+  </header>
+
+  <main>
+    <section class="swarm-hero">
+      <canvas class="swarm-pulse-canvas" id="swarm-pulse-canvas" aria-hidden="true"></canvas>
+      <div class="container swarm-hero-inner">
+        <div class="swarm-kicker-pill">
+          <span class="hb-dot" aria-hidden="true"></span>
+          <span>LIVE ENGINEERING HEARTBEAT · OPEN QA SWARM</span>
+        </div>
+        <h1 class="swarm-h1">
+          Jump Into the Swarm.
+          <span class="hero-accent swarm-h1-line">Review a PR in 2 Minutes.</span>
+        </h1>
+        <p class="swarm-hero-lede">
+          Zero permission. Zero claiming. No waiting for assignment. Pick any ready pull request below, copy a tailored prompt into your AI coding agent or run the isolated worktree command yourself, and post an honest <strong>PASS</strong> or <strong>BLOCK</strong> verdict straight on GitHub.
+        </p>
+        <div class="hero-cta swarm-hero-cta">
+          <a class="btn btn-primary btn-lg" href="#queue">Open QA Queue ↓</a>
+          <a class="btn btn-secondary btn-lg" href="#sync">Sync Feeds ↓</a>
+          <button type="button" class="btn btn-ghost btn-lg" id="btn-copy-attack-prompt">Copy Idle-AI Attack Card Prompt</button>
+        </div>
+        <div class="hero-links swarm-hero-links">
+          <a href="#shipped">Recently shipped ↓</a>
+          <a href="#qa-rules">How QA works ↓</a>
+          <a href="/contribute.html">Contribute guide</a>
+          <a href="https://github.com/mastercoin-MSC/mastercoin-core/issues/299" target="_blank" rel="noopener noreferrer">Security packet (#299) ↗</a>
+        </div>
+      </div>
+    </section>
+
+    <section class="swarm-telemetry" aria-label="Live swarm metrics">
+      <div class="container">
+        <div class="swarm-status-bar">
+          <div class="swarm-status-meta">
+            <span class="swarm-source-pill is-cached" id="swarm-source-pill">
+              <span class="hb-dot hb-dot-warn" id="swarm-source-dot" aria-hidden="true"></span>
+              <span id="swarm-source-label">Cached snapshot</span>
+            </span>
+            <span class="swarm-updated" id="swarm-updated">Loading live GitHub &amp; Signet feeds…</span>
+          </div>
+          <div class="swarm-status-actions">
+            <button type="button" class="btn btn-ghost swarm-refresh-btn" id="btn-refresh-live">Refresh live</button>
+          </div>
+        </div>
+
+        <div class="status-kpis swarm-kpis">
+          <article class="kpi-card swarm-kpi swarm-kpi-merged">
+            <div class="kpi-label">Merged (24h)</div>
+            <div class="kpi-val" id="kpi-merged">8</div>
+            <div class="kpi-sub" id="kpi-merged-sub">Recent landings on main</div>
+          </article>
+          <article class="kpi-card swarm-kpi swarm-kpi-ready">
+            <div class="kpi-label">Ready for Review</div>
+            <div class="kpi-val" id="kpi-ready">17</div>
+            <div class="kpi-sub" id="kpi-ready-sub">Open non-draft PRs</div>
+          </article>
+          <article class="kpi-card swarm-kpi swarm-kpi-quick">
+            <div class="kpi-label">2-min-qa Quick Wins</div>
+            <div class="kpi-val" id="kpi-quick">7</div>
+            <div class="kpi-sub" id="kpi-quick-sub">Fast isolated worktree checks</div>
+          </article>
+          <article class="kpi-card swarm-kpi swarm-kpi-signet">
+            <div class="kpi-label">Signet Block Tip</div>
+            <div class="kpi-val" id="kpi-signet">—</div>
+            <div class="kpi-sub" id="kpi-signet-sub">Querying signet-api.mastercoin.org…</div>
+          </article>
+        </div>
+
+        <p class="swarm-note" id="swarm-note" aria-live="polite">
+          Showing bundled snapshot while checking live GitHub API and Signet summary endpoints.
+        </p>
+      </div>
+    </section>
+
+    <section class="block" id="shipped">
+      <div class="container">
+        <div class="swarm-section-head">
+          <div class="section-head">
+            <p class="kicker">Recently Shipped to Main</p>
+            <h2>Live Shipped Heartbeat</h2>
+            <p class="section-lede">
+              Continuous merges across consensus hardening, post-quantum tooling, commerce verification, and web docs.
+            </p>
+          </div>
+          <a class="btn btn-ghost" href="https://github.com/mastercoin-MSC/mastercoin-core/pulls?q=is%3Apr+is%3Amerged" target="_blank" rel="noopener noreferrer">All merged PRs ↗</a>
+        </div>
+
+        <div class="swarm-shipped-grid" id="swarm-shipped-list"></div>
+        <p class="swarm-section-foot" id="swarm-shipped-foot"></p>
+      </div>
+    </section>
+
+    <section class="block" id="queue">
+      <div class="container">
+        <div class="swarm-section-head">
+          <div class="section-head">
+            <p class="kicker">No Claiming · Pick Any Ready PR</p>
+            <h2>Interactive Review &amp; QA Queue</h2>
+            <p class="section-lede">
+              Prioritized automatically with <code>2-min-qa</code> quick wins first, then <code>needs-qa</code>, then newest PR number. Every card generates an isolated <code>/tmp/mc-qa-N</code> worktree check and a tailored adversarial agent prompt.
+            </p>
+          </div>
+          <a class="btn btn-ghost" href="https://github.com/mastercoin-MSC/mastercoin-core/pulls" target="_blank" rel="noopener noreferrer">GitHub PRs ↗</a>
+        </div>
+
+        <div class="swarm-toolbar">
+          <div class="swarm-filters" id="swarm-filters" role="group" aria-label="Filter pull requests">
+            <button type="button" class="swarm-filter-pill is-active" data-filter="all" aria-pressed="true">
+              <span>All Ready</span>
+              <span class="filter-count" data-count-for="all">17</span>
+            </button>
+            <button type="button" class="swarm-filter-pill" data-filter="2-min-qa" aria-pressed="false">
+              <span>⚡ 2-Min QA</span>
+              <span class="filter-count" data-count-for="2-min-qa">7</span>
+            </button>
+            <button type="button" class="swarm-filter-pill" data-filter="needs-qa" aria-pressed="false">
+              <span>🔍 Needs QA</span>
+              <span class="filter-count" data-count-for="needs-qa">13</span>
+            </button>
+            <button type="button" class="swarm-filter-pill" data-filter="crypto" aria-pressed="false">
+              <span>🛡 Crypto / 2-of-2</span>
+              <span class="filter-count" data-count-for="crypto">12</span>
+            </button>
+            <button type="button" class="swarm-filter-pill" data-filter="web-docs" aria-pressed="false">
+              <span>🌐 Web &amp; Docs (1-of-1)</span>
+              <span class="filter-count" data-count-for="web-docs">2</span>
+            </button>
+            <button type="button" class="swarm-filter-pill" data-filter="l1-ci" aria-pressed="false">
+              <span>⚙ L1 C++ / CI</span>
+              <span class="filter-count" data-count-for="l1-ci">3</span>
+            </button>
+          </div>
+
+          <div class="swarm-search-wrap">
+            <label class="sr-only" for="swarm-search">Search pull requests</label>
+            <svg class="swarm-search-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="11" cy="11" r="7"></circle>
+              <path d="m20 20-3.5-3.5"></path>
+            </svg>
+            <input type="search" id="swarm-search" class="swarm-search-input" autocomplete="off" spellcheck="false" placeholder="Search #PR, title, branch, or label…" />
+          </div>
+        </div>
+
+        <div class="swarm-result-bar">
+          <span id="swarm-result-count">Showing 17 of 17 ready PRs</span>
+          <span class="swarm-legend">
+            <span class="swarm-badge badge-quick">⚡ 2-min QA</span>
+            <span class="swarm-badge badge-web">1-of-1 QA</span>
+            <span class="swarm-badge badge-crypto">2-of-2 QA</span>
+            <span class="swarm-badge badge-l1">Maintainer L1</span>
+          </span>
+        </div>
+
+        <div class="swarm-pr-list" id="swarm-queue-list"></div>
+      </div>
+    </section>
+
+    <section class="block" id="qa-rules">
+      <div class="container">
+        <div class="section-head">
+          <p class="kicker">Simple Rules · Zero Bottlenecks</p>
+          <h2>How QA Works</h2>
+          <p class="section-lede">
+            Mastercoin uses tiered autonomous review rules documented in <code>AGENTS.md</code> so safe PRs move fast while cryptography and L1 consensus stay rigorously verified.
+          </p>
+        </div>
+
+        <div class="swarm-rules-grid">
+          <article class="pillar">
+            <span class="pillar-num">01 · ZERO CLAIMING</span>
+            <h3>Jump Straight Into Any PR</h3>
+            <p>
+              No need to ask permission, post a reservation, or wait to be added as a reviewer. If a PR is open and non-draft, test it in an isolated <code>/tmp/mc-qa-N</code> worktree and post your verdict directly on the PR thread. The first thorough verdict wins — concurrent reviews add signal.
+            </p>
+            <div class="pillar-foot">
+              <a class="underline-link" href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/AGENTS.md" target="_blank" rel="noopener noreferrer">Read AGENTS.md ↗</a> ·
+              <a class="underline-link" href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener noreferrer">CONTRIBUTING.md ↗</a>
+            </div>
+          </article>
+
+          <article class="pillar">
+            <span class="pillar-num">02 · 1-OF-1 VS 2-OF-2 DISTINCT-LINEAGE</span>
+            <h3>Human + AI Count as Distinct Lineages</h3>
+            <p>
+              Docs, <code>web/</code>, <code>contrib/</code>, <code>mobile/</code>, <code>sdk/</code>, and non-crypto Rust merge on green CI plus <strong>1-of-1</strong> independent QA. Crypto, wallets, escrow, desktop, non-consensus <code>src/</code>, and CI require <strong>2-of-2</strong> verdicts from distinct lineages — different model families, or one human plus one AI agent. L1 consensus rules always wait on <code>@voantony</code>.
+            </p>
+            <div class="pillar-foot">
+              State your lineage (e.g. human, Claude, Codex, or Gemini) at the top of every verdict comment.
+            </div>
+          </article>
+
+          <article class="pillar">
+            <span class="pillar-num">03 · HONEST NEGATIVE TESTS</span>
+            <h3>Block Real Risks, Not Bikesheds</h3>
+            <p>
+              A green CI run is never enough by itself. Reviewers block PRs for unchecked untrusted input bounds, silent fallbacks or consensus drift, missing negative tests, broken strict CSP hygiene (inline scripts, styles, or DOM injection sinks), SSRF/DNS leaks, or fabricated test results. Never guess what you did not execute.
+            </p>
+            <div class="pillar-foot">
+              <a class="underline-link" href="/docs/security-review-checklist.html">Security Review Checklist →</a> ·
+              <a class="underline-link" href="/docs/feature-gates.html">Feature Gates →</a>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="block" id="sync">
+      <div class="container">
+        <div class="section-head">
+          <p class="kicker">Stay In Lockstep · Zero Tracking</p>
+          <h2>Sync Into the Heartbeat</h2>
+          <p class="section-lede">
+            Subscribe with any Atom reader, watch releases on GitHub, join contributors on Discord, or spend unused AI plan quota on an open Attack Card before it resets.
+          </p>
+        </div>
+
+        <div class="swarm-sync-grid">
+          <article class="pillar swarm-sync-card">
+            <span class="pillar-num">ATOM FEEDS &amp; COMMUNITY</span>
+            <h3>Follow Real Merges &amp; Releases</h3>
+            <p>
+              No newsletters or trackers. Point NetNewsWire, Feedly, Slack, or Discord RSS bots directly at Mastercoin's public Atom feeds:
+            </p>
+
+            <div class="swarm-feed-list" id="swarm-feed-list"></div>
+
+            <div class="swarm-community-links">
+              <a class="btn btn-secondary" href="https://github.com/mastercoin-MSC/mastercoin-core/subscription" target="_blank" rel="noopener noreferrer">Watch on GitHub ↗</a>
+              <a class="btn btn-ghost" href="https://github.com/orgs/mastercoin-MSC/discussions" target="_blank" rel="noopener noreferrer">Discussions ↗</a>
+              <a class="btn btn-ghost" href="https://discord.gg/MDj3gHpMA9" target="_blank" rel="noopener noreferrer">Discord #contributors ↗</a>
+            </div>
+          </article>
+
+          <article class="pillar swarm-sync-card">
+            <span class="pillar-num">IDLE AI SWARM-IN · COPY-PASTE PROMPT</span>
+            <h3>Spend Unused AI Quota on an Attack Card</h3>
+            <p>
+              Have unused Claude, Codex, or Gemini capacity about to reset tonight? Open a clone of <code>mastercoin-core</code> and paste this exact prompt — a clean negative coverage report is just as valuable as a reproduced bug:
+            </p>
+
+            <div class="qs-shell swarm-prompt-box">
+              <pre class="qs-code qs-code-compact" id="attack-card-prompt-text"><code>"Pick one open card in doc/mastercoin/ATTACK-CARDS.md and use up the rest of my plan before it resets tonight — smallest repro or coverage report, stop and report when budget ends."</code></pre>
+              <div class="swarm-prompt-actions">
+                <button type="button" class="btn btn-primary" id="btn-copy-attack-sync">Copy Attack Card Prompt</button>
+                <a class="underline-link" href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/ATTACK-CARDS.md" target="_blank" rel="noopener noreferrer">Open ATTACK-CARDS.md ↗</a>
+              </div>
+              <div class="qs-note">
+                Post findings or coverage notes on <a class="underline-link" href="https://github.com/mastercoin-MSC/mastercoin-core/issues/299" target="_blank" rel="noopener noreferrer">Security Packet #299</a> — no claiming required.
+              </div>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container footer-grid">
+      <div>
+        <div class="brand footer-brand">
+          <span class="brand-mark"><img src="/logo.svg" alt="Mastercoin emblem" width="30" height="30" /></span>
+          <span>Mastercoin</span>
+        </div>
+        <p class="footer-copy">
+          Open-source MIT software. Maintained fork of Omni Core on Bitcoin. Preserving historical Omni v0.12.0.1 consensus with DCO-governed open contributions.
+        </p>
+        <div class="footer-social"><a class="footer-social-link" href="https://github.com/mastercoin-MSC" target="_blank" rel="noopener noreferrer" aria-label="Mastercoin on GitHub"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true" focusable="false"><path d="M10.226 17.284c-2.965-.36-5.054-2.493-5.054-5.256 0-1.123.404-2.336 1.078-3.144-.292-.741-.247-2.314.09-2.965.898-.112 2.111.36 2.83 1.01.853-.269 1.752-.404 2.853-.404 1.1 0 1.999.135 2.807.382.696-.629 1.932-1.1 2.83-.988.315.606.36 2.179.067 2.942.72.854 1.101 2 1.101 3.167 0 2.763-2.089 4.852-5.098 5.234.763.494 1.28 1.572 1.28 2.807v2.336c0 .674.561 1.056 1.235.786 4.066-1.55 7.255-5.615 7.255-10.646C23.5 6.188 18.334 1 11.978 1 5.62 1 .5 6.188.5 12.545c0 4.986 3.167 9.12 7.435 10.669.606.225 1.19-.18 1.19-.786V20.63a2.9 2.9 0 0 1-1.078.224c-1.483 0-2.359-.808-2.987-2.313-.247-.607-.517-.966-1.034-1.033-.27-.023-.359-.135-.359-.27 0-.27.45-.471.898-.471.652 0 1.213.404 1.797 1.235.45.651.921.943 1.483.943.561 0 .92-.202 1.437-.719.382-.381.674-.718.944-.943"/></svg></a><a class="footer-social-link" href="https://discord.gg/MDj3gHpMA9" target="_blank" rel="noopener noreferrer" aria-label="Mastercoin Discord"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true" focusable="false"><path d="M20.317 4.3698a19.7913 19.7913 0 00-4.8851-1.5152.0741.0741 0 00-.0785.0371c-.211.3753-.4447.8648-.6083 1.2495-1.8447-.2762-3.68-.2762-5.4868 0-.1636-.3933-.4058-.8742-.6177-1.2495a.077.077 0 00-.0785-.037 19.7363 19.7363 0 00-4.8852 1.515.0699.0699 0 00-.0321.0277C.5334 9.0458-.319 13.5799.0992 18.0578a.0824.0824 0 00.0312.0561c2.0528 1.5076 4.0413 2.4228 5.9929 3.0294a.0777.0777 0 00.0842-.0276c.4616-.6304.8731-1.2952 1.226-1.9942a.076.076 0 00-.0416-.1057c-.6528-.2476-1.2743-.5495-1.8722-.8923a.077.077 0 01-.0076-.1277c.1258-.0943.2517-.1923.3718-.2914a.0743.0743 0 01.0776-.0105c3.9278 1.7933 8.18 1.7933 12.0614 0a.0739.0739 0 01.0785.0095c.1202.099.246.1981.3728.2924a.077.077 0 01-.0066.1276 12.2986 12.2986 0 01-1.873.8914.0766.0766 0 00-.0407.1067c.3604.698.7719 1.3628 1.225 1.9932a.076.076 0 00.0842.0286c1.961-.6067 3.9495-1.5219 6.0023-3.0294a.077.077 0 00.0313-.0552c.5004-5.177-.8382-9.6739-3.5485-13.6604a.061.061 0 00-.0312-.0286zM8.02 15.3312c-1.1825 0-2.1569-1.0857-2.1569-2.419 0-1.3332.9555-2.4189 2.157-2.4189 1.2108 0 2.1757 1.0952 2.1568 2.419 0 1.3332-.9555 2.4189-2.1569 2.4189zm7.9748 0c-1.1825 0-2.1569-1.0857-2.1569-2.419 0-1.3332.9554-2.4189 2.1569-2.4189 1.2108 0 2.1757 1.0952 2.1568 2.419 0 1.3332-.946 2.4189-2.1568 2.4189Z"/></svg></a></div>
+      </div>
+
+      <div class="footer-cols">
+        <div class="footer-col">
+          <h4>Site</h4>
+          <a href="/docs/">Docs &amp; Specs</a>
+          <a href="/updates/">Updates</a>
+          <a href="/download.html">Download</a>
+          <a href="/security.html">Security &amp; PGP</a>
+          <a href="/status.html">Live Status</a>
+        </div>
+        <div class="footer-col">
+          <h4>Build</h4>
+          <a href="/contribute.html">Contribute</a>
+          <a href="/swarm.html">Swarm QA</a>
+          <a href="/integrate.html">Integrate</a>
+          <a href="/contributors.html">Hall of Contributors</a>
+          <a href="https://github.com/mastercoin-MSC/mastercoin-core" target="_blank" rel="noopener noreferrer">GitHub</a>
+        </div>
+        <div class="footer-col">
+          <h4>Live Apps</h4>
+          <a href="https://wallet.mastercoin.org/">Web Wallet</a>
+          <a href="https://signet.mastercoin.org/">Signet Verifier</a>
+          <a href="https://faucet.mastercoin.org/">Signet Faucet</a>
+          <a href="https://records-demo.mastercoin.org/">Records Demo</a>
+          <a href="/updates/feed.xml">Atom Feed</a>
+        </div>
+      </div>
+    </div>
+  </footer>
+
+  <div class="swarm-toast" id="swarm-toast" role="status" aria-live="polite" hidden></div>
+
+  <script src="/updates/theme.js?v=20270102c"></script>
+  <script src="/ux.js?v=20270102e"></script>
+  <script src="/swarm.js?v=20270102a" defer></script>
+</body>
+</html>
