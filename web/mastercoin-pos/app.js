@@ -2,6 +2,7 @@ import {
   ATOMIC_DECIMALS,
   SUPPORTED_ASSET_CODES,
   buildPaymentUri,
+  buildPosRecordTransferBundle,
   calculateInvoice,
   createOrderRecord,
   encodeQrMatrix,
@@ -14,6 +15,7 @@ import {
   parsePaymentUri,
   splitInvoice,
   validateRecipientAddress,
+  verifyPosRecordTransferBundle,
   voidOrder,
 } from "./pos_engine.mjs";
 
@@ -509,6 +511,22 @@ function showReceiptExport(order) {
   });
 }
 
+function showRecordTransferExport(order) {
+  const bundle = buildPosRecordTransferBundle(order);
+  const check = verifyPosRecordTransferBundle(bundle);
+  if (!check.ok) {
+    el("checkout-error").textContent = `DCAN transfer bundle verification failed: ${check.error}`;
+    return;
+  }
+  el("checkout-error").textContent = "";
+  showExportPreview({
+    title: `Record Transfer Bundle (DCAN v1 · ${order.invoiceId})`,
+    filename: `${order.invoiceId.toLowerCase()}-dcan-transfer.json`,
+    mime: "application/json",
+    content: bundle.json,
+  });
+}
+
 function renderOrders() {
   const host = el("orders-list");
   if (state.orders.length === 0) {
@@ -562,6 +580,17 @@ function renderOrders() {
     receiptBtn.type = "button";
     receiptBtn.addEventListener("click", () => showReceiptExport(order));
 
+    const transferBtn = createNode("button", "btn btn-secondary btn-sm", "Record Transfer (DCAN)");
+    transferBtn.type = "button";
+    transferBtn.disabled = order.status !== "paid";
+    transferBtn.addEventListener("click", () => {
+      try {
+        showRecordTransferExport(order);
+      } catch (err) {
+        el("checkout-error").textContent = err.message;
+      }
+    });
+
     const voidBtn = createNode("button", "btn btn-danger btn-sm", "Void Order");
     voidBtn.type = "button";
     voidBtn.disabled = !win.canVoid;
@@ -578,7 +607,7 @@ function renderOrders() {
       }
     });
 
-    actions.append(receiptBtn, voidBtn);
+    actions.append(receiptBtn, transferBtn, voidBtn);
     card.append(left, mid, actions);
     return card;
   });
