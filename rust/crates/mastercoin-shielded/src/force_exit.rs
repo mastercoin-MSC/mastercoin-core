@@ -652,10 +652,13 @@ impl ExitPackage {
     }
 }
 
-/// `nSequence` for locktime-reliant exit transactions (ss9.3): must
-/// not be `0xFFFFFFFF` or the CLTV locktime is ignored. The L1
+/// `nSequence` for locktime-reliant exit transactions (ss9.3):
+/// `0xFFFF_FFFD` enables both BIP-65 `nLockTime` finality (must not
+/// be `0xFFFF_FFFF` or the CLTV locktime is ignored) and BIP-125
+/// opt-in RBF (`<= 0xFFFF_FFFD`) so unilateral exits can be
+/// fee-bumped directly without relying solely on CPFP. The L1
 /// serialization layer must write this value verbatim (M5).
-pub const EXIT_SEQUENCE: u32 = 0xFFFF_FFFE;
+pub const EXIT_SEQUENCE: u32 = 0xFFFF_FFFD;
 
 /// Upper bound on the signed exit transaction's true vsize, in
 /// vbytes (540-F4). Worst case over every standard payout/anchor
@@ -2398,6 +2401,15 @@ mod tests {
             ).err(),
             Some(ForceExitError::ScriptMismatch)
         );
+    }
+
+    #[test]
+    fn exit_sequence_signals_bip125_rbf_and_enables_bip65_locktime() {
+        // BIP-125 opt-in RBF requires nSequence <= 0xFFFF_FFFD (max - 2).
+        // BIP-65 CLTV finality requires nSequence != 0xFFFF_FFFF.
+        assert!(EXIT_SEQUENCE <= 0xFFFF_FFFD);
+        assert_ne!(EXIT_SEQUENCE, 0xFFFF_FFFF);
+        assert_eq!(EXIT_SEQUENCE, 0xFFFF_FFFD);
     }
 }
 
