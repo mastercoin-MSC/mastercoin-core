@@ -101,6 +101,15 @@ Bitcoin Core 24.1 running Omni Core v0.12.0.1 consensus rules.
      (`to-muse`, `to-grok`, etc.) is not picked up within 2 hours,
      reroute it to another available distinct non-author lineage so
      green PRs never silently stall.
+   - **Community / human reviewer as a distinct lineage (`1 AI + 1 Human = 2-of-2`):**
+     An independent non-author human reviewer who runs
+     `python3 contrib/mastercoin/tools/verify_pr.py <PR#>` (or the matching
+     local suites) and posts an adversarial diff review with exact HEAD SHA
+     and suite counts counts as a distinct lineage — satisfying 1-of-1
+     fast-track on its own or pairing with 1 AI QA verdict to satisfy
+     non-consensus 2-of-2 PRs. Tag CI-green PRs waiting on review with
+     `needs-qa` (and `2-min-qa` for zero-dep `web/` / `sdk/` / `contrib/`
+     PRs).
    - **Decouple routine QA from mainnet replay hosts:** Keep mainnet
      replay machines dedicated to Phase 0 / Core 32.1 replays; run
      routine Rust, `doc/`, and `web/` QA on cloud/devbox workers.

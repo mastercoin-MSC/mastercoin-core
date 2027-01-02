@@ -286,9 +286,12 @@ Pull request flow & review classes
    - **2-of-2 distinct-lineage lane (crypto/fund-safety Rust, non-consensus
      `src/` such as Qt UI / read-only RPCs / RPC bounds / snapshot parser,
      `depends/`, and `.github/` CI):** Auto-merges on **green CI + 2-of-2
-     distinct-lineage QA PASS** (zero routine maintainer click required). Bug
-     fixes should include a regression test that fails before the fix and
-     passes after it.
+     distinct-lineage QA PASS** (zero routine maintainer click required). An
+     independent non-author human reviewer counts as a distinct lineage
+     (**1 AI + 1 Human = 2-of-2**), and can verify any PR in under 2 minutes
+     with `python3 contrib/mastercoin/tools/verify_pr.py <PR#>` (look for
+     the `needs-qa` and `2-min-qa` labels). Bug fixes should include a
+     regression test that fails before the fix and passes after it.
    - **Superseded / stale PR hygiene:** Provably superseded or stale PRs may
      be closed automatically with the exact replacing PR/commit on `main`
      cited.
