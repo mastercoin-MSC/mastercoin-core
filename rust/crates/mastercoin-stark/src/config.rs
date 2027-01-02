@@ -131,6 +131,34 @@ pub fn batch_verifier_config() -> Config {
     )
 }
 
+/// Outer `P3A4` prover config: mandatory hiding ZK (`HidingFriPcs`,
+/// OS CSPRNG), 16x blowup (`log_blowup = 4`), 34 queries (`136` bits
+/// query soundness >= 128-bit floor), 16-bit batch PoW, 16-bit query PoW.
+pub fn p3a4_prover_config() -> Config {
+    build_with_fri(
+        StdRng::try_from_rng(&mut SysRng).expect("OS CSPRNG unavailable"),
+        FRI_LOG_BLOWUP,
+        FRI_NUM_QUERIES,
+        BATCH_FRI_BATCH_POW_BITS,
+        FRI_QUERY_POW_BITS,
+        FRI_MAX_LOG_ARITY,
+        FRI_LOG_FINAL_POLY_LEN,
+    )
+}
+
+/// Outer `P3A4` verifier config (fixed RNG seed, as [`verifier_config`]).
+pub fn p3a4_verifier_config() -> Config {
+    build_with_fri(
+        StdRng::seed_from_u64(0),
+        FRI_LOG_BLOWUP,
+        FRI_NUM_QUERIES,
+        BATCH_FRI_BATCH_POW_BITS,
+        FRI_QUERY_POW_BITS,
+        FRI_MAX_LOG_ARITY,
+        FRI_LOG_FINAL_POLY_LEN,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
