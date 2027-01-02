@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 
 use mastercoin_consensus_ffi::{wire, Pool, MCPT_OK};
 use mastercoin_ledger_core::{
-    LedgerNetwork, PrivateDeltaMode, PrivateProofVerifier, PrivateTransfer,
+    LedgerNetwork, PrivateDeltaMode, PrivateProofVerifier, PrivateTransfer, WalRecord,
 };
 use mastercoin_shielded::secp256k1::AffinePoint;
 use mastercoin_stark::Plonky3PrivateVerifier;
@@ -41,6 +41,10 @@ use crate::aggregator::{
     compute_l1_anchor_commitment, BatchInclusionProof, BatchProofBackend, SponsoredL1AnchorTx,
 };
 use crate::antispam::{verify_pow, ZeroFeeRateLimiter, MAX_POW_DIFFICULTY_BITS};
+use crate::l1_sync::{
+    extract_nullifiers_from_l1_wal, peek_wire_nullifiers, L1NullifierIngestionReport,
+    L1NullifierTracker, MAX_CONFLICTED_TRANSFER_DIGESTS, MAX_L1_TRACKED_NULLIFIERS,
+};
 
 /// Hard cap on pending transfers per un-settled batch to bound memory and proving work.
 pub const MAX_PENDING_BATCH_SIZE: usize = 1024;
@@ -69,7 +73,11 @@ const SNAPSHOT_VERSION_V3: u8 = 3;
 /// L1 anchor tx, in the same atomic snapshot that clears pending. Without
 /// it a crash after settlement left receipts claiming `SettledOnBitcoin`
 /// with no way to recover the anchor to sign/broadcast.
-const SNAPSHOT_VERSION: u8 = 4;
+const SNAPSHOT_VERSION_V4: u8 = 4;
+/// Version 5 additionally persists L1 nullifier sync state (`last_l1_sync_height`,
+/// `l1_conflict_count`, sorted `l1_spent_nullifiers`, and `conflicted_transfer_digests`)
+/// plus `ReceiptStatus::EvictedL1Conflict` receipts (Issues #381, #751, #1171).
+const SNAPSHOT_VERSION: u8 = 5;
 
 /// Bounds for settled-batch fields in a v4 snapshot. Anything outside these
 /// on load is corruption and fails closed; the save path refuses to write
@@ -179,6 +187,9 @@ pub enum ReceiptStatus {
         anchor_txid_hex: String,
         l1_anchor_commitment: [u8; 32],
     },
+    /// Evicted from the pending batch before settlement because an input nullifier
+    /// was independently spent or unshielded on Bitcoin L1.
+    EvictedL1Conflict { l1_block_height: u64 },
 }
 
 /// Instant receipt returned to a zero-fee user upon submission (and upgraded on L1 settlement).
@@ -227,6 +238,12 @@ pub struct SequencerStatus {
     /// True once the sequencer has failed closed after a durability
     /// failure; it rejects further mutations until restarted.
     pub poisoned: bool,
+    /// Highest Bitcoin L1 block height synced for private-pool spent nullifiers.
+    pub l1_synced_height: u64,
+    /// Count of L1-confirmed spent nullifiers currently tracked by the sequencer.
+    pub l1_nullifiers_tracked: usize,
+    /// Cumulative post-settlement L1 double-spend conflict alerts detected.
+    pub l1_conflict_count: u64,
 }
 
 /// Immutable snapshot of pending batch data taken under a brief lock so
@@ -295,10 +312,13 @@ struct EvictedEntries {
     escape_carriers: Vec<([u8; 32], Vec<u8>)>,
 }
 
+#[derive(Clone)]
 struct PendingZeroFeeTx {
     transfer_digest: [u8; 32],
     wire_bytes: Vec<u8>,
     pt: PrivateTransfer,
+    funding_deposit_id: Option<[u8; 36]>,
+    pool_checkpoint_before: u64,
 }
 
 /// Verify micro-PoW, decode `PrivateTransfer`, check network tag, and verify the real
@@ -377,6 +397,8 @@ pub struct ZeroFeeSequencer {
     /// rollback). While set, every mutation is rejected; the operator
     /// must restart so state is reloaded from disk.
     poisoned: Option<String>,
+    /// Confirmed Bitcoin L1 spent-nullifier tracker for unilateral escape consistency.
+    l1_sync: L1NullifierTracker,
     /// Test-only fault injection: deterministically simulate a Unix
     /// post-rename parent-directory fsync failure on every platform.
     #[cfg(test)]
@@ -416,6 +438,7 @@ impl ZeroFeeSequencer {
             total_zero_fee_txs: 0,
             state_path: None,
             poisoned: None,
+            l1_sync: L1NullifierTracker::new(),
             #[cfg(test)]
             fail_dir_fsync_after_rename: false,
         })
@@ -477,6 +500,22 @@ impl ZeroFeeSequencer {
         &self.pool
     }
 
+    pub fn l1_sync(&self) -> &L1NullifierTracker {
+        &self.l1_sync
+    }
+
+    fn check_nullifiers_not_spent_on_l1(&self, nullifiers: &[[u8; 32]; 2]) -> Result<(), String> {
+        for nf in nullifiers {
+            if self.l1_sync.is_spent_on_l1(nf) {
+                return Err(format!(
+                    "input nullifier {} already spent or unshielded on Bitcoin L1",
+                    hex::encode(nf)
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Pre-approve a confirmed L1 Shield funding deposit (`txid || vout_le`) bound to the
     /// exact confirmed L1 depositor pubkey, Omni asset ID, and amount (Issue #483 / Settlement R2).
     ///
@@ -533,6 +572,9 @@ impl ZeroFeeSequencer {
             target_l1_fee_sats: self.config.target_l1_fee_sats,
             wal_checkpoint: self.pool.checkpoint(),
             poisoned: self.poisoned.is_some(),
+            l1_synced_height: self.l1_sync.last_l1_sync_height(),
+            l1_nullifiers_tracked: self.l1_sync.tracked_nullifier_count(),
+            l1_conflict_count: self.l1_sync.l1_conflict_count(),
         }
     }
 
@@ -551,12 +593,13 @@ impl ZeroFeeSequencer {
     }
 
     /// Phase 1 (brief lock) of 3-phase lock-free HTTP intake: checks batch capacity,
-    /// duplicate digest, and peer-keyed sliding-window rate limit, returning
-    /// `(network, pow_difficulty_bits)` so Phase 2 can verify micro-PoW + Plonky3 STARK
-    /// completely off-lock.
+    /// duplicate digest, L1 spent-nullifier consistency, and peer-keyed sliding-window
+    /// rate limit, returning `(network, pow_difficulty_bits)` so Phase 2 can verify
+    /// micro-PoW + Plonky3 STARK completely off-lock.
     pub fn precheck_submit_intake(
         &mut self,
         transfer_digest: &[u8; 32],
+        input_nullifiers: Option<&[[u8; 32]; 2]>,
         rate_limit_key: &str,
         now_secs: u64,
     ) -> Result<(LedgerNetwork, u8), String> {
@@ -570,13 +613,17 @@ impl ZeroFeeSequencer {
         if self.receipts.contains_key(transfer_digest) {
             return Err("duplicate transfer already sequenced".into());
         }
+        if let Some(nfs) = input_nullifiers {
+            self.check_nullifiers_not_spent_on_l1(nfs)?;
+        }
         self.rate_limiter.check_and_record(rate_limit_key, now_secs)?;
         Ok((self.config.network, self.config.pow_difficulty_bits))
     }
 
-    /// Phase 3 (brief lock) of 3-phase lock-free intake: re-checks TOCTOU bounds and
-    /// Shield L1 funding authorization, commits the pre-verified transfer into `Pool`,
-    /// records receipt & escape carrier, and enforces memory eviction bounds.
+    /// Phase 3 (brief lock) of 3-phase lock-free intake: re-checks TOCTOU bounds,
+    /// L1 spent-nullifier consistency, and Shield L1 funding authorization, commits
+    /// the pre-verified transfer into `Pool`, records receipt & escape carrier, and
+    /// enforces memory eviction bounds.
     pub fn commit_preverified_zero_fee(
         &mut self,
         preverified: PreVerifiedSubmission,
@@ -599,6 +646,7 @@ impl ZeroFeeSequencer {
         if self.receipts.contains_key(&transfer_digest) {
             return Err("duplicate transfer already sequenced".into());
         }
+        self.check_nullifiers_not_spent_on_l1(&pt.statement.nullifiers)?;
 
         // Fail-closed Shield funding authorization (Issue #483 / Settlement R2):
         // bind the Shield transfer's exact (account, asset, delta_amount) to the
@@ -679,6 +727,8 @@ impl ZeroFeeSequencer {
             transfer_digest,
             wire_bytes: wire_bytes.clone(),
             pt,
+            funding_deposit_id,
+            pool_checkpoint_before: pool_checkpoint,
         });
         self.escape_carriers.insert(transfer_digest, wire_bytes);
         self.receipts.insert(transfer_digest, receipt.clone());
@@ -745,11 +795,205 @@ impl ZeroFeeSequencer {
             return Err("empty wire_bytes".into());
         }
         let transfer_digest = sha256(wire_bytes);
-        let (net, pow_bits) =
-            self.precheck_submit_intake(&transfer_digest, rate_limit_key, now_secs)?;
+        let peeked_nfs = peek_wire_nullifiers(wire_bytes);
+        let (net, pow_bits) = self.precheck_submit_intake(
+            &transfer_digest,
+            peeked_nfs.as_ref(),
+            rate_limit_key,
+            now_secs,
+        )?;
         let preverified =
             verify_zero_fee_submission_offlock(net, pow_bits, wire_bytes, pow_nonce)?;
         self.commit_preverified_zero_fee(preverified, funding_deposit_id, now_secs)
+    }
+
+    /// Ingest L1-confirmed spent nullifiers at `block_height`, reconciling both
+    /// pending transfers (evicting conflicted transfers and rolling back/replaying
+    /// `Pool` so conflicted transfers can never settle) and already-settled
+    /// off-chain transfers (raising durable conflict alerts).
+    ///
+    /// Fails closed before mutating state on height regression, oversized batch,
+    /// all-zero nullifier, or cap overflow. Persists atomically if `state_path`
+    /// is configured, rolling back on pre-commit persistence failure.
+    pub fn ingest_l1_confirmed_nullifiers(
+        &mut self,
+        block_height: u64,
+        nullifiers: &[[u8; 32]],
+    ) -> Result<L1NullifierIngestionReport, String> {
+        self.ensure_not_poisoned()?;
+        let l1_sync_backup = self.l1_sync.clone();
+        let (mut report, newly_added) = self.l1_sync.ingest_with_delta(block_height, nullifiers)?;
+
+        let first_conflict_idx = self.pending.iter().position(|p| {
+            self.l1_sync.is_spent_on_l1(&p.pt.statement.nullifiers[0])
+                || self.l1_sync.is_spent_on_l1(&p.pt.statement.nullifiers[1])
+        });
+
+        let mut pool_wal_backup: Option<Vec<u8>> = None;
+        let mut pending_backup: Option<Vec<PendingZeroFeeTx>> = None;
+        let mut receipts_backup: Vec<([u8; 32], Option<ZeroFeeReceipt>)> = Vec::new();
+        let mut settled_receipt_order_backup: Option<VecDeque<[u8; 32]>> = None;
+        let mut settled_escape_order_backup: Option<VecDeque<[u8; 32]>> = None;
+        let mut evicted_mem = EvictedEntries::default();
+
+        if let Some(first_idx) = first_conflict_idx {
+            let wal_backup = self.pool.snapshot();
+            let rollback_cp = self.pending[first_idx].pool_checkpoint_before;
+            if let Err(e) = self.pool.rollback(rollback_cp) {
+                self.l1_sync = l1_sync_backup;
+                return Err(format!(
+                    "failed to roll back Pool for L1 conflict eviction: {e:?}"
+                ));
+            }
+
+            pool_wal_backup = Some(wal_backup);
+            pending_backup = Some(self.pending.clone());
+            receipts_backup = self
+                .pending
+                .iter()
+                .map(|p| (p.transfer_digest, self.receipts.get(&p.transfer_digest).cloned()))
+                .collect();
+            settled_receipt_order_backup = Some(self.settled_receipt_order.clone());
+            settled_escape_order_backup = Some(self.settled_escape_order.clone());
+
+            let tail: Vec<PendingZeroFeeTx> = self.pending.drain(first_idx..).collect();
+            for mut tx in tail {
+                let directly_conflicted =
+                    self.l1_sync.is_spent_on_l1(&tx.pt.statement.nullifiers[0])
+                        || self.l1_sync.is_spent_on_l1(&tx.pt.statement.nullifiers[1]);
+                if directly_conflicted {
+                    if let Some(rec) = self.receipts.get_mut(&tx.transfer_digest) {
+                        rec.status = ReceiptStatus::EvictedL1Conflict {
+                            l1_block_height: block_height,
+                        };
+                        rec.inclusion_proof = None;
+                    }
+                    self.settled_receipt_order.push_back(tx.transfer_digest);
+                    self.settled_escape_order.push_back(tx.transfer_digest);
+                    report.evicted_pending_transfers += 1;
+                    continue;
+                }
+
+                let cp_before = self.pool.checkpoint();
+                let code = self.pool.apply_wire(&tx.wire_bytes, tx.funding_deposit_id);
+                if code == MCPT_OK {
+                    tx.pool_checkpoint_before = cp_before;
+                    self.pending.push(tx);
+                } else {
+                    // Cascading dependency on an evicted pending transfer (e.g., spending
+                    // its output note or referencing a Merkle root it created): evict too
+                    // so Pool and pending remain strictly consistent.
+                    if let Some(rec) = self.receipts.get_mut(&tx.transfer_digest) {
+                        rec.status = ReceiptStatus::EvictedL1Conflict {
+                            l1_block_height: block_height,
+                        };
+                        rec.inclusion_proof = None;
+                    }
+                    self.settled_receipt_order.push_back(tx.transfer_digest);
+                    self.settled_escape_order.push_back(tx.transfer_digest);
+                    report.evicted_pending_transfers += 1;
+                }
+            }
+
+            for (idx, p) in self.pending.iter().enumerate() {
+                if let Some(rec) = self.receipts.get_mut(&p.transfer_digest) {
+                    rec.seq_index = idx;
+                }
+            }
+            evicted_mem = self.enforce_memory_bounds();
+        }
+
+        // Check already-settled off-chain transfers for independent L1 spends.
+        if !newly_added.is_empty() {
+            let conflicted_settled: Vec<[u8; 32]> = self
+                .escape_carriers
+                .iter()
+                .filter_map(|(digest, wire_bytes)| {
+                    if !matches!(
+                        self.receipts.get(digest).map(|r| &r.status),
+                        Some(ReceiptStatus::SettledOnBitcoin { .. })
+                    ) {
+                        return None;
+                    }
+                    let [nf0, nf1] = peek_wire_nullifiers(wire_bytes)?;
+                    if newly_added.contains(&nf0) || newly_added.contains(&nf1) {
+                        Some(*digest)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for digest in conflicted_settled {
+                if self.l1_sync.record_settled_conflict(digest) {
+                    report.settled_conflict_alerts += 1;
+                }
+            }
+        }
+
+        if let Err(e) = self.persist_state_if_configured() {
+            if e.committed {
+                self.poison_after_committed_persist_failure(&e);
+                return Ok(report);
+            }
+            self.l1_sync = l1_sync_backup;
+            self.restore_evicted(evicted_mem);
+            if let Some(order) = settled_receipt_order_backup {
+                self.settled_receipt_order = order;
+            }
+            if let Some(order) = settled_escape_order_backup {
+                self.settled_escape_order = order;
+            }
+            for (digest, rec) in receipts_backup {
+                match rec {
+                    Some(r) => {
+                        self.receipts.insert(digest, r);
+                    }
+                    None => {
+                        self.receipts.remove(&digest);
+                    }
+                }
+            }
+            if let Some(pend) = pending_backup {
+                self.pending = pend;
+            }
+            let rollback_note = if let Some(wal) = pool_wal_backup {
+                match self.pool.restore(&wal) {
+                    Ok(()) => "rolled back".to_string(),
+                    Err(rb) => {
+                        self.poisoned = Some(format!(
+                            "pool restore failed after L1 sync persistence error: {rb:?}"
+                        ));
+                        format!("pool restore also failed: {rb:?}")
+                    }
+                }
+            } else {
+                "rolled back".to_string()
+            };
+            return Err(format!(
+                "failed to persist L1 nullifier sync ({rollback_note}): {}",
+                e.message
+            ));
+        }
+
+        Ok(report)
+    }
+
+    /// Replay and validate a raw `mastercoin-ledger-core` L1 WAL snapshot at
+    /// `block_height`, extract its spent nullifiers, and ingest them into the sequencer.
+    pub fn ingest_l1_wal_snapshot(
+        &mut self,
+        block_height: u64,
+        wal_bytes: &[u8],
+    ) -> Result<L1NullifierIngestionReport, String> {
+        self.ensure_not_poisoned()?;
+        if block_height < self.l1_sync.last_l1_sync_height() {
+            return Err(format!(
+                "L1 sync block_height regression: got {block_height}, current synced height is {}",
+                self.l1_sync.last_l1_sync_height()
+            ));
+        }
+        let nullifiers = extract_nullifiers_from_l1_wal(self.config.network, wal_bytes)?;
+        self.ingest_l1_confirmed_nullifiers(block_height, &nullifiers)
     }
 
     fn enforce_memory_bounds(&mut self) -> EvictedEntries {
@@ -818,6 +1062,9 @@ impl ZeroFeeSequencer {
                 self.sponsor_pot_sats
             ));
         }
+        for p in &self.pending {
+            self.check_nullifiers_not_spent_on_l1(&p.pt.statement.nullifiers)?;
+        }
 
         let batch_id = self.next_batch_id;
         let digests: Vec<[u8; 32]> = self.pending.iter().map(|p| p.transfer_digest).collect();
@@ -873,6 +1120,9 @@ impl ZeroFeeSequencer {
                 self.sponsor_pot_sats
             ));
         }
+        for p in &self.pending {
+            self.check_nullifiers_not_spent_on_l1(&p.pt.statement.nullifiers)?;
+        }
 
         let tx_count_u32 = u32::try_from(snap.digests.len())
             .map_err(|_| "batch tx_count exceeds u32::MAX".to_string())?;
@@ -908,11 +1158,7 @@ impl ZeroFeeSequencer {
             .iter()
             .map(|p| (p.transfer_digest, self.receipts.get(&p.transfer_digest).cloned()))
             .collect();
-        let pending_backup: Vec<([u8; 32], Vec<u8>, PrivateTransfer)> = self
-            .pending
-            .iter()
-            .map(|p| (p.transfer_digest, p.wire_bytes.clone(), p.pt.clone()))
-            .collect();
+        let pending_backup = self.pending.clone();
 
         self.sponsor_pot_sats -= fee_sats;
         let tx_count = self.pending.len();
@@ -979,14 +1225,7 @@ impl ZeroFeeSequencer {
                     }
                 }
             }
-            self.pending = pending_backup
-                .into_iter()
-                .map(|(transfer_digest, wire_bytes, pt)| PendingZeroFeeTx {
-                    transfer_digest,
-                    wire_bytes,
-                    pt,
-                })
-                .collect();
+            self.pending = pending_backup;
             return Err(format!(
                 "failed to persist settlement before returning settled batch (rolled back): {}",
                 e.message
@@ -1096,7 +1335,7 @@ impl ZeroFeeSequencer {
         let settled_receipt_digests = ordered(&self.settled_receipt_order, &|| {
             self.receipts
                 .iter()
-                .filter(|(_, r)| matches!(r.status, ReceiptStatus::SettledOnBitcoin { .. }))
+                .filter(|(_, r)| !matches!(r.status, ReceiptStatus::SequencedOffChain))
                 .map(|(d, _)| *d)
                 .collect()
         })
@@ -1129,6 +1368,10 @@ impl ZeroFeeSequencer {
                     buf.extend_from_slice(&alen.to_le_bytes());
                     buf.extend_from_slice(anchor_txid_hex.as_bytes());
                     buf.extend_from_slice(l1_anchor_commitment);
+                }
+                ReceiptStatus::EvictedL1Conflict { l1_block_height } => {
+                    buf.push(2u8);
+                    buf.extend_from_slice(&l1_block_height.to_le_bytes());
                 }
             }
             match &rec.inclusion_proof {
@@ -1248,6 +1491,39 @@ impl ZeroFeeSequencer {
             buf.extend_from_slice(anchor.anchor_txid_hex.as_bytes());
         }
 
+        // v5: L1 nullifier sync state (`last_l1_sync_height`, `l1_conflict_count`,
+        // strictly sorted `l1_spent_nullifiers`, and `conflicted_transfer_digests`).
+        if self.l1_sync.tracked_nullifier_count() > MAX_L1_TRACKED_NULLIFIERS {
+            return Err(PersistError::pre_commit(
+                "L1 tracked nullifiers exceed cap".to_string(),
+            ));
+        }
+        if self.l1_sync.conflicted_transfer_digests().len() > MAX_CONFLICTED_TRANSFER_DIGESTS {
+            return Err(PersistError::pre_commit(
+                "conflicted transfer digests exceed cap".to_string(),
+            ));
+        }
+        buf.extend_from_slice(&self.l1_sync.last_l1_sync_height().to_le_bytes());
+        buf.extend_from_slice(&self.l1_sync.l1_conflict_count().to_le_bytes());
+        let l1_nf_count = u32::try_from(self.l1_sync.tracked_nullifier_count())
+            .map_err(|_| "L1 tracked nullifiers exceed u32::MAX".to_string())?;
+        buf.extend_from_slice(&l1_nf_count.to_le_bytes());
+        for nf in self.l1_sync.l1_spent_nullifiers() {
+            if *nf == [0u8; 32] {
+                return Err(PersistError::pre_commit(
+                    "cannot persist all-zero L1 nullifier".to_string(),
+                ));
+            }
+            buf.extend_from_slice(nf);
+        }
+        let l1_conflict_digests = self.l1_sync.conflicted_transfer_digests();
+        let l1_cd_count = u32::try_from(l1_conflict_digests.len())
+            .map_err(|_| "conflicted transfer digests exceed u32::MAX".to_string())?;
+        buf.extend_from_slice(&l1_cd_count.to_le_bytes());
+        for digest in l1_conflict_digests {
+            buf.extend_from_slice(digest);
+        }
+
         let checksum = sha256(&buf);
         buf.extend_from_slice(&checksum);
 
@@ -1358,6 +1634,7 @@ impl ZeroFeeSequencer {
         }
         let version = take(body, &mut pos, 1)?[0];
         if version != SNAPSHOT_VERSION
+            && version != SNAPSHOT_VERSION_V4
             && version != SNAPSHOT_VERSION_V3
             && version != SNAPSHOT_VERSION_V2
         {
@@ -1429,12 +1706,18 @@ impl ZeroFeeSequencer {
                 transfer_digest,
                 wire_bytes: wbytes.to_vec(),
                 pt,
+                funding_deposit_id: None,
+                pool_checkpoint_before: 0,
             });
             seq.escape_carriers.insert(transfer_digest, wbytes.to_vec());
             seq.receipts.insert(transfer_digest, receipt);
         }
+        if !seq.pending.is_empty() {
+            let wal_snapshot = seq.pool.snapshot();
+            locate_pending_wal_checkpoints(&wal_snapshot, &mut seq.pending)?;
+        }
 
-        if version == SNAPSHOT_VERSION || version == SNAPSHOT_VERSION_V3 {
+        if version >= SNAPSHOT_VERSION_V3 {
             // v3+ settled receipts.
             let sr_count =
                 u32::from_le_bytes(take(body, &mut pos, 4)?.try_into().unwrap()) as usize;
@@ -1476,6 +1759,11 @@ impl ZeroFeeSequencer {
                             anchor_txid_hex,
                             l1_anchor_commitment: commitment,
                         }
+                    }
+                    2 if version >= SNAPSHOT_VERSION => {
+                        let l1_block_height =
+                            u64::from_le_bytes(take(body, &mut pos, 8)?.try_into().unwrap());
+                        ReceiptStatus::EvictedL1Conflict { l1_block_height }
                     }
                     _ => return Err("invalid receipt status tag in snapshot".into()),
                 };
@@ -1574,7 +1862,7 @@ impl ZeroFeeSequencer {
         // against receipts/next_batch_id before being installed, so a
         // corrupt entry never yields a partially restored sequencer.
         let mut restored_batches: BTreeMap<u64, SettledBatch> = BTreeMap::new();
-        if version == SNAPSHOT_VERSION {
+        if version >= SNAPSHOT_VERSION_V4 {
             let sb_count =
                 u32::from_le_bytes(take(body, &mut pos, 4)?.try_into().unwrap()) as usize;
             if sb_count > MAX_SETTLED_BATCH_HISTORY {
@@ -1756,10 +2044,70 @@ impl ZeroFeeSequencer {
             }
         }
 
+        // v5 L1 nullifier sync state (v2..v4 snapshots load cleanly with empty tracker).
+        let restored_l1_sync = if version >= SNAPSHOT_VERSION {
+            let last_l1_sync_height =
+                u64::from_le_bytes(take(body, &mut pos, 8)?.try_into().unwrap());
+            let l1_conflict_count =
+                u64::from_le_bytes(take(body, &mut pos, 8)?.try_into().unwrap());
+            let nf_count =
+                u32::from_le_bytes(take(body, &mut pos, 4)?.try_into().unwrap()) as usize;
+            if nf_count > MAX_L1_TRACKED_NULLIFIERS {
+                return Err("snapshot L1 nullifiers exceed cap".into());
+            }
+            let mut l1_spent_nullifiers: BTreeSet<[u8; 32]> = BTreeSet::new();
+            let mut prev_nf: Option<[u8; 32]> = None;
+            for _ in 0..nf_count {
+                let nf: [u8; 32] = take(body, &mut pos, 32)?.try_into().unwrap();
+                if nf == [0u8; 32] {
+                    return Err("snapshot contains all-zero L1 nullifier".into());
+                }
+                if prev_nf.is_some_and(|p| nf <= p) {
+                    return Err("snapshot L1 nullifiers not strictly sorted/unique".into());
+                }
+                prev_nf = Some(nf);
+                l1_spent_nullifiers.insert(nf);
+            }
+            let cd_count =
+                u32::from_le_bytes(take(body, &mut pos, 4)?.try_into().unwrap()) as usize;
+            if cd_count > MAX_CONFLICTED_TRANSFER_DIGESTS {
+                return Err("snapshot conflicted transfer digests exceed cap".into());
+            }
+            let mut conflicted_transfer_digests: Vec<[u8; 32]> = Vec::with_capacity(cd_count);
+            let mut seen_cd: BTreeSet<[u8; 32]> = BTreeSet::new();
+            for _ in 0..cd_count {
+                let d: [u8; 32] = take(body, &mut pos, 32)?.try_into().unwrap();
+                if !seen_cd.insert(d) {
+                    return Err("duplicate conflicted transfer digest in snapshot".into());
+                }
+                conflicted_transfer_digests.push(d);
+            }
+            let tracker = L1NullifierTracker::from_persisted(
+                last_l1_sync_height,
+                l1_conflict_count,
+                l1_spent_nullifiers,
+                conflicted_transfer_digests,
+            )?;
+            for p in &seq.pending {
+                if tracker.is_spent_on_l1(&p.pt.statement.nullifiers[0])
+                    || tracker.is_spent_on_l1(&p.pt.statement.nullifiers[1])
+                {
+                    return Err(
+                        "snapshot pending transfer conflicts with persisted L1-spent nullifier"
+                            .into(),
+                    );
+                }
+            }
+            tracker
+        } else {
+            L1NullifierTracker::new()
+        };
+
         if pos != body.len() {
             return Err("trailing bytes in snapshot".into());
         }
         seq.settled_batches = restored_batches;
+        seq.l1_sync = restored_l1_sync;
         seq.state_path = Some(path.to_path_buf());
         Ok(seq)
     }
@@ -1817,6 +2165,61 @@ impl ZeroFeeSequencer {
         seq.state_path = Some(path.to_path_buf());
         Ok(seq)
     }
+}
+
+/// Reconstruct each restored pending transfer's pre-apply `Pool` WAL checkpoint
+/// and optional Shield `funding_deposit_id` by scanning the canonical WAL.
+fn locate_pending_wal_checkpoints(
+    wal_bytes: &[u8],
+    pending: &mut [PendingZeroFeeTx],
+) -> Result<(), String> {
+    let mut offset = 0usize;
+    let mut prev_peg_in: Option<(usize, [u8; 36])> = None;
+    let mut found = vec![false; pending.len()];
+
+    while offset < wal_bytes.len() {
+        let (record, used) = WalRecord::decode(&wal_bytes[offset..])
+            .map_err(|e| format!("failed to scan Pool WAL for pending checkpoints: {e:?}"))?;
+        if used == 0 {
+            return Err("failed to scan Pool WAL: zero-length record".into());
+        }
+        match record {
+            WalRecord::PegInCredited { deposit_id, .. } => {
+                prev_peg_in = Some((offset, deposit_id));
+            }
+            WalRecord::PrivateTransferApplied {
+                mode, nullifiers, ..
+            } => {
+                for (i, p) in pending.iter_mut().enumerate() {
+                    if !found[i] && p.pt.statement.nullifiers == nullifiers {
+                        if mode == PrivateDeltaMode::Shield {
+                            if let Some((peg_offset, dep_id)) = prev_peg_in {
+                                p.pool_checkpoint_before = peg_offset as u64;
+                                p.funding_deposit_id = Some(dep_id);
+                            } else {
+                                p.pool_checkpoint_before = offset as u64;
+                            }
+                        } else {
+                            p.pool_checkpoint_before = offset as u64;
+                            p.funding_deposit_id = None;
+                        }
+                        found[i] = true;
+                        break;
+                    }
+                }
+                prev_peg_in = None;
+            }
+            _ => {
+                prev_peg_in = None;
+            }
+        }
+        offset += used;
+    }
+
+    if found.iter().any(|&ok| !ok) {
+        return Err("snapshot pending transfer missing from Pool WAL".into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2407,10 +2810,12 @@ mod tests {
         (path, orig, settled, digest)
     }
 
+    const EMPTY_L1_SYNC_SECTION_LEN: usize = 8 + 8 + 4 + 4;
+
     #[test]
     fn malformed_settled_batch_entries_are_refused_on_load() {
         let (path, orig, settled, _digest) = settled_snapshot("malformed_settled");
-        assert_eq!(orig[4], SNAPSHOT_VERSION, "new snapshots must be v4");
+        assert_eq!(orig[4], SNAPSHOT_VERSION, "new snapshots must be v5");
 
         // Tampered anchor txid (valid checksum): txid recomputation and
         // receipt consistency must fail closed with no partial state.
@@ -2443,7 +2848,7 @@ mod tests {
         // Settled-batch count above the retention cap must fail closed.
         let section_len = settled_section_len(&settled);
         rewrite_snapshot(&path, &orig, |body| {
-            let count_at = body.len() - section_len;
+            let count_at = body.len() - EMPTY_L1_SYNC_SECTION_LEN - section_len;
             body[count_at..count_at + 4]
                 .copy_from_slice(&((MAX_SETTLED_BATCH_HISTORY as u32 + 1).to_le_bytes()));
         });
@@ -2456,12 +2861,25 @@ mod tests {
     }
 
     #[test]
-    fn v3_snapshot_loads_without_inventing_settled_anchor() {
-        let (path, orig, settled, digest) = settled_snapshot("v3_compat");
+    fn v3_and_v4_snapshots_load_cleanly_with_empty_l1_sync() {
+        let (path, orig, settled, digest) = settled_snapshot("v3_v4_compat");
         let section_len = settled_section_len(&settled);
-        // Downgrade to v3 by dropping the v4 settled-batches section.
+
+        // Downgrade to v4 by dropping only the v5 L1-sync section.
         rewrite_snapshot(&path, &orig, |body| {
-            body.truncate(body.len() - section_len);
+            body.truncate(body.len() - EMPTY_L1_SYNC_SECTION_LEN);
+            body[4] = SNAPSHOT_VERSION_V4;
+        });
+        let reloaded_v4 = ZeroFeeSequencer::load_snapshot(&path, test_cfg())
+            .expect("v4 snapshots must still load");
+        assert!(reloaded_v4.settled_batch(1).is_some());
+        assert_eq!(reloaded_v4.status().l1_synced_height, 0);
+        assert_eq!(reloaded_v4.status().l1_nullifiers_tracked, 0);
+        assert_eq!(reloaded_v4.status().l1_conflict_count, 0);
+
+        // Downgrade to v3 by dropping both v4 settled-batches and v5 L1-sync sections.
+        rewrite_snapshot(&path, &orig, |body| {
+            body.truncate(body.len() - EMPTY_L1_SYNC_SECTION_LEN - section_len);
             body[4] = SNAPSHOT_VERSION_V3;
         });
         let reloaded = ZeroFeeSequencer::load_snapshot(&path, test_cfg())
@@ -2475,6 +2893,7 @@ mod tests {
             "v3 never stored an anchor; none may be invented"
         );
         assert_eq!(reloaded.status().settled_batches, 0);
+        assert_eq!(reloaded.status().l1_synced_height, 0);
         let _ = std::fs::remove_file(&path);
     }
 }

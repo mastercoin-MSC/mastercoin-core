@@ -13,6 +13,7 @@ pub mod antispam;
 pub mod clearing;
 pub mod envelope;
 pub mod inner_relay;
+pub mod l1_sync;
 pub mod sequencer;
 pub mod server;
 
@@ -39,6 +40,11 @@ pub use inner_relay::{
     InnerProofRelay, InnerRelayError, DEFAULT_RELAY_MAX_SUBMITS_PER_WINDOW,
     DEFAULT_RELAY_RATE_WINDOW_SECS, MAX_RELAY_QUEUE_BYTES, MAX_RELAY_QUEUE_ITEMS,
     MAX_RELAY_SEEN_DIGESTS,
+};
+pub use l1_sync::{
+    extract_nullifiers_from_l1_wal, L1NullifierIngestionReport, L1NullifierTracker,
+    MAX_CONFLICTED_TRANSFER_DIGESTS, MAX_L1_INGEST_BATCH, MAX_L1_TRACKED_NULLIFIERS,
+    MAX_L1_WAL_SNAPSHOT_BYTES,
 };
 pub use sequencer::{
     snapshot_tmp_path, verify_zero_fee_submission_offlock, ApprovedL1Deposit, BatcherConfig,
