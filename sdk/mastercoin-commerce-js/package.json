@@ -1,0 +1,35 @@
+{
+  "name": "@mastercoin/commerce-sdk",
+  "version": "0.1.0",
+  "description": "Zero-dependency Browser and Node.js ESM SDK for Mastercoin Commerce payment links, federated catalogs, multi-indexer discovery, and RFC 9162 selective-disclosure receipts.",
+  "type": "module",
+  "main": "./src/index.mjs",
+  "exports": {
+    ".": "./src/index.mjs",
+    "./payment-link": "./src/payment_link.mjs",
+    "./catalog": "./src/catalog.mjs",
+    "./discovery": "./src/discovery.mjs",
+    "./receipt": "./src/receipt.mjs"
+  },
+  "files": [
+    "src/",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test test/commerce_sdk.test.mjs"
+  },
+  "keywords": [
+    "mastercoin",
+    "omni",
+    "bitcoin",
+    "commerce",
+    "merkle",
+    "rfc9162",
+    "payment-link",
+    "federated-discovery"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}

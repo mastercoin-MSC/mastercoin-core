@@ -66,7 +66,7 @@ test("no commit counts appear anywhere on contributors.html", () => {
 
 test("museum sections and required honor entries are present, and voantony is not featured", () => {
   const ids = [...html.matchAll(/<section id="([^"]+)"/g)].map((m) => m[1]);
-  assert.deepEqual(ids, ["about", "quantum", "revival", "community", "omni", "everyone", "archive"]);
+  assert.deepEqual(ids, ["about", "quantum", "revival", "recorded-awards", "community", "omni", "everyone", "archive"]);
 
   const quantum = section("quantum");
   assert.match(quantum, /<article class="placard feature" id="david-johnston">/);
@@ -78,9 +78,9 @@ test("museum sections and required honor entries are present, and voantony is no
 
   const revival = section("revival");
   assert.match(revival, /hypothesis-next/);
-  assert.match(revival, /Early contributor to the Mastercoin revival and its most prolific bug-hunter/);
+  assert.match(revival, /Early contributor to the Mastercoin revival/);
   assert.match(revival, /first revival contributor/);
-  assert.match(revival, /David Johnston \(Bernardo\)/);
+  assert.match(revival, /Bernardo Johnston/);
 
   const community = section("community");
   for (const name of [
@@ -222,4 +222,25 @@ test("homepage contribute section explains how to contribute", () => {
   assert.equal(contributorLinks[0][1], "contributors.html");
   assert.equal(contributorLinks[0][2], "View Hall of Contributors");
   assert.doesNotMatch(contribute, /981,797|\/pull\/263/);
+});
+
+test("contributors distinguish David and Bernardo Johnston and omit unidentified or shared project accounts", () => {
+  const quantum = section("quantum");
+  assert.match(quantum, /<article class="placard feature" id="bernardo-johnston">/);
+  assert.match(quantum, /Bernardo Johnston/);
+  assert.doesNotMatch(html, /David Johnston \(Bernardo\)|Unnamed git author|github\.com\/mastercoin-security/);
+});
+
+test("recorded award links to the original signed record and pending timestamp", async () => {
+  const { createHash } = await import("node:crypto");
+  const awards = section("recorded-awards");
+  const dir = "contributors/awards/2027-001-alexis/";
+  for (const name of ["alexis-award-record.json", "alexis-award-record.json.asc", "alexis-award-record.json.ots"]) {
+    assert.ok(awards.includes('href="' + dir + name + '"'), name);
+    assert.ok(fs.existsSync(path.join(PUBLIC_DIR, dir, name)), name);
+  }
+  const record = fs.readFileSync(path.join(PUBLIC_DIR, dir, "alexis-award-record.json"));
+  assert.equal(createHash("sha256").update(record).digest("hex"), "7b715cca14127aabc232ac35fdf6ca57dd020a9d708a816c2af094677e47d4a9");
+  assert.match(awards, /Promised/);
+  assert.match(awards, /timestamped, Bitcoin confirmation pending/);
 });

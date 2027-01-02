@@ -365,4 +365,3 @@ a real recorded BTC response is **NOT DONE**, and a live BTC read is
 - MCPR1 carries the attestation digest, not the report hash:
   verification needs the off-chain attestation.
 - Experimental, not audited.
-

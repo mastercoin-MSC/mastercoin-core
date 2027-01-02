@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en" data-theme="mastercoin">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="referrer" content="no-referrer" />
+<title>Mastercoin Home Services Demo — Installation Flow</title>
+<link rel="stylesheet" href="./theme.css" />
+</head>
+<body>
+<main>
+  <h1>Mastercoin Home Services Demo</h1>
+  <p class="banner">Experimental — Signet only — not audited — no real funds. Never enter seed words or private keys. Broadcasting is disabled unless the operator started the server with Signet RPC options.</p>
+  <p class="muted"><a href="./index.html">Document vault</a> · This page is the clickable installation flow served by the local demo server.</p>
+
+  <section class="card">
+    <h2>1. Create an installation record</h2>
+    <label>Property reference <input type="text" id="prop-ref" placeholder="e.g. UNIT-42-ELM-ST" /></label>
+    <label>Record document (file) <input type="file" id="record-file" /></label>
+    <label>…or record text <input type="text" id="record-text" placeholder="Installation notes" /></label>
+    <button class="btn primary" id="btn-create" type="button">Create installation</button>
+    <pre class="mono" id="out-create">No installation yet.</pre>
+  </section>
+
+  <section class="card">
+    <h2>2. Issue a warranty</h2>
+    <label>Warranty ID <input type="text" id="w-id" placeholder="e.g. W1" /></label>
+    <label>Category <input type="text" id="w-cat" placeholder="e.g. hvac" /></label>
+    <label>Terms document (file) <input type="file" id="terms-file" /></label>
+    <label>…or terms text <input type="text" id="terms-text" placeholder="Coverage terms" /></label>
+    <label><input type="checkbox" id="w-transferable" checked /> Transferable warranty</label>
+    <button class="btn primary" id="btn-warranty" type="button">Issue warranty</button>
+    <pre class="mono" id="out-warranty">No warranty yet.</pre>
+  </section>
+
+  <section class="card">
+    <h2>3. Transfer to a new owner</h2>
+    <p class="muted">Transferable warranties stay active; non-transferable ones become void. A fresh demo owner key is generated locally by the server.</p>
+    <button class="btn primary" id="btn-transfer" type="button">Transfer record + warranties</button>
+    <pre class="mono" id="out-transfer">Not transferred yet.</pre>
+  </section>
+
+  <section class="card">
+    <h2>4. Verify</h2>
+    <button class="btn primary" id="btn-verify" type="button">Verify (CLI export + verify)</button>
+    <p id="out-verify" class="outcome" role="status">Not verified yet.</p>
+  </section>
+
+  <section class="card">
+    <h2>Anchoring (Signet)</h2>
+    <p id="anchor-state" class="outcome">not anchored</p>
+    <p class="muted" id="anchor-covers"></p>
+    <pre class="mono" id="out-anchor">No anchor payload yet.</pre>
+    <button class="btn primary" id="btn-anchor-broadcast" type="button">Anchor to Signet</button>
+    <button class="btn" id="btn-anchor-status" type="button">Refresh anchor status</button>
+    <p id="out-anchor-broadcast" class="outcome" role="status"></p>
+    <label>Confirmed Signet txid <input type="text" id="anchor-txid" placeholder="64 hex txid" /></label>
+    <button class="btn" id="btn-anchor" type="button">Check Signet txid</button>
+    <p id="out-anchor-check" class="outcome" role="status"></p>
+  </section>
+
+  <section class="card">
+    <h2>Current state</h2>
+    <pre class="mono" id="out-state">Loading…</pre>
+  </section>
+</main>
+<script src="./installation.js"></script>
+</body>
+</html>

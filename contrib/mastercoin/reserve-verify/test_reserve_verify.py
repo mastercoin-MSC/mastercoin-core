@@ -502,6 +502,84 @@ class TestReserveVerify(unittest.TestCase):
         with self.assertRaises(rv.VerifyError): rv.load_json_strict(p)
         r = subprocess.run([sys.executable, TOOL, "verify", "--snapshot", p], capture_output=True, text=True)
         self.assertNotEqual(r.returncode, 0); self.assertNotIn("Traceback", r.stderr)
+    # ---- Grok Build FAIL on PR #1133 (2026-12-31): three findings ----
+    def test_neg_published_comparison_not_read_chain_provenance(self):
+        # (1) NOT READ Omni total must not be copied as chain provenance.
+        pub = {"source_url": "https://app.tether.to/transparency.json", "retrieved_at": "2026-12-31T00:00:00Z",
+               "values": {"ethereum": {"total_supply_base_units": "1"}, "omni": {"total_supply_base_units": "123"}}, "explanations": {}}
+        diffs = rv.compare_published(self.snap["leaves"], pub)
+        by_chain = {d["chain"]["value"]: d for d in diffs}
+        self.assertEqual(by_chain["omni"]["chain_total_supply_base_units"], {"value": None, "source": "input"})
+        self.assertEqual(by_chain["omni"]["label"]["value"], "not-comparable")
+        self.assertEqual(by_chain["ethereum"]["chain_total_supply_base_units"]["source"], "chain")
+        # Truthful NOT READ comparison verifies; claiming chain provenance does not.
+        snap = copy.deepcopy(self.snap); snap["published_comparison"] = diffs
+        self.assertTrue(rv.verify_snapshot(snap, self._raws()))
+        bad = copy.deepcopy(snap)
+        for e in bad["published_comparison"]:
+            if e["chain"]["value"] == "omni":
+                e["chain_total_supply_base_units"]["source"] = "chain"
+        with self.assertRaises(rv.VerifyError):
+            rv.verify_snapshot(bad, self._raws())
+
+    def test_neg_bool_and_ambiguous_block_heights(self):
+        # (2) bool (and float/str) heights must not coerce to 1 / a height.
+        omni_base = {"property": {"result": {"propertyid": 31, "divisible": True, "totaltokens": "1.0"}},
+                     "blockcount": {"result": 100}, "blockhash": {"result": "ab" * 32},
+                     "blockcount_after": {"result": 100}, "blockhash_after": {"result": "ab" * 32}}
+        for bad in (True, False, 100.0, "100", None):
+            for field_name in ("blockcount", "blockcount_after"):
+                raw = copy.deepcopy(omni_base); raw[field_name]["result"] = bad
+                with self.subTest(chain="omni", field=field_name, bad=bad), self.assertRaises(rv.VerifyError):
+                    rv.parse_omni_raw(raw)
+        for bad in (True, False, 89340419.0, "89340419", None):
+            for field_name in ("block", "block_after"):
+                raw = copy.deepcopy(rv.load_json_strict(os.path.join(FIXTURES, "tron_raw.json")))
+                raw[field_name]["block_header"]["raw_data"]["number"] = bad
+                with self.subTest(chain="tron", field=field_name, bad=bad), self.assertRaises(rv.VerifyError):
+                    rv.parse_tron_raw(raw)
+
+    def test_valid_block_heights_positive(self):
+        omni = {"property": {"result": {"propertyid": 31, "divisible": True, "totaltokens": "1.0"}},
+                "blockcount": {"result": 100}, "blockhash": {"result": "ab" * 32},
+                "blockcount_after": {"result": 100}, "blockhash_after": {"result": "ab" * 32}}
+        self.assertEqual(rv.parse_omni_raw(omni)["block_height"], 100)
+        tron = rv.load_json_strict(os.path.join(FIXTURES, "tron_raw.json"))
+        self.assertEqual(rv.parse_tron_raw(tron)["block_height"], 89340419)
+
+    def test_neg_expired_attestation(self):
+        # (3) Expired / missing / malformed expiry fails closed on every path.
+        snap_bytes = rv.canonical_bytes(self.snap)
+        expired = rv.make_attestation(snap_bytes, 12345, 67890, epoch=1, timestamp_unix=1600000000, expiry_unix=1600003600)
+        anchor = bytes.fromhex(expired["mcpr1_anchor_hex"])
+        script = bytes.fromhex(expired["mcpr1_class_c_script_hex"])
+        with self.assertRaises(rv.VerifyError):
+            rv.verify_attestation(expired, snap_bytes, now_unix=1600003601)
+        with self.assertRaises(rv.VerifyError):
+            rv.verify_snapshot(self.snap, self._raws(), expired, anchor, None, now_unix=1600003601)
+        with self.assertRaises(rv.VerifyError):
+            rv.verify_snapshot(self.snap, self._raws(), None, anchor, None, now_unix=1600003601)
+        with self.assertRaises(rv.VerifyError):
+            rv.verify_snapshot(self.snap, self._raws(), None, None, script, now_unix=1600003601)
+        with self.assertRaises(rv.VerifyError):
+            rv.decode_mcpr1(anchor, now_unix=1600003601)
+        for bad_expiry in (0, True, "1600003600", 1600003600.0, None):
+            att = copy.deepcopy(expired); att["expiry_unix"] = bad_expiry
+            with self.subTest(bad_expiry=bad_expiry), self.assertRaises(rv.VerifyError):
+                rv.verify_attestation(att, snap_bytes, now_unix=1600000001)
+            with self.subTest(bad_expiry=bad_expiry, path="snapshot"), self.assertRaises(rv.VerifyError):
+                rv.verify_snapshot(self.snap, self._raws(), att, None, None, now_unix=1600000001)
+        att = copy.deepcopy(expired); del att["expiry_unix"]
+        with self.assertRaises(rv.VerifyError):
+            rv.verify_attestation(att, snap_bytes, now_unix=1600000001)
+
+    def test_unexpired_attestation_verifies(self):
+        snap_bytes = rv.canonical_bytes(self.snap)
+        att = rv.make_attestation(snap_bytes, 12345, 67890, epoch=1, timestamp_unix=1600000000, expiry_unix=1600003600)
+        self.assertTrue(rv.verify_attestation(att, snap_bytes, now_unix=1600000001))
+        self.assertTrue(rv.verify_snapshot(self.snap, self._raws(), att, bytes.fromhex(att["mcpr1_anchor_hex"]), None, now_unix=1600000001))
+        self.assertEqual(rv.decode_mcpr1(bytes.fromhex(att["mcpr1_anchor_hex"]), now_unix=1600000001)["expiry_unix"], 1600003600)
+
     def test_mcpr1_rejects_undercollateralized_and_same_keys(self):
         with self.assertRaises(rv.VerifyError):
             rv.validate_claim({**{k: self.att[k] for k in

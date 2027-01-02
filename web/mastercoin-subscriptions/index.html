@@ -1,0 +1,320 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; base-uri 'none'">
+  <title>Mastercoin Recurring Subscriptions &amp; Creator Patronage</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <span class="brand-badge">MSC · 0% PROTOCOL FEE</span>
+        <h1>Mastercoin Subscriptions &amp; Patronage</h1>
+        <p class="subtitle">Non-custodial recurring mandates with hard BigInt spend caps, pro-rata conservation, and 1-click irrevocable revocation.</p>
+      </div>
+      <nav class="mode-switch" aria-label="Workspace mode">
+        <button type="button" id="tab-creator" class="tab-btn active" aria-pressed="true">Creator Studio</button>
+        <button type="button" id="tab-subscriber" class="tab-btn" aria-pressed="false">Subscriber Vault</button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <div id="status-banner" class="banner hidden" role="status" aria-live="polite"></div>
+
+    <!-- =================================================================== -->
+    <!-- CREATOR / MERCHANT STUDIO                                           -->
+    <!-- =================================================================== -->
+    <section id="panel-creator" class="workspace-panel" aria-label="Creator Studio">
+      <div class="kpi-grid" aria-label="Creator MRR Summary">
+        <article class="kpi-card">
+          <span class="kpi-label">Active Mandates</span>
+          <strong id="kpi-active" class="kpi-value">0</strong>
+          <span id="kpi-breakdown" class="kpi-sub">0 paused · 0 revoked</span>
+        </article>
+        <article class="kpi-card">
+          <span class="kpi-label">Normalized 30d MRR</span>
+          <strong id="kpi-mrr" class="kpi-value">0.00000000</strong>
+          <span class="kpi-sub">Exact BigInt atomic units</span>
+        </article>
+        <article class="kpi-card">
+          <span class="kpi-label">Annualized ARR</span>
+          <strong id="kpi-arr" class="kpi-value">0.00000000</strong>
+          <span class="kpi-sub">365-day projection</span>
+        </article>
+        <article class="kpi-card accent">
+          <span class="kpi-label">Protocol Fee</span>
+          <strong id="kpi-fee" class="kpi-value">0%</strong>
+          <span id="kpi-collected" class="kpi-sub">0.00000000 collected</span>
+        </article>
+      </div>
+
+      <div class="two-col">
+        <section class="card" aria-labelledby="plan-builder-title">
+          <div class="card-header">
+            <h2 id="plan-builder-title">Create Subscription Plan</h2>
+            <span class="pill-tag">v1 · Zero Custody</span>
+          </div>
+          <form id="plan-form" class="form-grid" novalidate>
+            <label class="field">
+              <span>Plan ID</span>
+              <input id="plan-id" type="text" maxlength="64" value="pro-patron-monthly" required>
+            </label>
+            <label class="field">
+              <span>Creator / Merchant Label</span>
+              <input id="plan-label" type="text" maxlength="80" value="Sapphire Research Collective" required>
+            </label>
+            <label class="field">
+              <span>Tier Name</span>
+              <input id="plan-tier" type="text" maxlength="80" value="Patron Pro">
+            </label>
+            <label class="field">
+              <span>Network</span>
+              <select id="plan-network">
+                <option value="mainnet">Mainnet (Omni Class C / msc1)</option>
+                <option value="signet">Signet (smsc1)</option>
+                <option value="testnet">Testnet (tmsc1)</option>
+                <option value="regtest">Regtest (rmsc1)</option>
+              </select>
+            </label>
+            <label class="field full">
+              <span>Creator Receive Address</span>
+              <input id="plan-address" type="text" maxlength="128" value="1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa" required>
+            </label>
+            <label class="field">
+              <span>Omni Property ID</span>
+              <input id="plan-prop" type="text" inputmode="numeric" value="31" required>
+            </label>
+            <label class="field">
+              <span>Per-Cycle Amount (atomic)</span>
+              <input id="plan-amount" type="text" inputmode="numeric" value="2500000000" required>
+            </label>
+            <label class="field">
+              <span>Interval Mode</span>
+              <select id="plan-interval-mode">
+                <option value="days">Days</option>
+                <option value="blocks">Blocks (600s/blk)</option>
+                <option value="seconds">Seconds</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Interval Value</span>
+              <input id="plan-interval-value" type="text" inputmode="numeric" value="30" required>
+            </label>
+            <label class="field">
+              <span>Max Renewals (1..4096)</span>
+              <input id="plan-max-renewals" type="text" inputmode="numeric" value="12" required>
+            </label>
+            <label class="field">
+              <span>Grace Window (seconds)</span>
+              <input id="plan-grace" type="text" inputmode="numeric" value="259200" required>
+            </label>
+            <label class="field">
+              <span>Cancellation Policy</span>
+              <select id="plan-cancel-policy">
+                <option value="pro_rata">Pro-Rata Refund (Exact BigInt)</option>
+                <option value="end_of_cycle">End of Cycle</option>
+                <option value="immediate_no_refund">Immediate (No Refund)</option>
+              </select>
+            </label>
+            <label class="field checkbox-field">
+              <input id="plan-auto" type="checkbox" checked>
+              <span>Auto-approve charges under cap</span>
+            </label>
+            <div class="form-actions full">
+              <button type="submit" class="btn-primary">Create Plan &amp; Draft URI</button>
+            </div>
+          </form>
+        </section>
+
+        <section class="card" aria-labelledby="plans-list-title">
+          <div class="card-header">
+            <h2 id="plans-list-title">Published Plans &amp; Draft Links</h2>
+            <span id="plan-count" class="pill-tag">0 plans</span>
+          </div>
+          <div id="plans-list" class="stack-list"></div>
+        </section>
+      </div>
+
+      <section class="card" aria-labelledby="creator-mandates-title">
+        <div class="card-header">
+          <h2 id="creator-mandates-title">Tracked Mandates Ledger</h2>
+          <div class="header-actions">
+            <button type="button" id="btn-export-csv" class="btn-secondary">Export Safe CSV</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Mandate</th>
+                <th>Plan</th>
+                <th>Status</th>
+                <th>Per-Cycle Cap</th>
+                <th>Paid / Lifetime Cap</th>
+                <th>Cycles</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody id="creator-mandates-tbody"></tbody>
+          </table>
+        </div>
+        <pre id="csv-preview" class="code-box hidden" aria-label="CSV export preview"></pre>
+      </section>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- SUBSCRIBER MANDATE VAULT                                            -->
+    <!-- =================================================================== -->
+    <section id="panel-subscriber" class="workspace-panel hidden" aria-label="Subscriber Vault">
+      <div class="two-col">
+        <section class="card" aria-labelledby="uri-import-title">
+          <div class="card-header">
+            <h2 id="uri-import-title">Inspect &amp; Subscribe via Draft URI</h2>
+            <span class="pill-tag">mastercoin-draft://pay?</span>
+          </div>
+          <form id="uri-form" class="form-grid" novalidate>
+            <label class="field full">
+              <span>Canonical Mandate Draft URI</span>
+              <textarea id="uri-input" rows="3" placeholder="mastercoin-draft://pay?mode=subscription&amp;..."></textarea>
+            </label>
+            <label class="field full">
+              <span>Subscriber Refund / Change Address</span>
+              <input id="sub-address" type="text" maxlength="128" value="1BoatSLRHtKNngkdXEeobR76b53LETtpyT" required>
+            </label>
+            <div class="form-actions full">
+              <button type="button" id="btn-parse-uri" class="btn-secondary">Inspect URI</button>
+              <button type="submit" class="btn-primary">Approve &amp; Register Mandate</button>
+            </div>
+          </form>
+          <pre id="uri-inspect-out" class="code-box">Paste a mastercoin-draft://pay? URI or select a Creator plan to inspect.</pre>
+        </section>
+
+        <section class="card" aria-labelledby="vault-list-title">
+          <div class="card-header">
+            <h2 id="vault-list-title">Your Non-Custodial Mandates</h2>
+            <span id="vault-count" class="pill-tag">0 mandates</span>
+          </div>
+          <div id="vault-list" class="stack-list"></div>
+        </section>
+      </div>
+
+      <section id="mandate-inspector" class="card" aria-labelledby="inspector-title">
+        <div class="card-header">
+          <h2 id="inspector-title">Mandate Cap Inspector &amp; Simulator</h2>
+          <span id="inspector-status" class="pill-tag">No mandate selected</span>
+        </div>
+
+        <div id="inspector-empty" class="empty-state">
+          Select a mandate from your vault above to inspect spend caps, simulate renewals, compute pro-rata refunds, or execute 1-click irrevocable revocation.
+        </div>
+
+        <div id="inspector-body" class="hidden">
+          <div class="kpi-grid compact">
+            <article class="kpi-card">
+              <span class="kpi-label">Per-Period Cap</span>
+              <strong id="ins-per-period" class="kpi-value">0</strong>
+              <span id="ins-interval" class="kpi-sub">interval</span>
+            </article>
+            <article class="kpi-card">
+              <span class="kpi-label">Cumulative Paid</span>
+              <strong id="ins-paid" class="kpi-value">0</strong>
+              <span id="ins-util" class="kpi-sub">0% of cap</span>
+            </article>
+            <article class="kpi-card">
+              <span class="kpi-label">Remaining Lifetime Cap</span>
+              <strong id="ins-remaining" class="kpi-value">0</strong>
+              <span id="ins-cycles-left" class="kpi-sub">0 cycles left</span>
+            </article>
+            <article class="kpi-card accent">
+              <span class="kpi-label">Protocol Fee</span>
+              <strong class="kpi-value">0%</strong>
+              <span id="ins-policy" class="kpi-sub">pro_rata</span>
+            </article>
+          </div>
+
+          <div class="cap-meter-wrap">
+            <progress id="ins-cap-bar" class="cap-meter" max="10000" value="0"></progress>
+          </div>
+
+          <div class="two-col">
+            <div class="subcard">
+              <h3>Simulate Recurring Charge</h3>
+              <form id="charge-form" class="form-grid" novalidate>
+                <label class="field">
+                  <span>Period Index</span>
+                  <input id="sim-period" type="text" inputmode="numeric" value="0" required>
+                </label>
+                <label class="field">
+                  <span>Invoice Amount (atomic)</span>
+                  <input id="sim-amount" type="text" inputmode="numeric" required>
+                </label>
+                <label class="field">
+                  <span>Current UNIX Timestamp</span>
+                  <input id="sim-now" type="text" inputmode="numeric" required>
+                </label>
+                <label class="field checkbox-field">
+                  <input id="sim-tap" type="checkbox" checked>
+                  <span>Explicit user tap</span>
+                </label>
+                <div class="form-actions full">
+                  <button type="submit" class="btn-primary">Authorize Renewal</button>
+                  <button type="button" id="btn-pause-resume" class="btn-secondary">Pause Mandate</button>
+                </div>
+              </form>
+            </div>
+
+            <div class="subcard danger-zone">
+              <h3>Pro-Rata Cancel &amp; 1-Click Irrevocable Revoke</h3>
+              <form id="prorata-form" class="form-grid" novalidate>
+                <label class="field">
+                  <span>Cancel Timestamp (UNIX)</span>
+                  <input id="prorata-at" type="text" inputmode="numeric" required>
+                </label>
+                <label class="field">
+                  <span>Revocation Reason</span>
+                  <input id="revoke-reason" type="text" maxlength="80" value="subscriber_1click_revoke">
+                </label>
+                <div class="form-actions full">
+                  <button type="button" id="btn-calc-prorata" class="btn-secondary">Preview Pro-Rata Refund</button>
+                  <button type="button" id="btn-revoke-now" class="btn-danger">1-Click Irrevocable Revoke</button>
+                </div>
+              </form>
+              <pre id="prorata-out" class="code-box">Preview exact BigInt pro-rata conservation or revoke permanently.</pre>
+            </div>
+          </div>
+
+          <div class="subcard">
+            <h3>Renewal Schedule</h3>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Period</th>
+                    <th>Window Start</th>
+                    <th>Grace Deadline</th>
+                    <th>Max Charge</th>
+                    <th>Projected Cumulative</th>
+                    <th>State</th>
+                  </tr>
+                </thead>
+                <tbody id="schedule-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div id="receipt-box" class="subcard hidden">
+            <h3>Irrevocable Cancellation Receipt</h3>
+            <pre id="receipt-out" class="code-box"></pre>
+          </div>
+        </div>
+      </section>
+    </section>
+  </main>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

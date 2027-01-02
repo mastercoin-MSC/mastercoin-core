@@ -20,7 +20,7 @@ pub use action::{
     ACTION_RULE,
 };
 pub use arbiter::{
-    issue_profile, verify_arbiter_eligible, ArbiterRegistry, ArbiterRevocation,
+    issue_profile, verify_arbiter_eligible, ArbiterRegistry, ArbiterRevocation, ArbiterRevocationStatus,
     ArbiterSuretyProfile, BondClaim, BondClaimReason, EquivocationEvidence, SuretyAttestation,
     ARBITER_PROFILE_DOMAIN, ARBITER_REVOCATION_DOMAIN, BOND_CLAIM_DOMAIN, MAX_ARBITER_FEE_BPS,
     SURETY_ATTESTATION_DOMAIN,

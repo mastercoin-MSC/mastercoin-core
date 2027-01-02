@@ -224,6 +224,414 @@ pub struct LegalHold {
     pub placed_unix: u64,
 }
 
+/// Canonical `vault_event/v1` payload for a controller sale transfer.
+pub fn vault_transfer_payload(
+    vault_id: &str,
+    from_controller: &[u8; 33],
+    new_controller: &[u8; 33],
+    sale_price_atomic: u64,
+    sale_unix: u64,
+) -> Vec<u8> {
+    let mut body = Vec::new();
+    push_lp_str(&mut body, vault_id);
+    body.extend_from_slice(from_controller);
+    body.extend_from_slice(new_controller);
+    body.extend_from_slice(&sale_price_atomic.to_be_bytes());
+    body.extend_from_slice(&sale_unix.to_be_bytes());
+    body
+}
+
+pub fn verify_vault_transfer_sig(
+    from_controller: &[u8; 33],
+    vault_id: &str,
+    new_controller: &[u8; 33],
+    sale_price_atomic: u64,
+    sale_unix: u64,
+    sig: &[u8],
+) -> Result<[u8; 32], RecordContractError> {
+    verify_typed_sig(
+        from_controller,
+        "vault_event/v1",
+        &vault_transfer_payload(vault_id, from_controller, new_controller, sale_price_atomic, sale_unix),
+        sig,
+    )
+}
+
+/// Distinct DCAN witness profile for property title vault anchors.
+pub const TITLE_DCAN_PROFILE: &str = "mastercoin-title/v1";
+
+/// Canonical sorted hold-authority list (deduped, validated).
+pub fn canonical_hold_authorities(
+    authorities: &[[u8; 33]],
+) -> Result<Vec<[u8; 33]>, RecordContractError> {
+    if authorities.len() > MAX_RECOVERY_RECIPIENTS {
+        return Err(RecordContractError::InvalidInput(format!(
+            "hold_authorities exceeds {MAX_RECOVERY_RECIPIENTS}"
+        )));
+    }
+    let mut out: Vec<[u8; 33]> = Vec::with_capacity(authorities.len());
+    for pk in authorities {
+        validate_compressed_pubkey(pk)
+            .map_err(|e| RecordContractError::InvalidInput(format!("hold authority pubkey: {e}")))?;
+        if !out.contains(pk) {
+            out.push(*pk);
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// Single hold-reason rule shared by write and verify paths so any
+/// accepted write can always be exported and verified.
+pub fn validate_hold_reason(reason: &str) -> Result<(), RecordContractError> {
+    validate_nonempty_id("reason", reason)
+}
+
+/// Genesis payload committing vault id, genesis controller and the
+/// authorized hold authorities into the title hash chain.
+pub fn title_genesis_payload(
+    vault_id: &str,
+    genesis_controller: &[u8; 33],
+    hold_authorities: &[[u8; 33]],
+) -> Vec<u8> {
+    let mut body = Vec::new();
+    push_lp_str(&mut body, vault_id);
+    body.extend_from_slice(genesis_controller);
+    body.extend_from_slice(&(hold_authorities.len() as u32).to_be_bytes());
+    for pk in hold_authorities {
+        body.extend_from_slice(pk);
+    }
+    body
+}
+
+/// Length-prefixed `vault_legal_hold/v1` payload signed by a hold authority.
+pub fn vault_legal_hold_payload(
+    vault_id: &str,
+    hold_id: &str,
+    placed_by: &[u8; 33],
+    reason: &str,
+    placed_unix: u64,
+) -> Vec<u8> {
+    let mut body = Vec::new();
+    push_lp_str(&mut body, vault_id);
+    push_lp_str(&mut body, hold_id);
+    body.extend_from_slice(placed_by);
+    push_lp_str(&mut body, reason);
+    body.extend_from_slice(&placed_unix.to_be_bytes());
+    body
+}
+
+pub fn verify_vault_legal_hold_sig(
+    placed_by: &[u8; 33],
+    vault_id: &str,
+    hold_id: &str,
+    reason: &str,
+    placed_unix: u64,
+    sig: &[u8],
+) -> Result<[u8; 32], RecordContractError> {
+    verify_typed_sig(
+        placed_by,
+        "vault_legal_hold/v1",
+        &vault_legal_hold_payload(vault_id, hold_id, placed_by, reason, placed_unix),
+        sig,
+    )
+}
+
+pub fn sign_vault_legal_hold(
+    authority_sk: &SecretKey,
+    vault_id: &str,
+    hold_id: &str,
+    reason: &str,
+    placed_unix: u64,
+) -> ([u8; 32], Vec<u8>) {
+    let placed_by = authority_sk.compressed_pubkey();
+    sign_typed(
+        authority_sk,
+        "vault_legal_hold/v1",
+        &vault_legal_hold_payload(vault_id, hold_id, &placed_by, reason, placed_unix),
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TitleTransferRecord {
+    pub from_pubkey: [u8; 33],
+    pub to_pubkey: [u8; 33],
+    pub price: u64,
+    pub sale_unix: u64,
+    pub sig: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TitleLegalHoldRecord {
+    pub hold_id: String,
+    pub placed_by: [u8; 33],
+    pub reason: String,
+    pub placed_unix: u64,
+    pub sig: Vec<u8>,
+}
+
+/// Recompute the append-only title hash chain (genesis, transfers, holds).
+/// Event ids are positional so long hold ids cannot overflow the id cap.
+pub fn compute_title_chain_hashes(
+    property_ref: &str,
+    genesis_controller: &[u8; 33],
+    hold_authorities: &[[u8; 33]],
+    transfers: &[TitleTransferRecord],
+    legal_holds: &[TitleLegalHoldRecord],
+) -> Result<Vec<String>, RecordContractError> {
+    let authorities = canonical_hold_authorities(hold_authorities)?;
+    let genesis_digest = typed_digest(
+        "title_genesis/v1",
+        &title_genesis_payload(property_ref, genesis_controller, &authorities),
+    );
+    let mut hashes = Vec::with_capacity(1 + transfers.len() + legal_holds.len());
+    let mut prev = RECORD_CHAIN_GENESIS_HEX.to_string();
+    let h = compute_evidence_chain_hash_hex(0, &prev, "title-genesis", "title_genesis/v1", &genesis_digest, 0)?;
+    hashes.push(h.clone());
+    prev = h;
+    for (i, t) in transfers.iter().enumerate() {
+        let digest = verify_vault_transfer_sig(&t.from_pubkey, property_ref, &t.to_pubkey, t.price, t.sale_unix, &t.sig)?;
+        let seq = (i + 1) as u64;
+        let event_id = format!("title-transfer-{}", i + 1);
+        let h = compute_evidence_chain_hash_hex(seq, &prev, &event_id, "vault_event/v1", &digest, t.sale_unix)?;
+        hashes.push(h.clone());
+        prev = h;
+    }
+    let offset = transfers.len();
+    for (i, hold) in legal_holds.iter().enumerate() {
+        let digest = verify_vault_legal_hold_sig(&hold.placed_by, property_ref, &hold.hold_id, &hold.reason, hold.placed_unix, &hold.sig)?;
+        let seq = (offset + i + 1) as u64;
+        let event_id = format!("title-hold-{}", i + 1);
+        let h = compute_evidence_chain_hash_hex(seq, &prev, &event_id, "vault_legal_hold/v1", &digest, hold.placed_unix)?;
+        hashes.push(h.clone());
+        prev = h;
+    }
+    Ok(hashes)
+}
+
+/// Build a DCAN anchor over title chain hashes under the title profile.
+pub fn title_dcan_anchor(chain_hashes: &[String], epoch_seq: u64) -> Result<DuctorL1Anchor, RecordContractError> {
+    if chain_hashes.is_empty() {
+        return Err(RecordContractError::DcanAnchorError("cannot seal empty title chain".into()));
+    }
+    if chain_hashes.len() > MAX_DUCTOR_WITNESS_WINDOW {
+        return Err(RecordContractError::DcanAnchorError("title chain exceeds witness window".into()));
+    }
+    let refs: Vec<&str> = chain_hashes.iter().map(|s| s.as_str()).collect();
+    let root = ductor_merkle_root(&refs).map_err(|e| RecordContractError::DcanAnchorError(e.to_string()))?;
+    let anchor = DuctorL1Anchor {
+        epoch_seq,
+        entry_count: chain_hashes.len() as u32,
+        merkle_root: root,
+        profile_digest: ductor_profile_digest(TITLE_DCAN_PROFILE),
+    };
+    anchor.validate().map_err(|e| RecordContractError::DcanAnchorError(e.to_string()))?;
+    Ok(anchor)
+}
+
+fn title_attestation_v2_payload(a: &TitleAttestation) -> Vec<u8> {
+    let mut body = Vec::new();
+    push_lp_str(&mut body, &a.property_ref);
+    body.extend_from_slice(&a.genesis_controller_pubkey);
+    body.extend_from_slice(&a.controller_pubkey);
+    body.extend_from_slice(&a.transfer_count.to_be_bytes());
+    body.push(u8::from(a.legal_hold));
+    body.extend_from_slice(&a.last_event_digest);
+    body.extend_from_slice(&(a.hold_authorities.len() as u32).to_be_bytes());
+    for pk in &a.hold_authorities {
+        body.extend_from_slice(pk);
+    }
+    body.extend_from_slice(&(a.chain_hashes.len() as u32).to_be_bytes());
+    for h in &a.chain_hashes {
+        push_lp_str(&mut body, h);
+    }
+    body.extend_from_slice(&(a.transfers.len() as u32).to_be_bytes());
+    for t in &a.transfers {
+        body.extend_from_slice(&t.from_pubkey);
+        body.extend_from_slice(&t.to_pubkey);
+        body.extend_from_slice(&t.price.to_be_bytes());
+        body.extend_from_slice(&t.sale_unix.to_be_bytes());
+        push_lp_bytes(&mut body, &t.sig);
+    }
+    body.extend_from_slice(&(a.legal_holds.len() as u32).to_be_bytes());
+    for h in &a.legal_holds {
+        push_lp_str(&mut body, &h.hold_id);
+        body.extend_from_slice(&h.placed_by);
+        push_lp_str(&mut body, &h.reason);
+        body.extend_from_slice(&h.placed_unix.to_be_bytes());
+        push_lp_bytes(&mut body, &h.sig);
+    }
+    body
+}
+
+/// Public, offline-verifiable title attestation (v1).
+/// Note: a purely local vault file cannot prevent its controller from
+/// deleting events and re-signing; verifiers must check the chain against
+/// a trusted external DCAN anchor (or a pinned genesis pubkey).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TitleAttestation {
+    pub v: u8,
+    pub property_ref: String,
+    pub genesis_controller_pubkey: [u8; 33],
+    pub controller_pubkey: [u8; 33],
+    pub transfer_count: u32,
+    pub legal_hold: bool,
+    pub last_event_digest: [u8; 32],
+    pub controller_sig: Vec<u8>,
+    pub transfers: Vec<TitleTransferRecord>,
+    pub legal_holds: Vec<TitleLegalHoldRecord>,
+    pub hold_authorities: Vec<[u8; 33]>,
+    pub chain_hashes: Vec<String>,
+}
+
+impl TitleAttestation {
+    #[allow(clippy::too_many_arguments)]
+    pub fn signed(
+        controller_sk: &SecretKey,
+        vault_id: impl Into<String>,
+        genesis_controller_pubkey: [u8; 33],
+        transfer_count: u32,
+        legal_hold: bool,
+        last_event_digest: [u8; 32],
+        transfers: Vec<TitleTransferRecord>,
+        legal_holds: Vec<TitleLegalHoldRecord>,
+        hold_authorities: Vec<[u8; 33]>,
+    ) -> Self {
+        let vault_id = vault_id.into();
+        let controller_pubkey = controller_sk.compressed_pubkey();
+        let hold_authorities = canonical_hold_authorities(&hold_authorities).unwrap_or_default();
+        let chain_hashes = compute_title_chain_hashes(
+            &vault_id,
+            &genesis_controller_pubkey,
+            &hold_authorities,
+            &transfers,
+            &legal_holds,
+        )
+        .unwrap_or_default();
+        let mut att = Self {
+            v: 1,
+            property_ref: vault_id,
+            genesis_controller_pubkey,
+            controller_pubkey,
+            transfer_count,
+            legal_hold,
+            last_event_digest,
+            controller_sig: Vec::new(),
+            transfers,
+            legal_holds,
+            hold_authorities,
+            chain_hashes,
+        };
+        let body = title_attestation_v2_payload(&att);
+        let (_, sig) = sign_typed(controller_sk, "title_attestation/v1", &body);
+        att.controller_sig = sig;
+        att
+    }
+
+    pub fn seal_dcan_anchor(&self, epoch_seq: u64) -> Result<DuctorL1Anchor, RecordContractError> {
+        title_dcan_anchor(&self.chain_hashes, epoch_seq)
+    }
+
+    pub fn verify(&self, anchor: Option<&DuctorL1Anchor>) -> Result<(), RecordContractError> {
+        if self.v != 1 {
+            return Err(RecordContractError::InvalidInput(format!(
+                "unsupported title attestation version {}",
+                self.v
+            )));
+        }
+        validate_nonempty_id("property_ref", &self.property_ref)?;
+        validate_compressed_pubkey(&self.genesis_controller_pubkey)
+            .map_err(|e| RecordContractError::InvalidInput(format!("genesis_controller_pubkey: {e}")))?;
+        validate_compressed_pubkey(&self.controller_pubkey)
+            .map_err(|e| RecordContractError::InvalidInput(format!("controller_pubkey: {e}")))?;
+        if self.controller_sig.is_empty() {
+            return Err(RecordContractError::InvalidSignature(
+                "missing controller signature".into(),
+            ));
+        }
+        if self.transfers.len() > MAX_LEGAL_HOLDS_PER_VAULT * 16 || self.legal_holds.len() > MAX_LEGAL_HOLDS_PER_VAULT {
+            return Err(RecordContractError::InvalidInput("title attestation exceeds bounds".into()));
+        }
+        if self.transfer_count as usize != self.transfers.len() {
+            return Err(RecordContractError::InvalidInput("transfer_count does not match transfers".into()));
+        }
+        if self.legal_hold != !self.legal_holds.is_empty() {
+            return Err(RecordContractError::InvalidInput("legal_hold flag does not match legal_holds".into()));
+        }
+        let authorities = canonical_hold_authorities(&self.hold_authorities)?;
+        if authorities != self.hold_authorities {
+            return Err(RecordContractError::InvalidInput("hold_authorities must be sorted and deduped".into()));
+        }
+        let mut seen_holds = BTreeSet::new();
+        for h in &self.legal_holds {
+            validate_nonempty_id("hold_id", &h.hold_id)?;
+            validate_hold_reason(&h.reason)?;
+            if h.placed_unix == 0 {
+                return Err(RecordContractError::InvalidInput("invalid legal hold in attestation".into()));
+            }
+            validate_compressed_pubkey(&h.placed_by)
+                .map_err(|e| RecordContractError::InvalidInput(format!("hold placed_by: {e}")))?;
+            if !authorities.contains(&h.placed_by) {
+                return Err(RecordContractError::InvalidSignature("legal hold placed by unauthorized authority".into()));
+            }
+            if h.sig.is_empty() {
+                return Err(RecordContractError::InvalidSignature("missing legal hold signature".into()));
+            }
+            verify_vault_legal_hold_sig(&h.placed_by, &self.property_ref, &h.hold_id, &h.reason, h.placed_unix, &h.sig)?;
+            if !seen_holds.insert(h.hold_id.clone()) {
+                return Err(RecordContractError::InvalidInput("duplicate legal hold".into()));
+            }
+        }
+        if !self.legal_holds.is_empty() && authorities.is_empty() {
+            return Err(RecordContractError::InvalidInput("legal holds require hold authorities".into()));
+        }
+        let mut expected_from = self.genesis_controller_pubkey;
+        let mut last_digest = [0u8; 32];
+        for (i, t) in self.transfers.iter().enumerate() {
+            if t.from_pubkey != expected_from || t.sale_unix == 0 || t.from_pubkey == t.to_pubkey || t.sig.is_empty() {
+                return Err(RecordContractError::InvalidInput(format!("title transfer chain broken at index {i}")));
+            }
+            last_digest = verify_vault_transfer_sig(&t.from_pubkey, &self.property_ref, &t.to_pubkey, t.price, t.sale_unix, &t.sig)?;
+            expected_from = t.to_pubkey;
+        }
+        if expected_from != self.controller_pubkey {
+            return Err(RecordContractError::InvalidInput("controller_pubkey is not derived from transfer chain".into()));
+        }
+        if last_digest != self.last_event_digest {
+            return Err(RecordContractError::InvalidInput("last_event_digest does not match transfer chain".into()));
+        }
+        if self.chain_hashes.is_empty() {
+            return Err(RecordContractError::InvalidInput("missing title chain hashes".into()));
+        }
+        for h in &self.chain_hashes {
+            if !is_canonical_hex64(h) {
+                return Err(RecordContractError::InvalidInput("title chain hash is not canonical hex".into()));
+            }
+        }
+        let recomputed = compute_title_chain_hashes(&self.property_ref, &self.genesis_controller_pubkey, &self.hold_authorities, &self.transfers, &self.legal_holds)?;
+        if recomputed != self.chain_hashes {
+            return Err(RecordContractError::InvalidInput("title chain hashes do not match recomputed chain".into()));
+        }
+        let body = title_attestation_v2_payload(self);
+        verify_typed_sig(&self.controller_pubkey, "title_attestation/v1", &body, &self.controller_sig)?;
+        if let Some(a) = anchor {
+            a.validate().map_err(|e| RecordContractError::DcanAnchorError(e.to_string()))?;
+            if a.entry_count as usize != self.chain_hashes.len() {
+                return Err(RecordContractError::DcanAnchorError("title anchor entry_count mismatch".into()));
+            }
+            let refs: Vec<&str> = self.chain_hashes.iter().map(|s| s.as_str()).collect();
+            let root = ductor_merkle_root(&refs).map_err(|e| RecordContractError::DcanAnchorError(e.to_string()))?;
+            if root != a.merkle_root {
+                return Err(RecordContractError::DcanAnchorError("title anchor merkle root mismatch".into()));
+            }
+            if a.profile_digest != ductor_profile_digest(TITLE_DCAN_PROFILE) {
+                return Err(RecordContractError::DcanAnchorError("title anchor profile mismatch".into()));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Cryptographically signed dispute clearance for `PropertyVault::clear_disputed_claim`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignedDisputeClearance {
@@ -268,6 +676,7 @@ pub struct PropertyVault {
     pub active_dispute_id: Option<String>,
     active_dispute_arbiter: Option<[u8; 33]>,
     legal_holds: BTreeMap<String, LegalHold>,
+    pub hold_authorities: Vec<[u8; 33]>,
     /// Instrumentation counter proving unknown recovery recipients never touch/hash controller key.
     pub controller_key_hash_ops: u64,
 }
@@ -306,8 +715,20 @@ impl PropertyVault {
             active_dispute_id: None,
             active_dispute_arbiter: None,
             legal_holds: BTreeMap::new(),
+            hold_authorities: Vec::new(),
             controller_key_hash_ops: 0,
         })
+    }
+
+    pub fn enroll_with_hold_authorities(
+        vault_id: impl Into<String>,
+        controller: [u8; 33],
+        recovery_recipients: Vec<[u8; 33]>,
+        hold_authorities: Vec<[u8; 33]>,
+    ) -> Result<Self, RecordContractError> {
+        let mut v = Self::enroll(vault_id, controller, recovery_recipients)?;
+        v.hold_authorities = canonical_hold_authorities(&hold_authorities)?;
+        Ok(v)
     }
 
     /// Configure M-of-N co-owners (controller must remain a member, zero duplicates).
@@ -374,6 +795,9 @@ impl PropertyVault {
         if seller_sk.compressed_pubkey() != self.current_controller {
             return Err(RecordContractError::NotCurrentController);
         }
+        if sale_unix == 0 {
+            return Err(RecordContractError::InvalidInput("sale_unix must be > 0".into()));
+        }
         validate_compressed_pubkey(&new_controller)
             .map_err(|e| RecordContractError::InvalidInput(format!("new_controller: {e}")))?;
         if new_controller == self.current_controller {
@@ -395,6 +819,23 @@ impl PropertyVault {
         self.co_owners = vec![new_controller];
         self.co_owner_threshold = 1;
         Ok(digest)
+    }
+
+    /// Like `transfer_sale`, but also returns the seller's DER signature.
+    /// Signing is RFC 6979 deterministic, so this matches the sig made inside.
+    pub fn transfer_sale_signed(
+        &mut self,
+        seller_sk: &SecretKey,
+        new_controller: [u8; 33],
+        sale_price_atomic: u64,
+        sale_unix: u64,
+    ) -> Result<([u8; 32], Vec<u8>), RecordContractError> {
+        let from = self.current_controller;
+        let vault_id = self.vault_id.clone();
+        let digest = self.transfer_sale(seller_sk, new_controller, sale_price_atomic, sale_unix)?;
+        let body = vault_transfer_payload(&vault_id, &from, &new_controller, sale_price_atomic, sale_unix);
+        let (_, sig) = sign_typed(seller_sk, "vault_event/v1", &body);
+        Ok((digest, sig))
     }
 
     /// Key recovery (`56ba52c0` invariant): rejects unknown recovery recipients
@@ -514,7 +955,10 @@ impl PropertyVault {
 
     pub fn place_legal_hold(&mut self, hold: LegalHold) -> Result<(), RecordContractError> {
         validate_nonempty_id("hold_id", &hold.hold_id)?;
-        validate_nonempty_id("reason", &hold.reason)?;
+        validate_hold_reason(&hold.reason)?;
+        if hold.placed_unix == 0 {
+            return Err(RecordContractError::InvalidInput("placed_unix must be > 0".into()));
+        }
         validate_compressed_pubkey(&hold.placed_by)
             .map_err(|e| RecordContractError::InvalidInput(format!("placed_by: {e}")))?;
         if self.legal_holds.contains_key(&hold.hold_id) {
@@ -530,6 +974,30 @@ impl PropertyVault {
         }
         self.legal_holds.insert(hold.hold_id.clone(), hold);
         Ok(())
+    }
+
+    /// Signed title hold: signer must be an authorized hold authority and
+    /// must produce a valid `vault_legal_hold/v1` signature.
+    pub fn place_legal_hold_signed(
+        &mut self,
+        hold: LegalHold,
+        sig: &[u8],
+    ) -> Result<[u8; 32], RecordContractError> {
+        if !self.hold_authorities.contains(&hold.placed_by) {
+            return Err(RecordContractError::InvalidSignature(
+                "legal hold placed by unauthorized authority".into(),
+            ));
+        }
+        let digest = verify_vault_legal_hold_sig(
+            &hold.placed_by,
+            &self.vault_id,
+            &hold.hold_id,
+            &hold.reason,
+            hold.placed_unix,
+            sig,
+        )?;
+        self.place_legal_hold(hold)?;
+        Ok(digest)
     }
 
     pub fn legal_holds(&self) -> &BTreeMap<String, LegalHold> {
@@ -1471,7 +1939,10 @@ impl RecordProject {
 
     pub fn place_legal_hold(&mut self, hold: LegalHold) -> Result<(), RecordContractError> {
         validate_nonempty_id("hold_id", &hold.hold_id)?;
-        validate_nonempty_id("reason", &hold.reason)?;
+        validate_hold_reason(&hold.reason)?;
+        if hold.placed_unix == 0 {
+            return Err(RecordContractError::InvalidInput("placed_unix must be > 0".into()));
+        }
         validate_compressed_pubkey(&hold.placed_by)
             .map_err(|e| RecordContractError::InvalidInput(format!("placed_by: {e}")))?;
         if self.legal_holds.contains_key(&hold.hold_id) {

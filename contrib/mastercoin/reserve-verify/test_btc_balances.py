@@ -528,6 +528,40 @@ class TestBtcBundle(unittest.TestCase):
                        extra=["--refetch", "--btc-endpoint", "http://127.0.0.1:1"])
         self.assert_fails(r)
 
+    def test_btc_bundle_published_comparison_and_expiry(self):
+        raws = {name: rv.load_json_strict(os.path.join(self.dir, "raw", name))
+                for name in os.listdir(os.path.join(self.dir, "raw"))}
+        pub = {"source_url": "https://app.tether.to/transparency.json",
+               "retrieved_at": "2026-12-31T00:00:00Z",
+               "values": {"bitcoin": {"total_supply_base_units": "125000"},
+                          "ethereum": {"total_supply_base_units": "1"},
+                          "omni": {"total_supply_base_units": "123"}},
+               "explanations": {}}
+        diffs = rv.compare_published(self.snap["leaves"], pub)
+        by_chain = {d["chain"]["value"]: d for d in diffs}
+        self.assertNotIn("bitcoin", by_chain)
+        self.assertEqual(by_chain["omni"]["chain_total_supply_base_units"],
+                         {"value": None, "source": "input"})
+        s = copy.deepcopy(self.snap)
+        s["published_comparison"] = diffs
+        self.assertTrue(rv.verify_snapshot(s, raws))
+        # Forged "bitcoin" entry in published_comparison must raise VerifyError, not KeyError.
+        bad = copy.deepcopy(s)
+        forged = copy.deepcopy(diffs[0])
+        forged["chain"] = {"value": "bitcoin", "source": "input"}
+        bad["published_comparison"] = sorted([forged] + diffs, key=lambda e: e["chain"]["value"])
+        with self.assertRaises(rv.VerifyError):
+            rv.verify_snapshot(bad, raws)
+        # Expired MCPR1 attestation/anchor on a BTC bundle must fail closed.
+        snap_bytes = rv.canonical_bytes(self.snap)
+        expired = rv.make_attestation(snap_bytes, 12345, 67890, epoch=1,
+                                      timestamp_unix=1600000000, expiry_unix=1600003600)
+        with self.assertRaises(rv.VerifyError):
+            rv.verify_snapshot(self.snap, raws, expired,
+                               bytes.fromhex(expired["mcpr1_anchor_hex"]),
+                               None, now_unix=1600003601)
+
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
