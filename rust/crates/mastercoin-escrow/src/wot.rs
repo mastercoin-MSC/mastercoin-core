@@ -1029,7 +1029,7 @@ impl WotGraph {
     }
 
     /// Returns all actors currently trusted (active root seeds + non-revoked hop-1 peers in any role).
-    fn compute_all_trusted_actors(&self) -> HashSet<[u8; 33]> {
+    pub(crate) fn compute_all_trusted_actors(&self) -> HashSet<[u8; 33]> {
         let active_seeds = self.compute_active_seeds();
         let mut revoked: HashSet<[u8; 33]> = HashSet::new();
         let mut trusted: HashSet<[u8; 33]> = active_seeds.keys().copied().collect();

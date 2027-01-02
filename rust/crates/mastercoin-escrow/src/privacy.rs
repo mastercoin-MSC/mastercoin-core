@@ -35,7 +35,7 @@ pub enum EscrowRole {
     Agent = 3,
 }
 
-fn zeroize_slice(buf: &mut [u8]) {
+pub(crate) fn zeroize_slice(buf: &mut [u8]) {
     for b in buf {
         // SAFETY: `b` is a valid, aligned mutable reference to a `u8`.
         unsafe { std::ptr::write_volatile(b, 0) };
@@ -43,7 +43,7 @@ fn zeroize_slice(buf: &mut [u8]) {
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
-fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+pub(crate) fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     let mut diff = 0u8;
     for i in 0..32 {
         diff |= a[i] ^ b[i];
