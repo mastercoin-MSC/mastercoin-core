@@ -911,7 +911,9 @@ bool CMPTransaction::interpret_GrantTokens()
 
     // Get NFT data, was memo before and previously unused here.
     const char* p = 16 + (char*) &pkt;
-    std::string spstr(p);
+    const size_t max_len = static_cast<size_t>(pkt_size - 16);
+    const char* nul = static_cast<const char*>(memchr(p, '\0', max_len));
+    std::string spstr(p, nul ? static_cast<size_t>(nul - p) : max_len);
     memcpy(nonfungible_data, spstr.c_str(), std::min(spstr.length(), sizeof(nonfungible_data)-1));
 
     // Special case: if can't find the receiver -- assume grant to self!
@@ -1323,7 +1325,9 @@ bool CMPTransaction::interpret_NonFungibleData()
     memcpy(&nonfungible_data_type, &pkt[24], 1);
 
     const char* p = 25 + (char*) &pkt;
-    std::string spstr(p);
+    const size_t max_len = static_cast<size_t>(pkt_size - 25);
+    const char* nul = static_cast<const char*>(memchr(p, '\0', max_len));
+    std::string spstr(p, nul ? static_cast<size_t>(nul - p) : max_len);
     memcpy(nonfungible_data, spstr.c_str(), std::min(spstr.length(), sizeof(nonfungible_data)-1));
 
     if ((!rpcOnly && msc_debug_packets) || msc_debug_packets_readonly) {
@@ -1387,7 +1391,9 @@ bool CMPTransaction::interpret_Alert()
     SwapByteOrder32(alert_expiry);
 
     const char* p = 10 + (char*) &pkt;
-    std::string spstr(p);
+    const size_t max_len = static_cast<size_t>(pkt_size - 10);
+    const char* nul = static_cast<const char*>(memchr(p, '\0', max_len));
+    std::string spstr(p, nul ? static_cast<size_t>(nul - p) : max_len);
     memcpy(alert_text, spstr.c_str(), std::min(spstr.length(), sizeof(alert_text)-1));
 
     if ((!rpcOnly && msc_debug_packets) || msc_debug_packets_readonly) {
