@@ -42,8 +42,13 @@ USAGE:\n\
       [--anchor-address <tb1q/tb1p/bcrt1...>]\n\
       --at-height <u32> --fee-rate <sat_vb> [--rbf-fee-rate <sat_vb>]\n\
       [--cltv-delays <6,26208>] [--max-index <u32>]\n\n\
-SAFETY: --network mainnet is strictly refused. Seeds are never accepted on argv.\n"
+SAFETY: --network mainnet is strictly refused. Seeds are never accepted on argv.\n\
+PINNING DEFENSE (BIP-125 Rule 3): Exit unilaterally to your own cold address first\n\
+  (not a third-party/exchange address) so no third party can pin output 0 before conf.\n"
 }
+
+const MAX_UTXOS_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_UTXOS_JSON_ITEMS: usize = 10_000;
 
 struct ZeroizingBytes(Vec<u8>);
 
@@ -256,14 +261,35 @@ fn parse_utxos_json(text: &str) -> Result<Vec<DrillCandidateUtxo>, String> {
             }
             i += 1;
             match key.as_str() {
-                "txid" => txid = Some(parse_json_str(b, &mut i)?),
+                "txid" => {
+                    if txid.is_some() {
+                        return Err("duplicate 'txid' field in utxos JSON".into());
+                    }
+                    txid = Some(parse_json_str(b, &mut i)?);
+                }
                 "vout" => {
+                    if vout.is_some() {
+                        return Err("duplicate 'vout' field in utxos JSON".into());
+                    }
                     let v = parse_json_u64(b, &mut i)?;
                     vout = Some(u32::try_from(v).map_err(|_| "vout > u32::MAX")?);
                 }
-                "value_sats" => value_sats = Some(parse_json_u64(b, &mut i)?),
-                "script_pubkey_hex" => script_pubkey_hex = Some(parse_json_str(b, &mut i)?),
+                "value_sats" => {
+                    if value_sats.is_some() {
+                        return Err("duplicate 'value_sats' field in utxos JSON".into());
+                    }
+                    value_sats = Some(parse_json_u64(b, &mut i)?);
+                }
+                "script_pubkey_hex" => {
+                    if script_pubkey_hex.is_some() {
+                        return Err("duplicate 'script_pubkey_hex' field in utxos JSON".into());
+                    }
+                    script_pubkey_hex = Some(parse_json_str(b, &mut i)?);
+                }
                 "funding_height" => {
+                    if funding_height.is_some() {
+                        return Err("duplicate 'funding_height' field in utxos JSON".into());
+                    }
                     let h = parse_json_u64(b, &mut i)?;
                     funding_height = Some(u32::try_from(h).map_err(|_| "funding_height > u32::MAX")?);
                 }
@@ -278,6 +304,9 @@ fn parse_utxos_json(text: &str) -> Result<Vec<DrillCandidateUtxo>, String> {
             } else {
                 return Err("expected ',' or '}' in UTXO object".into());
             }
+        }
+        if out.len() >= MAX_UTXOS_JSON_ITEMS {
+            return Err(format!("utxos JSON exceeds limit of {MAX_UTXOS_JSON_ITEMS} entries"));
         }
         let txid_s = txid.ok_or("missing txid in UTXO object")?;
         let vout_u = vout.ok_or("missing vout in UTXO object")?;
@@ -484,8 +513,20 @@ fn cmd_exit_recover(args: &[String]) -> Result<(), String> {
 
     let network = network.ok_or("missing --network")?;
     let quorum = quorum.ok_or("missing --quorum")?;
-    let utxos_text = fs::read_to_string(&utxos_file.ok_or("missing --utxos-file")?)
+    let utxos_path = utxos_file.ok_or("missing --utxos-file")?;
+    let mut utxos_buf = Vec::new();
+    fs::File::open(&utxos_path)
+        .map_err(|e| format!("failed to open --utxos-file: {e}"))?
+        .take(MAX_UTXOS_FILE_BYTES + 1)
+        .read_to_end(&mut utxos_buf)
         .map_err(|e| format!("failed to read --utxos-file: {e}"))?;
+    if utxos_buf.len() as u64 > MAX_UTXOS_FILE_BYTES {
+        return Err(format!(
+            "--utxos-file exceeds maximum size ({MAX_UTXOS_FILE_BYTES} bytes)"
+        ));
+    }
+    let utxos_text =
+        String::from_utf8(utxos_buf).map_err(|_| "--utxos-file must be valid UTF-8".to_string())?;
     let utxos = parse_utxos_json(&utxos_text)?;
     let payout_addr = Address::parse(&payout_s.ok_or("missing --payout-address")?)
         .map_err(|e| format!("invalid --payout-address: {e}"))?;

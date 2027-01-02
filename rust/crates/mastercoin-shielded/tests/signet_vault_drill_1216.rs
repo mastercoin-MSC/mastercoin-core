@@ -5,6 +5,7 @@
 use mastercoin_shielded::exit_l1::is_standard_spendable_script;
 use mastercoin_shielded::force_exit::{
     Outpoint, VaultDescriptor, VaultOuterForm, CLTV_INITIAL_DELAY, CPFP_ANCHOR_SATS,
+    EXIT_TX_MAX_VSIZE_VB,
 };
 use mastercoin_shielded::sha256::sha256;
 use mastercoin_shielded::signet_vault_drill::{
@@ -374,4 +375,171 @@ fn golden_cross_language_vector_for_web_exit_lab() {
     assert!(addr.starts_with("tb1q"));
     assert_eq!(ws.len(), 219);
     assert_eq!(vault.cltv_height(), 337_818);
+}
+
+#[test]
+fn recovered_vault_debug_redacts_exit_preimage() {
+    let seed = [0x77u8; 32];
+    let quorum = op_pubkeys(Network::Testnet);
+    let holder_pk = derive_drill_holder_pubkey(&seed, 2);
+    let preimage = derive_drill_exit_preimage(&seed, 2);
+    let preimage_hash = sha256(&preimage);
+    let vault = RehearsalVaultDescriptor::new(
+        Network::Testnet,
+        10_000,
+        holder_pk,
+        quorum,
+        SIGNET_HEIGHT,
+        SIGNET_REHEARSAL_CLTV_DELAY,
+        preimage_hash,
+    )
+    .unwrap();
+    let utxos = vec![DrillCandidateUtxo {
+        outpoint: Outpoint {
+            tx_hash: [0x12; 32],
+            vout: 0,
+        },
+        value_sats: 10_000,
+        script_pubkey: vault.script_pubkey(),
+        funding_height: SIGNET_HEIGHT,
+    }];
+    let rec = recover_rehearsal_vaults_to_address(
+        &seed,
+        &quorum,
+        &utxos,
+        4,
+        &[SIGNET_REHEARSAL_CLTV_DELAY],
+        Network::Testnet,
+        None,
+        None,
+    )
+    .unwrap()
+    .pop()
+    .unwrap();
+    let dbg = format!("{rec:?}");
+    assert!(dbg.contains("[redacted]"), "Debug output must redact exit_preimage");
+    assert!(
+        !dbg.contains(&hex::encode(&preimage)),
+        "Debug output must not leak hex exit_preimage"
+    );
+    assert!(
+        !dbg.contains(&format!("{preimage:?}")),
+        "Debug output must not leak decimal exit_preimage"
+    );
+}
+
+#[test]
+fn duplicate_cltv_delays_deduplicated_and_duplicate_outpoints_rejected() {
+    let seed = [0x88u8; 32];
+    let quorum = op_pubkeys(Network::Testnet);
+    let holder_pk = derive_drill_holder_pubkey(&seed, 0);
+    let preimage_hash = sha256(&derive_drill_exit_preimage(&seed, 0));
+    let vault = RehearsalVaultDescriptor::new(
+        Network::Testnet,
+        10_000,
+        holder_pk,
+        quorum,
+        SIGNET_HEIGHT,
+        SIGNET_REHEARSAL_CLTV_DELAY,
+        preimage_hash,
+    )
+    .unwrap();
+    let u = DrillCandidateUtxo {
+        outpoint: Outpoint {
+            tx_hash: [0x34; 32],
+            vout: 1,
+        },
+        value_sats: 10_000,
+        script_pubkey: vault.script_pubkey(),
+        funding_height: SIGNET_HEIGHT,
+    };
+
+    // Duplicate CLTV delays must collapse to a single recovered vault.
+    let deduped = recover_rehearsal_vaults_to_address(
+        &seed,
+        &quorum,
+        &[u.clone()],
+        2,
+        &[SIGNET_REHEARSAL_CLTV_DELAY, SIGNET_REHEARSAL_CLTV_DELAY],
+        Network::Testnet,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(deduped.len(), 1);
+
+    // Duplicate candidate outpoints must fail closed.
+    let err = recover_rehearsal_vaults_to_address(
+        &seed,
+        &quorum,
+        &[u.clone(), u],
+        2,
+        &[SIGNET_REHEARSAL_CLTV_DELAY],
+        Network::Testnet,
+        None,
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err,
+        SignetDrillError::AuditMismatch("duplicate candidate outpoint")
+    );
+}
+
+#[test]
+fn p2tr_payout_and_p2tr_anchor_measured_vsize_within_bound_and_non32_preimage_rejected() {
+    let seed = [0x99u8; 32];
+    let quorum = op_pubkeys(Network::Testnet);
+    let holder_pk = derive_drill_holder_pubkey(&seed, 0);
+    let preimage_hash = sha256(&derive_drill_exit_preimage(&seed, 0));
+    let vault = RehearsalVaultDescriptor::new(
+        Network::Testnet,
+        100_000,
+        holder_pk,
+        quorum,
+        SIGNET_HEIGHT,
+        SIGNET_REHEARSAL_CLTV_DELAY,
+        preimage_hash,
+    )
+    .unwrap();
+    let ext_p2tr = Address::p2tr_from_xonly(&[0x5au8; 32], Network::Testnet);
+    let utxos = vec![DrillCandidateUtxo {
+        outpoint: Outpoint {
+            tx_hash: [0x56; 32],
+            vout: 0,
+        },
+        value_sats: 100_000,
+        script_pubkey: vault.script_pubkey(),
+        funding_height: SIGNET_HEIGHT,
+    }];
+    let rec = recover_rehearsal_vaults_to_address(
+        &seed,
+        &quorum,
+        &utxos,
+        2,
+        &[SIGNET_REHEARSAL_CLTV_DELAY],
+        Network::Testnet,
+        Some(&ext_p2tr),
+        Some(&ext_p2tr),
+    )
+    .unwrap()
+    .pop()
+    .unwrap();
+    let holder_sec = rec.holder_secret(&seed);
+    let mut exit = build_and_sign_drill_exit(&rec, &holder_sec, 1, vault.cltv_height()).unwrap();
+    assert!(
+        exit.vsize <= EXIT_TX_MAX_VSIZE_VB,
+        "measured vsize {} exceeded {}",
+        exit.vsize,
+        EXIT_TX_MAX_VSIZE_VB
+    );
+    audit_drill_exit_tx(&exit.raw, &rec).unwrap();
+
+    // Non-32-byte preimage witness element must fail closed before hashing.
+    exit.tx.inputs[0].witness[1].push(0x00);
+    let bad_raw = exit.tx.serialize();
+    assert_eq!(
+        audit_drill_exit_tx(&bad_raw, &rec).unwrap_err(),
+        SignetDrillError::AuditMismatch("exit preimage must be 32 bytes")
+    );
 }

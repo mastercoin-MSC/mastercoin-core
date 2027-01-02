@@ -55,6 +55,10 @@ pub const MAX_REHEARSAL_CLTV_DELAY: u32 = CLTV_INITIAL_DELAY;
 /// prevent unbounded CPU DoS on untrusted inputs.
 pub const MAX_DRILL_SCAN_INDEX: u32 = 100_000;
 
+/// Hard upper bound on candidate UTXOs accepted by seed-only recovery to
+/// prevent unbounded memory/CPU DoS on untrusted inputs.
+pub const MAX_DRILL_UTXOS: usize = 10_000;
+
 /// `nSequence` enabling both BIP-125 opt-in RBF (`<= 0xFFFF_FFFD`) and
 /// BIP-65 `nLockTime` enforcement (`!= 0xFFFF_FFFF`), while keeping bit 31
 /// set so BIP-68 relative locktime stays disabled.
@@ -482,7 +486,9 @@ pub struct DrillCandidateUtxo {
 
 /// Recovered Signet/Regtest vault bound to either the derived payout/anchor
 /// addresses or caller-supplied arbitrary external addresses.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// `exit_preimage` is redacted in [`fmt::Debug`] and volatile-zeroized on [`Drop`].
+#[derive(Clone, PartialEq, Eq)]
 pub struct RecoveredDrillVault {
     pub index: u32,
     pub cltv_delay_blocks: u32,
@@ -493,6 +499,28 @@ pub struct RecoveredDrillVault {
     pub nullifier: [u8; 32],
     pub payout_address: Address,
     pub anchor_address: Address,
+}
+
+impl fmt::Debug for RecoveredDrillVault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RecoveredDrillVault")
+            .field("index", &self.index)
+            .field("cltv_delay_blocks", &self.cltv_delay_blocks)
+            .field("outpoint", &self.outpoint)
+            .field("vault", &self.vault)
+            .field("exit_preimage", &"[redacted]")
+            .field("note_commitment", &self.note_commitment)
+            .field("nullifier", &self.nullifier)
+            .field("payout_address", &self.payout_address)
+            .field("anchor_address", &self.anchor_address)
+            .finish()
+    }
+}
+
+impl Drop for RecoveredDrillVault {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.exit_preimage);
+    }
 }
 
 impl RecoveredDrillVault {
@@ -523,13 +551,18 @@ pub fn recover_rehearsal_vaults_to_address(
     if max_index > MAX_DRILL_SCAN_INDEX {
         return Err(SignetDrillError::CountTooLarge);
     }
+    if utxos.len() > MAX_DRILL_UTXOS {
+        return Err(SignetDrillError::CountTooLarge);
+    }
     if cltv_delays.is_empty() || cltv_delays.len() > MAX_DRILL_CLTV_DELAYS {
         return Err(SignetDrillError::InvalidCltvDelay);
     }
+    let mut unique_delays: BTreeSet<u32> = BTreeSet::new();
     for &delay in cltv_delays {
         if delay == 0 || delay > MAX_REHEARSAL_CLTV_DELAY {
             return Err(SignetDrillError::InvalidCltvDelay);
         }
+        unique_delays.insert(delay);
     }
     validate_distinct_quorum(quorum_pks)?;
     if let Some(addr) = custom_payout_address {
@@ -541,7 +574,11 @@ pub fn recover_rehearsal_vaults_to_address(
 
     let mut by_wsh_height: BTreeMap<([u8; 32], u32), Vec<&DrillCandidateUtxo>> = BTreeMap::new();
     let mut funding_heights: BTreeSet<u32> = BTreeSet::new();
+    let mut seen_outpoints: BTreeSet<([u8; 32], u32)> = BTreeSet::new();
     for u in utxos {
+        if !seen_outpoints.insert((u.outpoint.tx_hash, u.outpoint.vout)) {
+            return Err(SignetDrillError::AuditMismatch("duplicate candidate outpoint"));
+        }
         if u.script_pubkey.len() != 34
             || u.script_pubkey[0] != 0x00
             || u.script_pubkey[1] != 0x20
@@ -570,11 +607,11 @@ pub fn recover_rehearsal_vaults_to_address(
         if quorum_pks.contains(&holder_pk) {
             continue;
         }
-        let exit_preimage = derive_drill_exit_preimage(seed, index);
+        let mut exit_preimage = derive_drill_exit_preimage(seed, index);
         let preimage_hash = sha256(&exit_preimage);
 
         for &funding_height in &funding_heights {
-            for &delay in cltv_delays {
+            for &delay in &unique_delays {
                 let probe = match RehearsalVaultDescriptor::new(
                     network,
                     DENOMINATIONS_SATS[0],
@@ -624,6 +661,7 @@ pub fn recover_rehearsal_vaults_to_address(
                 }
             }
         }
+        zeroize_bytes(&mut exit_preimage);
     }
 
     Ok(recovered)
@@ -766,6 +804,19 @@ pub fn build_and_sign_drill_exit(
 
     let raw = tx.serialize();
     let vsize = tx.vsize() as u64;
+    if vsize > EXIT_TX_MAX_VSIZE_VB {
+        return Err(SignetDrillError::AuditMismatch(
+            "measured vsize exceeds EXIT_TX_MAX_VSIZE_VB",
+        ));
+    }
+    let min_fee = vsize
+        .checked_mul(fee_rate_sat_per_vb)
+        .ok_or(SignetDrillError::Overflow)?;
+    if fee_sats < min_fee {
+        return Err(SignetDrillError::AuditMismatch(
+            "fee below measured vsize fee rate",
+        ));
+    }
     let txid_hex = tx.txid_hex();
     audit_drill_exit_tx(&raw, recovered)?;
 
@@ -887,6 +938,11 @@ pub fn audit_drill_exit_tx(raw: &[u8], recovered: &RecoveredDrillVault) -> Drill
     }
     if inp.witness[3] != expected_ws {
         return Err(SignetDrillError::AuditMismatch("witness_script mismatch"));
+    }
+    if inp.witness[1].len() != 32 {
+        return Err(SignetDrillError::AuditMismatch(
+            "exit preimage must be 32 bytes",
+        ));
     }
     if sha256(&inp.witness[1]) != *recovered.vault.exit_preimage_hash() {
         return Err(SignetDrillError::BadPreimage);
