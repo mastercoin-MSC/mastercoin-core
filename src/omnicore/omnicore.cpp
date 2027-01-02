@@ -54,6 +54,7 @@
 #include <key_io.h>
 #include <init.h>
 #include <index/txindex.h>
+#include <interfaces/wallet.h>
 #include <validation.h>
 #include <primitives/block.h>
 #include <primitives/transaction.h>
@@ -151,7 +152,8 @@ COmniAddressDB* mastercore::pDbAddress;
 COmniCoinsCache* mastercore::pCoinsCache;
 
 //! Chainstate manager captured in mastercore_init; used by mastercore::GetCoin's
-//! Bitcoin Core txindex fallback to resolve a block hash to a block height.
+//! and mastercore::GetRPCTransaction's Bitcoin Core txindex fallbacks and
+//! mastercore::GetCanonicalActiveBlockInfo's live active-chain queries.
 //! Not owned; the NodeContext outlives all Omni parsing.
 static ChainstateManager* g_omni_chainman = nullptr;
 
@@ -1436,9 +1438,9 @@ void clear_all_state()
     exodus_prev = 0;
 }
 
-using activation = std::pair<std::pair<int, uint32_t>, uint256>;
+using activation = mastercore::ActivationEntry;
 
-static void ProcessActivations(int blockHeight, const std::vector<activation>& activations)
+void mastercore::ProcessActivations(int blockHeight, const std::vector<activation>& activations)
 {
     int txnsLoaded = 0;
     CCoinsViewCacheOnly view;
@@ -2044,6 +2046,39 @@ const std::vector<unsigned char> GetOmMarker()
     return pch;
 }
 
+bool mastercore::GetCanonicalActiveBlockInfo(int blockHeight, int& chainHeightOut, uint256& blockHashOut, int64_t& blockTimeOut)
+{
+    if (g_omni_chainman != nullptr) {
+        LOCK(cs_main);
+        const CChain& active = g_omni_chainman->ActiveChain();
+        chainHeightOut = active.Height();
+        const CBlockIndex* pindex = (blockHeight >= 0 && blockHeight <= chainHeightOut) ? active[blockHeight] : nullptr;
+        if (pindex != nullptr) {
+            blockHashOut = pindex->GetBlockHash();
+            blockTimeOut = pindex->GetBlockTime();
+            return true;
+        }
+        blockHashOut.SetNull();
+        blockTimeOut = 0;
+        return false;
+    }
+    if (omniValidationInterface) {
+        const CChainIndex& chain = omniValidationInterface->GetActiveChain();
+        chainHeightOut = omniValidationInterface->LastBlockHeight();
+        const CBlockIndex* pindex = chain[blockHeight];
+        if (pindex != nullptr) {
+            blockHashOut = pindex->GetBlockHash();
+            blockTimeOut = pindex->GetBlockTime();
+            return true;
+        }
+    } else {
+        chainHeightOut = 0;
+    }
+    blockHashOut.SetNull();
+    blockTimeOut = 0;
+    return false;
+}
+
 /**
  * Return transaction in txOut, and if it was found inside a block, its hash is placed in hashBlock.
  * If blockIndex is provided, the transaction is fetched from the corresponding block.
@@ -2053,6 +2088,55 @@ bool GetTransaction(const uint256& hash, CTransactionRef& txOut, int& blockHeigh
     blockHeight = 0;
     txOut = mastercore::GetMempoolTransaction(hash);
     return txOut || pDbTransaction->GetTransaction(hash, txOut, blockHeight);
+}
+
+bool mastercore::GetRPCTransaction(const uint256& hash, CTransactionRef& txOut, int& blockHeight, interfaces::Wallet* iWallet)
+{
+    blockHeight = 0;
+    txOut = mastercore::GetMempoolTransaction(hash);
+    if (txOut || (pDbTransaction != nullptr && pDbTransaction->GetTransaction(hash, txOut, blockHeight))) {
+        return true;
+    }
+    // Omni_TXDB stores only Omni protocol transactions and shielded carriers.
+    // When Bitcoin Core's transaction index (-txindex) is active, fall back to
+    // g_txindex on read-only RPC/wallet-listing lookups (e.g. omni_gettransaction,
+    // omni_getpayload) to distinguish an existing non-Omni Bitcoin transaction
+    // (MP_TX_IS_NOT_OMNI_PROTOCOL, "No Omni Layer Protocol transaction") from an
+    // unknown txid (MP_TX_NOT_FOUND, "No information available about transaction"),
+    // matching upstream Omni Core 0.12.0.1 without affecting consensus or startup
+    // restoration paths.
+    if (g_txindex != nullptr) {
+        uint256 blockHash;
+        CTransactionRef indexedTx;
+        if (g_txindex->FindTx(hash, blockHash, indexedTx) && indexedTx != nullptr) {
+            if (g_omni_chainman != nullptr && !blockHash.IsNull()) {
+                LOCK(cs_main);
+                const CBlockIndex* pindex = g_omni_chainman->m_blockman.LookupBlockIndex(blockHash);
+                if (pindex != nullptr && g_omni_chainman->ActiveChain().Contains(pindex)) {
+                    blockHeight = pindex->nHeight;
+                }
+            }
+            if (blockHash.IsNull() || blockHeight > 0) {
+                txOut = std::move(indexedTx);
+                return true;
+            }
+        }
+    }
+    if (iWallet != nullptr) {
+        CTransactionRef walletTx = iWallet->getTx(hash);
+        if (walletTx != nullptr) {
+            interfaces::WalletTxStatus tx_status;
+            int num_blocks = 0;
+            int64_t block_time = 0;
+            if (iWallet->tryGetTxStatus(hash, tx_status, num_blocks, block_time) &&
+                tx_status.is_in_main_chain && tx_status.block_height > 0) {
+                blockHeight = tx_status.block_height;
+            }
+            txOut = std::move(walletTx);
+            return true;
+        }
+    }
+    return false;
 }
 
 bool GetCoin(const COutPoint& outpoint, Coin& coin)

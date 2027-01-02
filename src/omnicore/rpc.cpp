@@ -49,6 +49,7 @@
 #include <base58.h>
 #include <chainparams.h>
 #include <fs.h>
+#include <index/txindex.h>
 #include <init.h>
 #include <interfaces/wallet.h>
 #include <node/context.h>
@@ -862,9 +863,13 @@ static UniValue omni_getpayload(const JSONRPCRequest& request)
 
     uint256 txid = ParseHashV(request.params[0], "txid");
 
+    if (g_txindex) {
+        g_txindex->BlockUntilSyncedToCurrentChain();
+    }
+
     CTransactionRef tx;
-    int blockHeight;
-    if (!GetTransaction(txid, tx, blockHeight)) {
+    int blockHeight = 0;
+    if (!GetRPCTransaction(txid, tx, blockHeight)) {
         PopulateFailure(MP_TX_NOT_FOUND);
     }
 
@@ -2606,6 +2611,9 @@ static UniValue omni_gettransaction(const JSONRPCRequest& request)
         wallet->BlockUntilSyncedToCurrentChain();
     }
 #endif
+    if (g_txindex) {
+        g_txindex->BlockUntilSyncedToCurrentChain();
+    }
 
     UniValue txobj(UniValue::VOBJ);
     // Recorded shielded carriers are described before Omni payload
@@ -2680,6 +2688,9 @@ static UniValue omni_gettransactions(const JSONRPCRequest& request)
         wallet->BlockUntilSyncedToCurrentChain();
     }
 #endif
+    if (g_txindex) {
+        g_txindex->BlockUntilSyncedToCurrentChain();
+    }
 
     UniValue response(UniValue::VARR);
 
@@ -3199,6 +3210,9 @@ static UniValue omni_getsto(const JSONRPCRequest& request)
         wallet->BlockUntilSyncedToCurrentChain();
     }
 #endif
+    if (g_txindex) {
+        g_txindex->BlockUntilSyncedToCurrentChain();
+    }
 
     UniValue txobj(UniValue::VOBJ);
     int populateResult = populateRPCTransactionObject(hash, txobj, "", true, filterAddress, pWallet.get());
@@ -3273,6 +3287,9 @@ static UniValue omni_gettrade(const JSONRPCRequest& request)
         wallet->BlockUntilSyncedToCurrentChain();
     }
 #endif
+    if (g_txindex) {
+        g_txindex->BlockUntilSyncedToCurrentChain();
+    }
 
     UniValue txobj(UniValue::VOBJ);
     int populateResult = populateRPCTransactionObject(hash, txobj, "", true, "", pWallet.get());

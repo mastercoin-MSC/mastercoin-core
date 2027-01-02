@@ -1,0 +1,33 @@
+{
+  "_comment": "Every entry must be explained in doc/mastercoin/OMNI-RPC-DIFFERENTIAL.md. Entries that name inputs tolerate only that exact normalized call, never the RPC/path in general (see is_allowed in omni_rpc_differential.py). List entries bind to a logical transaction via where_txid (the normalized element txid), never to a raw array index.",
+  "allowlist": [
+    {
+      "rpc": "omni_gettransaction",
+      "kind": "value",
+      "path": "fee",
+      "inputs": ["<txid:funded_send>"],
+      "_reason": "Difference #35 in doc/mastercoin/OMNI-RPC-DIFFERENTIAL.md (class 2): Mastercoin's CreateFundedTransaction rewrite (wallettxbuilder.cpp SelectCoins + destChange=senderAddress, commits a8c07d4a3a/3259b190ac) builds a different BTC transaction than upstream SelectAllCoins + destChange=feeAddress, so the actual BTC fee differs. Omni token state is unaffected."
+    },
+    {
+      "rpc": "omni_gettransaction",
+      "kind": "value",
+      "path": "fee",
+      "inputs": ["<txid:funded_send_topup>"],
+      "_reason": "Same class-2 CreateFundedTransaction fee divergence as #35, for the drained-sender funded send that forces a fee-address top-up input. Omni token state is unaffected."
+    },
+    {
+      "rpc": "omni_listtransactions",
+      "kind": "value",
+      "path_suffix": ".fee",
+      "where_txid": "<txid:funded_send>",
+      "_reason": "Difference #36 in doc/mastercoin/OMNI-RPC-DIFFERENTIAL.md: the same class-2 funded_send BTC fee as #35, seen through omni_listtransactions (unfiltered or address/pagination-filtered). Bound to the funded_send element by its normalized txid at any list position; a fee difference on any other transaction still fails."
+    },
+    {
+      "rpc": "omni_listtransactions",
+      "kind": "value",
+      "path_suffix": ".fee",
+      "where_txid": "<txid:funded_send_topup>",
+      "_reason": "Same class-2 funded_send_topup BTC fee as the omni_gettransaction entry above, seen through omni_listtransactions (unfiltered or address/pagination-filtered). Bound to the funded_send_topup element by its normalized txid at any list position."
+    }
+  ]
+}

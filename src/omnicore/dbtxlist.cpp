@@ -410,6 +410,23 @@ bool CMPTxList::getTX(const uint256& txid, CTxKey& key, int64_t& value)
     return status;
 }
 
+bool CMPTxList::getMPTXBlock(const uint256& txid, int& block)
+{
+    CTxKey key;
+    int64_t value = 0;
+    if (getTX(txid, key, value)) {
+        block = key.block;
+        return true;
+    }
+    CPaymentTxKey pkey;
+    CDBaseIterator it{NewIterator(), PartialKey<CPaymentTxKey>(txid)};
+    if (it.Valid() && it.Key(pkey) && it.Value(value)) {
+        block = pkey.block;
+        return true;
+    }
+    return false;
+}
+
 bool CMPTxList::existsMPTX(const uint256& txid)
 {
     CDBaseIterator it{NewIterator()};

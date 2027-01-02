@@ -112,6 +112,11 @@ jobs:
 
       - name: Omni functional tests
         run: |
-          mapfile -t OMNI_TESTS < <(cd test/functional && ls omni_*.py | sort)
+          # omni_rpc_differential.py is a two-node differential harness,
+          # not a BitcoinTestFramework test; test_runner.py cannot run it.
+          mapfile -t OMNI_TESTS < <(cd test/functional && ls omni_*.py | grep -v '^omni_rpc_differential\.py$' | sort)
           echo "Running ${#OMNI_TESTS[@]} Omni functional tests: ${OMNI_TESTS[*]}"
           python3 test/functional/test_runner.py -j"$(nproc)" --combinedlogslen=200 "${OMNI_TESTS[@]}"
+
+      - name: Omni RPC differential comparator self-test
+        run: python3 test/functional/omni_rpc_differential.py --self-test

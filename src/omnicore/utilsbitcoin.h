@@ -22,6 +22,14 @@ bool IsInitialBlockDownload();
 bool IsProcessingBlock();
 /** Returns the active chain. */
 const CChainIndex& GetActiveChain();
+/**
+ * Looks up `blockHeight` on Bitcoin Core's live active chain (falling back to
+ * COmniValidationInterface's cached chain only in isolated unit tests with no
+ * ChainstateManager). Populates `chainHeightOut` with the current active tip
+ * height, and when `blockHeight` is on the active chain, populates
+ * `blockHashOut` and `blockTimeOut` and returns true.
+ */
+bool GetCanonicalActiveBlockInfo(int blockHeight, int& chainHeightOut, uint256& blockHashOut, int64_t& blockTimeOut);
 /** Abort the node. */
 void MayAbortNode(const std::string& message);
 

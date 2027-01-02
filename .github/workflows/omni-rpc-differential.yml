@@ -1,0 +1,227 @@
+# Differential RPC test: mastercoin-core (PR head) vs Omni Core v0.12.0.1.
+name: Omni RPC Differential
+
+on:
+  pull_request:
+    paths:
+      - 'src/omnicore/**'
+      - 'src/wallet/**'
+      - 'src/rpc/**'
+      - 'src/key_io.cpp'
+      - 'rust/crates/mastercoin-consensus-ffi/**'
+      - 'rust/crates/mastercoin-ledger-core/**'
+      - 'rust/crates/mastercoin-wire/**'
+      - 'rust/Cargo.toml'
+      - 'rust/Cargo.lock'
+      - 'configure.ac'
+      - 'Makefile.am'
+      - 'src/Makefile.am'
+      - 'test/functional/omni_rpc_differential.py'
+      - 'test/functional/omni_rpc_differential_allowlist.json'
+      - 'test/functional/omni_rpc_differential_differences.json'
+      - 'contrib/mastercoin/tools/run_omni_rpc_differential.sh'
+      - 'doc/mastercoin/OMNI-RPC-DIFFERENTIAL.md'
+      - '.github/workflows/omni-rpc-differential.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'src/omnicore/**'
+      - 'src/wallet/**'
+      - 'src/rpc/**'
+      - 'src/key_io.cpp'
+      - 'rust/crates/mastercoin-consensus-ffi/**'
+      - 'rust/crates/mastercoin-ledger-core/**'
+      - 'rust/crates/mastercoin-wire/**'
+      - 'rust/Cargo.toml'
+      - 'rust/Cargo.lock'
+      - 'configure.ac'
+      - 'Makefile.am'
+      - 'src/Makefile.am'
+      - 'test/functional/omni_rpc_differential.py'
+      - 'test/functional/omni_rpc_differential_allowlist.json'
+      - 'test/functional/omni_rpc_differential_differences.json'
+      - 'contrib/mastercoin/tools/run_omni_rpc_differential.sh'
+      - 'doc/mastercoin/OMNI-RPC-DIFFERENTIAL.md'
+      - '.github/workflows/omni-rpc-differential.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Upstream v0.12.0.1 (Bitcoin Core 0.20 base) only builds on the era
+  # toolchain: on ubuntu-24.04 (GCC 13) it fails in net_processing.cpp
+  # (incomplete std::array type), while ubuntu-22.04 (GCC 11 / Boost 1.74)
+  # builds the unmodified tree. Keep upstream byte-identical; never patch it.
+  build-upstream:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - name: Checkout Omni Core v0.12.0.1 (unmodified upstream)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: OmniLayer/omnicore
+          ref: v0.12.0.1
+          persist-credentials: false
+
+      - name: Verify upstream tag commit
+        run: |
+          test "$(git rev-parse HEAD)" = "9f4b286d04771ecfcc672fe5396bb3045909e4da"
+          git rev-parse HEAD | tee upstream-commit.txt
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y build-essential libtool autotools-dev automake pkg-config bsdmainutils python3 libevent-dev libboost-dev libboost-system-dev libboost-filesystem-dev libboost-thread-dev libboost-test-dev libsqlite3-dev libdb5.3++-dev
+
+      - name: Build upstream Omni Core v0.12.0.1
+        run: |
+          ./autogen.sh
+          ./configure --without-gui --disable-bench --with-incompatible-bdb
+          make -j"$(nproc)" src/omnicored
+
+      # The harness only executes the omnicored path (see Node in
+      # omni_rpc_differential.py), but the binary is dynamically linked
+      # against 22.04 libraries (Boost 1.74, Berkeley DB, libevent, ...)
+      # whose SONAMEs are absent on ubuntu-24.04. Stage every ldd-resolved
+      # library except the glibc/libstdc++ set, which ubuntu-24.04 provides
+      # in a strictly newer, backward-compatible form.
+      - name: Stage upstream binary and runtime libraries
+        run: |
+          mkdir -p artifact/lib
+          cp src/omnicored artifact/omnicored
+          cp upstream-commit.txt artifact/upstream-commit.txt
+          ldd src/omnicored | sed -n 's/.*=> \(\/[^ ]*\).*/\1/p' | while read -r lib; do
+            case "$(basename "$lib")" in
+              libc.so.*|libm.so.*|libpthread.so.*|libdl.so.*|libresolv.so.*|libstdc++.so.*|libgcc_s.so.*) ;;
+              *) cp "$lib" artifact/lib/ ;;
+            esac
+          done
+          test -x artifact/omnicored
+          ls -l artifact artifact/lib
+
+      - name: Upload upstream omnicored artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: upstream-omnicored-ubuntu-22.04
+          path: artifact/
+          if-no-files-found: error
+
+  # mastercoin-core (Core 24.1) does not build on ubuntu-22.04: GCC 11
+  # rejects omnicore/coinscache.h (std::pair<const COutPoint, Coin>::second
+  # has incomplete type Coin). ubuntu-24.04 (GCC 13) builds it, as in
+  # linux-ci.yml. Do not patch src/ to accommodate the old runner.
+  build-mastercoin:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Checkout mastercoin-core (PR head)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y build-essential libtool autotools-dev automake pkg-config bsdmainutils python3 libevent-dev libboost-dev libboost-system-dev libboost-filesystem-dev libboost-thread-dev libboost-test-dev libsqlite3-dev libdb5.3++-dev
+
+      # mastercoin-core configure hard-requires cargo: the consensus FFI
+      # staticlib is built by cargo and linked into omnicored (see
+      # configure.ac and src/Makefile.omnicore.include). Same pinned
+      # toolchain action as linux-ci.yml.
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Build mastercoin-core (PR head)
+        run: |
+          ./autogen.sh
+          ./configure --without-gui --disable-bench --with-incompatible-bdb
+          make -j"$(nproc)" src/omnicored
+
+      # Same staging as upstream so the differential job needs no apt
+      # install: binary plus its ldd-resolved runtime libraries.
+      - name: Stage mastercoin binary and runtime libraries
+        run: |
+          mkdir -p artifact/lib
+          cp src/omnicored artifact/omnicored
+          ldd src/omnicored | sed -n 's/.*=> \(\/[^ ]*\).*/\1/p' | while read -r lib; do
+            case "$(basename "$lib")" in
+              libc.so.*|libm.so.*|libpthread.so.*|libdl.so.*|libresolv.so.*|libstdc++.so.*|libgcc_s.so.*) ;;
+              *) cp "$lib" artifact/lib/ ;;
+            esac
+          done
+          test -x artifact/omnicored
+          ls -l artifact artifact/lib
+
+      - name: Upload mastercoin omnicored artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: mastercoin-omnicored-ubuntu-24.04
+          path: artifact/
+          if-no-files-found: error
+
+  differential:
+    needs: [build-upstream, build-mastercoin]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout mastercoin-core (PR head, harness only)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Download upstream omnicored artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: upstream-omnicored-ubuntu-22.04
+          path: upstream-bin
+
+      - name: Download mastercoin omnicored artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: mastercoin-omnicored-ubuntu-24.04
+          path: mastercoin-bin
+
+      # Artifact download does not guarantee the executable bit; restore it
+      # and prove both binaries load with the staged libraries before the
+      # live run, so a transfer problem fails here, not as an RPC difference.
+      - name: Restore executable bits and smoke-test binaries
+        run: |
+          chmod +x upstream-bin/omnicored mastercoin-bin/omnicored
+          LD_LIBRARY_PATH="$GITHUB_WORKSPACE/upstream-bin/lib" ldd upstream-bin/omnicored
+          LD_LIBRARY_PATH="$GITHUB_WORKSPACE/mastercoin-bin/lib" ldd mastercoin-bin/omnicored
+          LD_LIBRARY_PATH="$GITHUB_WORKSPACE/upstream-bin/lib" upstream-bin/omnicored --version
+          LD_LIBRARY_PATH="$GITHUB_WORKSPACE/mastercoin-bin/lib" mastercoin-bin/omnicored --version
+
+      - name: Comparator self-test (no nodes)
+        run: python3 test/functional/omni_rpc_differential.py --self-test
+
+      - name: Run differential harness on regtest
+        run: |
+          echo "upstream_commit=$(cat upstream-bin/upstream-commit.txt)" > omni-rpc-differential-report.json.meta
+          sh contrib/mastercoin/tools/run_omni_rpc_differential.sh \
+            "$GITHUB_WORKSPACE/upstream-bin/omnicored" \
+            "$GITHUB_WORKSPACE/mastercoin-bin/omnicored" \
+            omni-rpc-differential-report.json
+
+      - name: Upload node logs on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: omni-rpc-differential-node-logs
+          path: omni-diff-work/**
+          if-no-files-found: warn
+
+      - name: Upload difference report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: omni-rpc-differential-report
+          path: |
+            omni-rpc-differential-report.json
+            omni-rpc-differential-report.json.meta
+          if-no-files-found: warn
