@@ -8,4 +8,6 @@ export * from "./crypto.mjs";
 export * from "./payment_link.mjs";
 export * from "./catalog.mjs";
 export * from "./discovery.mjs";
+export * from "./sorters.mjs";
+export * from "./records.mjs";
 export * from "./receipt.mjs";
