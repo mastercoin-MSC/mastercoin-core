@@ -2063,3 +2063,650 @@ fn shielded_wallet_prepare_dex_swap_refuses_mainnet_before_pool_traffic() {
         .to_string();
     assert!(!err.contains(REFUSAL), "signet DEX preparation must pass the gate: {err}");
 }
+
+#[test]
+fn propose_shielded_persists_terms_across_restart_and_refuses_unfunded_in_recovery_only() {
+    use mastercoin_shielded::subaddress::ShieldedNetwork;
+    use mastercoin_shielded::wallet_daemon::ShieldedWallet;
+    use mastercoin_swap::dleq::{generate_adaptor_secret, prove_cross_curve_dleq, DEFAULT_DLEQ_ROUNDS};
+    use mastercoin_swap::shielded_leg::ShieldedPoolLeg;
+    use mastercoin_swap::daemon::maker_operator_token_hash;
+    use std::sync::atomic::AtomicUsize;
+
+    let _ = maker_operator_token_hash;
+    let dir = unique_temp_dir("mc-mg-b1-propose-restart");
+    let _ = std::fs::create_dir_all(&dir);
+    let journal = SwapJournal::open(&dir).expect("open journal");
+
+    let maker_view_sk = ed_reduce_mod_l(U256::from_be_bytes(&sha256(b"b1-maker-view-sk")));
+    let maker_view_pk = ed_point_to_bytes(ed_mul_g_ct(maker_view_sk));
+    let mut cfg = maker_config(TaprootNetwork::Signet, MoneroNetwork::Stagenet);
+    cfg.xmr_view_pk = maker_view_pk;
+    cfg.xmr_lock_view_sk_le = Some(maker_view_sk.to_le_bytes());
+
+    let taker_wallet =
+        ShieldedWallet::from_seed(&sha256(b"b1-taker-seed"), "127.0.0.1:1")
+            .with_network(ShieldedNetwork::Signet);
+    let taker_msc1 = taker_wallet
+        .address()
+        .encode_unified_for_network(ShieldedNetwork::Signet)
+        .expect("encode tmsc1");
+
+    let maker_wallet = Arc::new(std::sync::Mutex::new(
+        ShieldedWallet::from_seed(&sha256(b"b1-maker-seed"), "127.0.0.1:1")
+            .with_network(ShieldedNetwork::Signet),
+    ));
+
+    let mut srv1 = MakerSwapServer::start_with_mode(
+        "127.0.0.1:0",
+        cfg.clone(),
+        SwapAssetMode::ShieldedPool {
+            pool_addr: "127.0.0.1:44444".to_string(),
+            asset_id: 31,
+            shielded_amount: 777_000,
+            refund_epoch_delta: 4,
+        },
+        Some(MakerLiveBackend {
+            journal: Some(journal.clone()),
+            btc_rpc: None,
+            xmr_rpc: None,
+            refund_sk: None,
+            xmr_view_sk_le: Some(maker_view_sk.to_le_bytes()),
+            xmr_claim_dest_address: None,
+            btc_min_confs: 1,
+            xmr_min_confs: 10,
+            btc_fee_sats: 500,
+        }),
+        Some(maker_wallet.clone()),
+    )
+    .expect("start srv1");
+
+    let (secret, _, _) = generate_adaptor_secret();
+    let (t_secp, t_ed, proof) =
+        prove_cross_curve_dleq(&secret, cfg.context.as_bytes(), DEFAULT_DLEQ_ROUNDS)
+            .expect("dleq");
+    let proof_bytes =
+        mastercoin_swap::daemon::encode_dleq_proof(&proof).expect("encode dleq");
+    let propose_body = format!(
+        r#"{{"t_secp":"{}","t_ed":"{}","dleq_hex":"{}","taker_msc1_address":"{}"}}"#,
+        hex::encode(&t_secp),
+        hex::encode(&t_ed),
+        hex::encode(&proof_bytes),
+        taker_msc1
+    );
+    let prop_resp = raw_http(
+        &srv1.bind_addr,
+        &format!(
+            "POST /swap/propose_shielded HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{propose_body}",
+            srv1.bind_addr,
+            propose_body.len()
+        ),
+    );
+    assert!(prop_resp.contains("200 OK"), "propose_shielded failed: {prop_resp}");
+    let prop_id_key = r#""proposal_id":""#;
+    let pstart = prop_resp.find(prop_id_key).expect("proposal_id") + prop_id_key.len();
+    let proposal_id_hex = &prop_resp[pstart..pstart + 64];
+    let proposal_id: [u8; 32] = hex::decode(proposal_id_hex).unwrap().try_into().unwrap();
+    srv1.stop();
+
+    // Verify journal persisted the proposed terms without faking a locked swap.
+    let saved = journal.load(&proposal_id).expect("load proposed record");
+    let meta = saved.shielded_swap.expect("shielded_swap metadata persisted");
+    assert!(!meta.is_locked(), "proposed-only metadata must NOT report is_locked()");
+    assert_eq!(meta.taker_msc1_address, taker_msc1);
+    assert_eq!(meta.asset_id, 31);
+    assert_eq!(meta.shielded_amount, 777_000);
+    assert_eq!(meta.pool_addr, "127.0.0.1:44444");
+
+    // Restart under L1Btc mode in recovery-only: proposed-only shielded swap is treated as unfunded (403).
+    let xmr_calls = Arc::new(AtomicUsize::new(0));
+    let xmr_calls_bg = xmr_calls.clone();
+    let xmr_mock = MockHttpServer::start(move |_| {
+        xmr_calls_bg.fetch_add(1, Ordering::SeqCst);
+        r#"{"jsonrpc":"2.0","id":"0","result":{"height":100}}"#.to_string()
+    });
+    let mut cfg2 = maker_config(TaprootNetwork::Signet, MoneroNetwork::Stagenet);
+    cfg2.xmr_view_pk = maker_view_pk;
+    cfg2.xmr_lock_view_sk_le = None;
+    let mut srv_rec = MakerSwapServer::start_recovery_only(
+        "127.0.0.1:0",
+        cfg2,
+        SwapAssetMode::L1Btc,
+        Some(MakerLiveBackend {
+            journal: Some(journal.clone()),
+            btc_rpc: None,
+            xmr_rpc: Some(MoneroWalletRpcClient::new(xmr_mock.addr.clone())),
+            refund_sk: None,
+            xmr_view_sk_le: None,
+            xmr_claim_dest_address: None,
+            btc_min_confs: 1,
+            xmr_min_confs: 10,
+            btc_fee_sats: 500,
+        }),
+        None,
+    )
+    .expect("start recovery srv");
+    let lock_resp = post_operator(
+        &srv_rec.bind_addr,
+        "/swap/lock_shielded",
+        &format!(r#"{{"proposal_id":"{proposal_id_hex}"}}"#),
+    );
+    assert!(
+        lock_resp.contains("403 Forbidden") && lock_resp.contains(REFUSAL),
+        "recovery-only must refuse locking restored proposed-only shielded swap: {lock_resp}"
+    );
+    assert_eq!(xmr_calls.load(Ordering::SeqCst), 0);
+    srv_rec.stop();
+
+    // Restart normally under L1Btc mode (different daemon default) with a shielded wallet:
+    // per-swap terms win so lock_shielded proceeds past mode validation and taker_msc1 check
+    // (failing only on the unreachable XMR RPC / watch-wallet provisioning, NOT missing mode/address).
+    let mut cfg3 = maker_config(TaprootNetwork::Signet, MoneroNetwork::Stagenet);
+    cfg3.xmr_view_pk = maker_view_pk;
+    cfg3.xmr_lock_view_sk_le = None;
+    let mut srv_norm = MakerSwapServer::start_with_mode(
+        "127.0.0.1:0",
+        cfg3,
+        SwapAssetMode::L1Btc,
+        Some(MakerLiveBackend {
+            journal: Some(journal),
+            btc_rpc: None,
+            xmr_rpc: None,
+            refund_sk: None,
+            xmr_view_sk_le: None,
+            xmr_claim_dest_address: None,
+            btc_min_confs: 1,
+            xmr_min_confs: 10,
+            btc_fee_sats: 500,
+        }),
+        Some(maker_wallet),
+    )
+    .expect("start normal srv under L1Btc");
+    let lock_norm = post_operator(
+        &srv_norm.bind_addr,
+        "/swap/lock_shielded",
+        &format!(r#"{{"proposal_id":"{proposal_id_hex}"}}"#),
+    );
+    assert!(
+        !lock_norm.contains("not in shielded swap mode")
+            && !lock_norm.contains("already locked")
+            && !lock_norm.contains("missing taker"),
+        "restored proposed shielded terms must win over L1Btc default mode: {lock_norm}"
+    );
+    srv_norm.stop();
+    let _ = ShieldedPoolLeg::fetch_trusted_pool_id;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn settle_shielded_missing_xmr_config_fails_closed_retains_secret_and_retries() {
+    let dir = unique_temp_dir("mc-mg-b2-settle-shielded");
+    let _ = std::fs::create_dir_all(&dir);
+    let journal = SwapJournal::open(&dir).expect("open journal");
+
+    let swap_id = sha256(b"b2-settle-shielded-swap");
+    let mut rec = shielded_journal_record(swap_id);
+    rec.btc_network = TaprootNetwork::Signet;
+    rec.xmr_network = MoneroNetwork::Stagenet;
+    rec.phase = SwapPhase::XmrFunded;
+    rec.xmr_claim_dest_address = None;
+    use mastercoin_swap::dleq::generate_adaptor_secret;
+    use mastercoin_swap::monero_leg::{combine_monero_spend_keys, monero_public_from_secret_le};
+    let (b2_secret, b2_t_secp, b2_t_ed) = generate_adaptor_secret();
+    let saved_secret = b2_secret.to_secp_scalar().to_be_bytes();
+    let maker_share_le = ed_reduce_mod_l(U256::from_be_bytes(&sha256(b"b2-maker-xmr-share"))).to_le_bytes();
+    let combined_le = combine_monero_spend_keys(Some(&maker_share_le), &saved_secret).expect("combine");
+    rec.secrets.xmr_spend_share_le = Some(maker_share_le);
+    rec.xmr_lock_spend_pk = monero_public_from_secret_le(&combined_le);
+    rec.t_secp = b2_t_secp;
+    rec.t_ed = b2_t_ed;
+    rec.secrets.adaptor_secret_be = Some(saved_secret);
+    rec.xmr_sweep_txid = None;
+    let view_sk = ed_reduce_mod_l(U256::from_be_bytes(&sha256(b"b2-view-sk")));
+    let view_sk_le = view_sk.to_le_bytes();
+    let view_pk = ed_point_to_bytes(ed_mul_g_ct(view_sk));
+    rec.secrets.xmr_view_sk_le = Some(view_sk_le);
+    rec.xmr_lock_view_pk = view_pk;
+    rec.xmr_lock_address = encode_monero_standard_address(
+        MoneroNetwork::Stagenet,
+        &rec.xmr_lock_spend_pk,
+        &view_pk,
+    );
+    let dest_addr =
+        encode_monero_standard_address(MoneroNetwork::Stagenet, &[0x21u8; 32], &[0x22u8; 32]);
+    let lock_addr = rec.xmr_lock_address.clone();
+    journal.save(&rec).expect("save rec");
+
+    let xmr_mock = MockHttpServer::start(move |req| {
+        if req.contains(r#""method":"generate_from_keys""#) || req.contains(r#""method":"open_wallet""#) {
+            format!(r#"{{"jsonrpc":"2.0","id":"0","result":{{"address":"{lock_addr}","info":"ok"}}}}"#)
+        } else if req.contains(r#""method":"refresh""#) {
+            r#"{"jsonrpc":"2.0","id":"0","result":{"blocks_fetched":1}}"#.to_string()
+        } else if req.contains(r#""method":"sweep_all""#) {
+            format!(r#"{{"jsonrpc":"2.0","id":"0","result":{{"tx_hash_list":["{}"]}}}}"#, "f".repeat(64))
+        } else if req.contains(r#""method":"get_transfers""#) {
+            format!(
+                r#"{{"jsonrpc":"2.0","id":"0","result":{{"in":[{{"txid":"{}","amount":100000000000,"confirmations":12,"address":"{lock_addr}","unlock_time":0,"locked":false,"double_spend_seen":false}}]}}}}"#,
+                "a".repeat(64)
+            )
+        } else {
+            r#"{"jsonrpc":"2.0","id":"0","result":{"height":100}}"#.to_string()
+        }
+    });
+
+    // 1. Missing xmr_claim_dest_address -> 503, claimed == false, adaptor_secret_be retained.
+    let mut srv1 = MakerSwapServer::start_recovery_only(
+        "127.0.0.1:0",
+        maker_config(TaprootNetwork::Signet, MoneroNetwork::Stagenet),
+        SwapAssetMode::L1Btc,
+        Some(MakerLiveBackend {
+            journal: Some(journal.clone()),
+            btc_rpc: None,
+            xmr_rpc: Some(MoneroWalletRpcClient::new(xmr_mock.addr.clone())),
+            refund_sk: None,
+            xmr_view_sk_le: Some(view_sk_le),
+            xmr_claim_dest_address: None,
+            btc_min_confs: 1,
+            xmr_min_confs: 10,
+            btc_fee_sats: 500,
+        }),
+        None,
+    )
+    .expect("start srv1");
+    let resp1 = post_operator(
+        &srv1.bind_addr,
+        "/swap/settle_shielded",
+        &format!(r#"{{"proposal_id":"{}"}}"#, hex::encode(&swap_id)),
+    );
+    assert!(resp1.contains("503 Service Unavailable"), "missing xmr_claim_dest must 503: {resp1}");
+    assert!(!srv1.state.lock().unwrap().is_claimed(&swap_id), "must not mark claimed when xmr_claim_dest missing");
+    let after1 = journal.load(&swap_id).expect("reload after1");
+    assert_eq!(after1.phase, SwapPhase::BtcClaimed);
+    assert_eq!(after1.secrets.adaptor_secret_be, Some(saved_secret));
+    srv1.stop();
+
+    // 2. Missing xmr_rpc -> 503, claimed == false, adaptor_secret_be retained.
+    let mut srv2 = MakerSwapServer::start_recovery_only(
+        "127.0.0.1:0",
+        maker_config(TaprootNetwork::Signet, MoneroNetwork::Stagenet),
+        SwapAssetMode::L1Btc,
+        Some(MakerLiveBackend {
+            journal: Some(journal.clone()),
+            btc_rpc: None,
+            xmr_rpc: None,
+            refund_sk: None,
+            xmr_view_sk_le: Some(view_sk_le),
+            xmr_claim_dest_address: Some(dest_addr.clone()),
+            btc_min_confs: 1,
+            xmr_min_confs: 10,
+            btc_fee_sats: 500,
+        }),
+        None,
+    )
+    .expect("start srv2");
+    let resp2 = post_operator(
+        &srv2.bind_addr,
+        "/swap/settle_shielded",
+        &format!(r#"{{"proposal_id":"{}"}}"#, hex::encode(&swap_id)),
+    );
+    assert!(resp2.contains("503 Service Unavailable"), "missing xmr_rpc must 503: {resp2}");
+    assert!(!srv2.state.lock().unwrap().is_claimed(&swap_id), "must not mark claimed when xmr_rpc missing");
+    assert_eq!(
+        journal.load(&swap_id).unwrap().secrets.adaptor_secret_be,
+        Some(saved_secret)
+    );
+    srv2.stop();
+
+    // 3. Retry with BOTH xmr_rpc and xmr_claim_dest_address -> 200 + XmrSwept + secret scrubbed.
+    let mut srv3 = MakerSwapServer::start_recovery_only(
+        "127.0.0.1:0",
+        maker_config(TaprootNetwork::Signet, MoneroNetwork::Stagenet),
+        SwapAssetMode::L1Btc,
+        Some(MakerLiveBackend {
+            journal: Some(journal.clone()),
+            btc_rpc: None,
+            xmr_rpc: Some(MoneroWalletRpcClient::new(xmr_mock.addr.clone())),
+            refund_sk: None,
+            xmr_view_sk_le: Some(view_sk_le),
+            xmr_claim_dest_address: Some(dest_addr),
+            btc_min_confs: 1,
+            xmr_min_confs: 10,
+            btc_fee_sats: 500,
+        }),
+        None,
+    )
+    .expect("start srv3");
+    let resp3 = post_operator(
+        &srv3.bind_addr,
+        "/swap/settle_shielded",
+        &format!(r#"{{"proposal_id":"{}"}}"#, hex::encode(&swap_id)),
+    );
+    assert!(
+        resp3.contains("200 OK") && resp3.contains(&"f".repeat(64)),
+        "retry with full config must sweep and return 200: {resp3}"
+    );
+    assert!(srv3.state.lock().unwrap().is_claimed(&swap_id));
+    let done = journal.load(&swap_id).expect("load final");
+    assert_eq!(done.phase, SwapPhase::XmrSwept);
+    assert_eq!(done.secrets.adaptor_secret_be, None);
+    srv3.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_maker_serve_recovery_only_handles_missing_btc_refund_key_and_isolates_payouts() {
+    use std::sync::atomic::AtomicUsize;
+
+    let dir = unique_temp_dir("mc-mg-b3-cli-recovery");
+    let _ = std::fs::create_dir_all(&dir);
+    let journal = SwapJournal::open(&dir).expect("open journal");
+    let dest_a =
+        encode_monero_standard_address(MoneroNetwork::Stagenet, &[0x41u8; 32], &[0x42u8; 32]);
+
+    // Swap 1: funded shielded swap with NO BTC refund key and payout dest_a.
+    let swap1_id = [0x01u8; 32];
+    let mut s1 = shielded_journal_record(swap1_id);
+    s1.btc_network = TaprootNetwork::Signet;
+    s1.xmr_network = MoneroNetwork::Stagenet;
+    s1.secrets.btc_refund_sk_be = None;
+    s1.xmr_claim_dest_address = Some(dest_a.clone());
+    journal.save(&s1).expect("save s1");
+
+    // Swap 2: funded BTC swap with a valid adaptor presig + completed BIP-340 claim signature
+    // and NO xmr_claim_dest_address of its own.
+    use mastercoin_swap::dleq::generate_adaptor_secret;
+    use mastercoin_swap::secp340::{
+        bip340_adaptor_complete, bip340_adaptor_presign, tapleaf_hash, taproot_tweak_seckey,
+    };
+    let swap2_id = [0x02u8; 32];
+    let s2_internal_sk = Scalar::from_be_bytes_mod_n(&sha256(b"b3-s2-internal"));
+    let s2_refund_sk = Scalar::from_be_bytes_mod_n(&sha256(b"b3-s2-refund"));
+    let s2_desc = TaprootLockDescriptor::derive(
+        TaprootNetwork::Signet,
+        mul_g_ct(s2_internal_sk).x_only_bytes(),
+        mul_g_ct(s2_refund_sk).x_only_bytes(),
+        144,
+    )
+    .expect("s2 desc");
+    let s2_leaf = tapleaf_hash(&s2_desc.refund_script);
+    let (s2_q_sk, _) = taproot_tweak_seckey(s2_internal_sk, Some(&s2_leaf)).expect("tweak");
+    let (s2_secret, s2_t_secp, s2_t_ed) = generate_adaptor_secret();
+    let s2_sighash = sha256(b"b3-swap2-sighash");
+    let s2_presig = bip340_adaptor_presign(
+        s2_q_sk,
+        mul_g_ct(s2_secret.to_secp_scalar()),
+        &s2_sighash,
+        &sha256(b"b3-aux"),
+    )
+    .expect("s2 presig");
+    let s2_sig = bip340_adaptor_complete(
+        &s2_presig,
+        s2_secret.to_secp_scalar(),
+        mul_g_ct(s2_secret.to_secp_scalar()),
+    )
+    .expect("s2 sig");
+    let s2_view_sk = ed_reduce_mod_l(U256::from_be_bytes(&sha256(b"b3-s2-view-sk")));
+    let s2_view_pk = ed_point_to_bytes(ed_mul_g_ct(s2_view_sk));
+    let mut s2 = claim_issued_btc_record(swap2_id, p2tr_spk(0xbb));
+    s2.btc_network = TaprootNetwork::Signet;
+    s2.xmr_network = MoneroNetwork::Stagenet;
+    s2.agg_internal_claim = false;
+    s2.btc_internal_xonly = mul_g_ct(s2_internal_sk).x_only_bytes();
+    s2.btc_refund_xonly = mul_g_ct(s2_refund_sk).x_only_bytes();
+    s2.btc_output_xonly = s2_desc.output_xonly;
+    s2.btc_p2tr_address = s2_desc.address.clone();
+    s2.claim_sighash = s2_sighash;
+    s2.t_secp = s2_t_secp;
+    s2.t_ed = s2_t_ed;
+    s2.presig = Some(s2_presig);
+    s2.secrets.btc_internal_sk_be = Some(s2_internal_sk.to_be_bytes());
+    s2.secrets.btc_refund_sk_be = Some(s2_refund_sk.to_be_bytes());
+    s2.secrets.xmr_view_sk_le = Some(s2_view_sk.to_le_bytes());
+    s2.xmr_lock_view_pk = s2_view_pk;
+    s2.xmr_lock_address =
+        encode_monero_standard_address(MoneroNetwork::Stagenet, &s2.xmr_lock_spend_pk, &s2_view_pk);
+    s2.phase = SwapPhase::XmrFunded;
+    s2.xmr_claim_dest_address = None;
+    journal.save(&s2).expect("save s2");
+
+    let token_path = dir.join("op.tok");
+    std::fs::write(&token_path, OPERATOR_TOKEN).expect("write token");
+
+    let sweep_calls = Arc::new(AtomicUsize::new(0));
+    let sweep_calls_bg = sweep_calls.clone();
+    let xmr_mock = MockHttpServer::start(move |req| {
+        if req.contains(r#""method":"sweep_all""#) {
+            sweep_calls_bg.fetch_add(1, Ordering::SeqCst);
+        }
+        r#"{"jsonrpc":"2.0","id":"0","result":{"height":100}}"#.to_string()
+    });
+
+    let probe = TcpListener::bind("127.0.0.1:0").expect("pick port");
+    let bind_addr = probe.local_addr().unwrap().to_string();
+    drop(probe);
+
+    let bin = env!("CARGO_BIN_EXE_mastercoin-swap");
+    let mut child = Command::new(bin)
+        .args([
+            "maker-serve",
+            "--recovery-only",
+            "--journal-dir",
+            dir.to_str().unwrap(),
+            "--bind",
+            &bind_addr,
+            "--operator-token-file",
+            token_path.to_str().unwrap(),
+            "--xmr-rpc",
+            &xmr_mock.addr,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn maker-serve --recovery-only");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut ready = false;
+    while Instant::now() < deadline {
+        if let Ok(Some(status)) = child.try_wait() {
+            let out = child.wait_with_output().unwrap();
+            panic!(
+                "maker-serve --recovery-only exited early ({status}): stdout={} stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        if TcpStream::connect(&bind_addr).is_ok() {
+            ready = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(ready, "maker-serve --recovery-only never bound {bind_addr}");
+
+    // Swap 2 has no xmr_claim_dest_address of its own; Swap 1's dest_a must NOT leak onto it.
+    let resp = post_operator(
+        &bind_addr,
+        "/swap/settle",
+        &format!(
+            r#"{{"swap_id":"{}","bip340_sig":"{}"}}"#,
+            hex::encode(&swap2_id),
+            hex::encode(&s2_sig)
+        ),
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(
+        resp.contains("503 Service Unavailable"),
+        "swap2 settle without its own xmr_claim_dest must 503 (no dest_a bleed): {resp}"
+    );
+    assert_eq!(
+        sweep_calls.load(Ordering::SeqCst),
+        0,
+        "dest_a from swap1 must never trigger a sweep for swap2"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn evm_adapter_refuses_connected_mainnet_rpc_despite_testnet_chain_config() {
+    use mastercoin_swap::adapter::evm::{EvmAdapter, EvmLockHandle, EvmLockParams};
+    use mastercoin_swap::adapter::CounterpartySettlementAdapter;
+
+    let rpc = MockHttpServer::start(|req| {
+        if req.contains("eth_chainId") {
+            r#"{"jsonrpc":"2.0","id":1,"result":"0xa4b1"}"#.to_string() // Arbitrum One (mainnet)
+        } else {
+            r#"{"jsonrpc":"2.0","id":1,"result":"0x6000"}"#.to_string()
+        }
+    });
+    let adapter = EvmAdapter::new(421614, format!("http://{}", rpc.addr), [7u8; 20])
+        .expect("testnet adapter constructs")
+        .with_signer_sk(Scalar::from_be_bytes_mod_n(&sha256(b"mg-evm-signer")));
+    let params = EvmLockParams {
+        chain_id: 421614,
+        escrow: [7u8; 20],
+        asset: [0u8; 20],
+        amount_atomic: 1_000_000,
+        monero_network: MoneroNetwork::Stagenet,
+        xmr_amount_piconero: 1,
+        depositor: hex::decode("c0925c3b174bd53e1d2c0c5070dac9b28fb008f0").unwrap().try_into().unwrap(),
+        recipient: [2u8; 20],
+        claim_commitment: [3u8; 20],
+        refund_commitment: [4u8; 20],
+        t0: 1_700_000_000,
+        t1: 1_700_100_000,
+        quote_nonce: [5u8; 32],
+    };
+    let err1 = adapter
+        .fund_counterparty_lock(&params)
+        .expect_err("must refuse connected Arbitrum One mainnet RPC")
+        .to_string();
+    assert!(err1.contains(REFUSAL), "unexpected fund error: {err1}");
+
+    let handle = EvmLockHandle {
+        swap_id: [0xaa; 32],
+        nonce: 0,
+        lock_tx_hash: "0x01".into(),
+        lock_block: 1,
+    };
+    let err2 = adapter
+        .signal_xmr_locked_ready(&params, &handle)
+        .expect_err("signal_ready must refuse connected mainnet RPC")
+        .to_string();
+    assert!(err2.contains(REFUSAL), "unexpected signal_ready error: {err2}");
+}
+
+#[test]
+fn solana_adapter_refuses_connected_mainnet_rpc_despite_devnet_cluster_config() {
+    use mastercoin_swap::adapter::solana::{
+        SolanaAdapter, SolanaCluster, SolanaLockHandle, SolanaLockParams,
+    };
+    use mastercoin_swap::adapter::CounterpartySettlementAdapter;
+
+    let rpc = MockHttpServer::start(|req| {
+        if req.contains("getGenesisHash") {
+            r#"{"jsonrpc":"2.0","id":1,"result":"5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"}"#.to_string()
+        } else {
+            r#"{"jsonrpc":"2.0","id":1,"result":1}"#.to_string()
+        }
+    });
+    let adapter = SolanaAdapter::new(
+        SolanaCluster::Devnet,
+        format!("http://{}", rpc.addr),
+        [9u8; 32],
+    );
+    let params = SolanaLockParams {
+        cluster: SolanaCluster::Devnet,
+        program_id: [9u8; 32],
+        mint: [0u8; 32],
+        amount_atomic: 1_000_000,
+        monero_network: MoneroNetwork::Stagenet,
+        xmr_amount_piconero: 1,
+        depositor: [1u8; 32],
+        recipient: [2u8; 32],
+        claim_pk_ed: [3u8; 32],
+        refund_pk_ed: [4u8; 32],
+        t0: 1_700_000_000,
+        t1: 1_700_100_000,
+        quote_nonce: [5u8; 32],
+    };
+    let err1 = adapter
+        .fund_counterparty_lock(&params)
+        .expect_err("must refuse connected Solana MainnetBeta genesis hash")
+        .to_string();
+    assert!(err1.contains(REFUSAL), "unexpected fund error: {err1}");
+
+    let handle = SolanaLockHandle {
+        swap_id: [0xbb; 32],
+        escrow_pda: [0xcc; 32],
+        lock_signature: "sig".into(),
+        lock_slot: 1,
+    };
+    let err2 = adapter
+        .signal_xmr_locked_ready(&params, &handle)
+        .expect_err("signal_ready must refuse connected Solana MainnetBeta genesis hash")
+        .to_string();
+    assert!(err2.contains(REFUSAL), "unexpected signal_ready error: {err2}");
+}
+
+#[test]
+fn shielded_pool_leg_refuses_mainnet_unknown_address_and_mainnet_wallet() {
+    use mastercoin_shielded::subaddress::ShieldedNetwork;
+    use mastercoin_shielded::wallet_daemon::ShieldedWallet;
+    use mastercoin_swap::shielded_leg::ShieldedPoolLeg;
+    use mastercoin_swap::swap_leg::SwapLeg;
+    use std::sync::atomic::AtomicUsize;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_bg = calls.clone();
+    let pool = MockHttpServer::start(move |_| {
+        calls_bg.fetch_add(1, Ordering::SeqCst);
+        "{}".to_string()
+    });
+
+    let signet_wallet = Arc::new(std::sync::Mutex::new(
+        ShieldedWallet::from_seed(&sha256(b"mg-s-w"), pool.addr.clone())
+            .with_network(ShieldedNetwork::Signet),
+    ));
+    let signet_addr = signet_wallet
+        .lock()
+        .unwrap()
+        .address()
+        .encode_unified_for_network(ShieldedNetwork::Signet)
+        .unwrap();
+    let mainnet_wallet = Arc::new(std::sync::Mutex::new(
+        ShieldedWallet::from_seed(&sha256(b"mg-m-w"), pool.addr.clone())
+            .with_network(ShieldedNetwork::Mainnet),
+    ));
+    let mainnet_addr = mainnet_wallet.lock().unwrap().address().encode_unified().unwrap();
+
+    for (label, addr, w_opt) in [
+        ("mainnet taker addr", mainnet_addr, Some(signet_wallet.clone())),
+        ("unknown taker addr", "bogus1qqqq".to_string(), Some(signet_wallet)),
+        ("mainnet maker wallet", signet_addr, Some(mainnet_wallet)),
+    ] {
+        let leg = ShieldedPoolLeg {
+            pool_addr: pool.addr.clone(),
+            expected_pool_id: [1u8; 32],
+            socks5_proxy: None,
+            swap_id: [2u8; 32],
+            asset_id: 31,
+            expected_amount: 1000,
+            t_secp: valid_compressed(b"mg-sh-t"),
+            expected_t_ed: None,
+            taker_msc1_address: addr,
+            taker_wallet: None,
+            maker_wallet: w_opt,
+        };
+        assert!(
+            leg.lock_address().unwrap_err().to_string().contains(REFUSAL),
+            "{label}: lock_address must refuse with mainnet gate"
+        );
+        assert!(
+            leg.verify_lock(1000).unwrap_err().to_string().contains(REFUSAL),
+            "{label}: verify_lock must refuse with mainnet gate"
+        );
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "no pool traffic allowed");
+}
+

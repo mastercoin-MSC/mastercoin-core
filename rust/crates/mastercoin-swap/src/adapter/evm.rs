@@ -870,6 +870,7 @@ impl EvmAdapter {
         ensure_evm_chain_allowed_for_new_swap(self.chain.chain_id)?;
         ensure_evm_chain_allowed_for_new_swap(p.chain_id)?;
         ensure_xmr_network_allowed_for_new_swap(p.monero_network)?;
+        verify_evm_rpc_chain_id(&self.rpc_client(), self.chain.chain_id)?;
         self.validate_params(p)?;
         // Fail closed on empty or mismatched escrow bytecode before sending lock() / ETH.
         self.verify_escrow_bytecode("latest")?;

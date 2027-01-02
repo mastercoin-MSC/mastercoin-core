@@ -245,6 +245,13 @@ pub struct ShieldedJournalMeta {
     pub taker_msc1_address: String,
 }
 
+impl ShieldedJournalMeta {
+    /// True once the maker has locked the shielded swap on the pool (not merely proposed it).
+    pub fn is_locked(&self) -> bool {
+        self.shielded_swap_id != [0u8; 32] && self.refund_epoch > 0
+    }
+}
+
 /// Complete crash-recoverable swap state record.
 #[derive(Clone, Debug)]
 pub struct SwapJournalRecord {

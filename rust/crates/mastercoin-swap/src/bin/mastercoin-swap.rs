@@ -26,7 +26,7 @@ use mastercoin_swap::dleq::{
     ed_mul_g_ct, ed_point_to_bytes, ed_reduce_mod_l, fill_os_random, generate_adaptor_secret,
     prove_cross_curve_dleq, verify_cross_curve_dleq, DEFAULT_DLEQ_ROUNDS, U256,
 };
-use mastercoin_swap::journal::{SwapJournal, SwapRole};
+use mastercoin_swap::journal::{ShieldedJournalMeta, SwapJournal, SwapRole};
 use mastercoin_swap::live::{resume_swap_from_journal, DEFAULT_BTC_SWEEP_MIN_CONFS};
 use mastercoin_swap::monero_leg::{
     encode_monero_standard_address, MoneroNetwork, MoneroWalletRpcClient,
@@ -651,6 +651,7 @@ fn run(args: &[String]) -> Result<(), String> {
             // without mixing their amounts, fees, or destinations.
             let mut recovery_defaults: Option<mastercoin_swap::journal::SwapJournalRecord> =
                 None;
+            let mut live_refund_sk: Option<Scalar> = None;
             let (internal_sk, mut refund_sk, refund_xonly, view_sk_le, xmr_view_pk) =
                 if recovery_only {
                     let dir = journal_dir.clone().ok_or(
@@ -667,10 +668,13 @@ fn run(args: &[String]) -> Result<(), String> {
                         .filter(|r| {
                             r.role == SwapRole::Maker
                                 && !r.phase.is_terminal()
-                                && r.secrets.btc_internal_sk_be.is_some()
+                                && (r.secrets.btc_internal_sk_be.is_some()
+                                    || r.secrets.xmr_spend_share_le.is_some())
                                 && (r.btc_funding_txid.is_some()
                                     || r.xmr_lock_txid.is_some()
-                                    || r.shielded_swap.is_some())
+                                    || r.shielded_swap
+                                        .as_ref()
+                                        .is_some_and(ShieldedJournalMeta::is_locked))
                         })
                         .collect();
                     let rec = funded.first().ok_or(
@@ -707,20 +711,53 @@ fn run(args: &[String]) -> Result<(), String> {
                     btc_sats = rec.btc_amount_sats;
                     xmr_piconero = rec.xmr_amount_piconero;
                     csv_blocks = rec.csv_refund_blocks;
-                    let internal_sk =
-                        Scalar::from_be_bytes_mod_n(&rec.secrets.btc_internal_sk_be.unwrap());
-                    let refund_sk = Scalar::from_be_bytes_mod_n(
-                        &rec.secrets.btc_refund_sk_be.ok_or(
-                            "maker-serve --recovery-only: journaled maker swap has no persisted refund secret",
-                        )?,
-                    );
-                    let refund_xonly = mul_g_ct(refund_sk).x_only_bytes();
-                    if refund_xonly != rec.btc_refund_xonly {
-                        return Err(
-                            "maker-serve --recovery-only: persisted refund secret does not match the journaled refund key"
-                                .to_string(),
-                        );
+                    let internal_sk = match funded
+                        .iter()
+                        .find_map(|r| r.secrets.btc_internal_sk_be)
+                    {
+                        Some(sk_be) => Scalar::from_be_bytes_mod_n(&sk_be),
+                        None => {
+                            let mut seed = [0u8; 32];
+                            fill_os_random(&mut seed);
+                            let s = Scalar::from_be_bytes_mod_n(&seed);
+                            scrub_bytes(&mut seed);
+                            if s.is_zero() {
+                                Scalar::ONE
+                            } else {
+                                s
+                            }
+                        }
+                    };
+                    let mut first_valid_refund: Option<(Scalar, [u8; 32])> = None;
+                    for r in &funded {
+                        if let Some(sk_be) = r.secrets.btc_refund_sk_be {
+                            let sk = Scalar::from_be_bytes_mod_n(&sk_be);
+                            let xonly = mul_g_ct(sk).x_only_bytes();
+                            if xonly != r.btc_refund_xonly {
+                                return Err(
+                                    "maker-serve --recovery-only: persisted refund secret does not match the journaled refund key"
+                                        .to_string(),
+                                );
+                            }
+                            if first_valid_refund.is_none() {
+                                first_valid_refund = Some((sk, xonly));
+                            }
+                        }
                     }
+                    let (refund_sk, refund_xonly) = match first_valid_refund {
+                        Some((sk, xonly)) => {
+                            live_refund_sk = Some(sk);
+                            (sk, xonly)
+                        }
+                        None => {
+                            let mut seed = [0u8; 32];
+                            fill_os_random(&mut seed);
+                            let sk = Scalar::from_be_bytes_mod_n(&seed);
+                            scrub_bytes(&mut seed);
+                            let sk = if sk.is_zero() { Scalar::ONE } else { sk };
+                            (sk, mul_g_ct(sk).x_only_bytes())
+                        }
+                    };
                     // The master view secret is never journaled; the
                     // daemon recovers each swap's per-swap view secret
                     // from its journal record instead.
@@ -747,21 +784,17 @@ fn run(args: &[String]) -> Result<(), String> {
                     for buf in [&mut seed1, &mut seed2, &mut seed3] {
                         scrub_bytes(buf);
                     }
+                    live_refund_sk = Some(refund_sk);
                     (internal_sk, refund_sk, refund_xonly, Some(view_sk_le), xmr_view_pk)
                 };
             let btc_rpc_ep = flag_value(rest, "--btc-rpc");
             let xmr_rpc_ep = flag_value(rest, "--xmr-rpc");
             let socks5 = flag_value(rest, "--socks5");
             // In recovery-only mode, saved per-swap values are the
-            // defaults whenever a flag is omitted: resetting the fee
-            // or confirmation floors (or dropping the sweep
-            // destination) at restart would change transactions that
-            // were already pre-signed against the saved values.
-            let xmr_claim_dest = flag_value(rest, "--xmr-claim-dest").or_else(|| {
-                recovery_defaults
-                    .as_ref()
-                    .and_then(|r| r.xmr_claim_dest_address.clone())
-            });
+            // defaults whenever a flag is omitted for fee/confirmation
+            // floors. Never promote one swap's `xmr_claim_dest_address`
+            // into a daemon-wide fallback or payouts bleed across swaps!
+            let xmr_claim_dest = flag_value(rest, "--xmr-claim-dest");
             let btc_min_confs: u64 = match flag_value(rest, "--btc-min-confs") {
                 Some(s) => s.parse().map_err(|_| "invalid --btc-min-confs integer")?,
                 None => recovery_defaults
@@ -942,7 +975,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     journal,
                     btc_rpc,
                     xmr_rpc,
-                    refund_sk: Some(refund_sk),
+                    refund_sk: live_refund_sk,
                     xmr_view_sk_le: view_sk_le,
                     xmr_claim_dest_address: xmr_claim_dest,
                     btc_min_confs,
@@ -951,6 +984,9 @@ fn run(args: &[String]) -> Result<(), String> {
                 })
             } else {
                 refund_sk.zeroize();
+                if let Some(sk) = live_refund_sk.as_mut() {
+                    sk.zeroize();
+                }
                 None
             };
 

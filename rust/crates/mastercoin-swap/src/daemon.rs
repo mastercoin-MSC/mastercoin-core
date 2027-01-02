@@ -1222,12 +1222,13 @@ impl MakerSwapState {
                 .unwrap_or_else(|| self.config.xmr_spend_share_le_for_swap(&rec.swap_id));
             let (shielded_swap_id, shielded_expected_pool_id, shielded_refund_epoch, taker_msc1) =
                 match &rec.shielded_swap {
-                    Some(meta) => (
+                    Some(meta) if meta.is_locked() => (
                         Some(meta.shielded_swap_id),
                         Some(meta.expected_pool_id),
                         Some(meta.refund_epoch),
                         Some(meta.taker_msc1_address.clone()),
                     ),
+                    Some(meta) => (None, None, None, Some(meta.taker_msc1_address.clone())),
                     None => (None, None, None, None),
                 };
             let seq = self.alloc_seq();
@@ -1264,7 +1265,8 @@ impl MakerSwapState {
                     shielded_swap_id,
                     shielded_expected_pool_id,
                     shielded_refund_epoch,
-                    claimed: matches!(rec.phase, SwapPhase::BtcClaimed),
+                    claimed: matches!(rec.phase, SwapPhase::BtcClaimed)
+                        && (rec.shielded_swap.is_none() || rec.xmr_sweep_txid.is_some()),
                     extracted_ed_verified: false,
                     btc_fund_in_progress: false,
                     btc_network: rec.btc_network,
@@ -1288,7 +1290,10 @@ impl MakerSwapState {
                     btc_funding_sats: rec.btc_funding_sats,
                     restored_unfunded: rec.btc_funding_txid.is_none()
                         && rec.xmr_lock_txid.is_none()
-                        && rec.shielded_swap.is_none(),
+                        && !rec
+                            .shielded_swap
+                            .as_ref()
+                            .is_some_and(ShieldedJournalMeta::is_locked),
                     // A claim issued before the restart stays issued:
                     // its sighash and pre-signature are immutable, so a
                     // later claim_presig call can only return them or be
@@ -4605,7 +4610,7 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                 s_hat: [0u8; 32],
                 negated_t: false,
             },
-            taker_msc1_address: Some(taker_msc1),
+            taker_msc1_address: Some(taker_msc1.clone()),
             shielded_lock_in_progress: false,
             shielded_swap_id: None,
             shielded_expected_pool_id: None,
@@ -4646,7 +4651,15 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                 }),
                 _ => None,
             },
-            shielded_meta: None,
+            shielded_meta: Some(ShieldedJournalMeta {
+                pool_addr: pool_addr.clone(),
+                expected_pool_id: [0u8; 32],
+                shielded_swap_id: [0u8; 32],
+                asset_id,
+                shielded_amount,
+                refund_epoch: 0,
+                taker_msc1_address: taker_msc1.clone(),
+            }),
             btc_refund_txid: None,
             btc_refund_dest_spk: None,
             xmr_refund_sweep_txid: None,
@@ -5153,7 +5166,9 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         };
         let expected_pool_id = rec_snapshot.shielded_expected_pool_id.unwrap_or([0u8; 32]);
 
-        if rec_snapshot.claimed {
+        if rec_snapshot.claimed
+            && (live_snapshot.is_none() || rec_snapshot.xmr_sweep_txid.is_some())
+        {
             zeroize_bytes(&mut maker_xmr_share_le);
             let sweep_field = match &rec_snapshot.xmr_sweep_txid {
                 Some(txid) => format!(r#","xmr_sweep_txid":"{}""#, json_escape(txid)),
@@ -5167,98 +5182,103 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             return;
         }
 
-        // Authoritatively fetch the settled Schnorr balance signature from `ShieldedPoolServer`,
-        // extract `t = s - s_hat (mod N)`, and verify cross-curve equality `t * G_ed == T_ed`!
-        let leg = ShieldedPoolLeg {
-            pool_addr,
-            expected_pool_id,
-            socks5_proxy: socks5_opt,
-            swap_id: shielded_swap_id,
-            asset_id,
-            expected_amount: shielded_amount,
-            t_secp: rec_snapshot.t_secp,
-            expected_t_ed: Some(rec_snapshot.t_ed),
-            taker_msc1_address: rec_snapshot.taker_msc1_address.clone().unwrap_or_default(),
-            taker_wallet: None,
-            maker_wallet: None,
-        };
-        let dummy_claim = ClaimArtifact {
-            txid_or_hex: String::new(),
-            revealed_secret: None,
-        };
-        let mut t_be = match leg.extract_secret_from_claim(&dummy_claim) {
-            Ok(s) => s,
-            Err(e) => {
+        // Reuse a previously persisted adaptor secret on retries so an already-settled
+        // shielded pool swap remains recoverable even if the pool RPC is temporarily down.
+        let mut t_be = if let Some(saved) = rec_snapshot.adaptor_secret_be {
+            let Some(mut saved_scalar) = Scalar::from_be_bytes_exact(&saved) else {
                 zeroize_bytes(&mut maker_xmr_share_le);
-                write_error(stream, "400 Bad Request", &e.to_string());
+                write_error(
+                    stream,
+                    "400 Bad Request",
+                    "persisted adaptor_secret_be is not a canonical secp256k1 scalar",
+                );
+                return;
+            };
+            let matches = extract_cross_curve_scalar(
+                saved_scalar,
+                &rec_snapshot.t_secp,
+                &rec_snapshot.t_ed,
+            )
+            .is_some();
+            saved_scalar.zeroize();
+            if !matches {
+                zeroize_bytes(&mut maker_xmr_share_le);
+                write_error(
+                    stream,
+                    "400 Bad Request",
+                    "persisted adaptor_secret_be does not match swap commitments (t_secp, t_ed)",
+                );
                 return;
             }
-        };
-
-        let mut xmr_sweep_txid: Option<String> = None;
-        if let Some(live) = &live_snapshot {
-            let sweep_dest = rec_snapshot
-                .xmr_claim_dest_address
-                .as_ref()
-                .or(live.xmr_claim_dest_address.as_ref());
-            if let (Some(xmr_rpc), Some(view_sk_le), Some(dest_addr)) = (
-                &live.xmr_rpc,
-                swap_view_sk_le,
-                sweep_dest,
-            ) {
-                let view_pk = rec_snapshot.xmr_lock_view_pk;
-                let wallet_name =
-                    format!("maker-shielded-sweep-{}", &hex::encode(&shielded_swap_id)[..16]);
-                let sweep_res = {
-                    let _xmr_guard = xmr_rpc_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                    sweep_monero_lock_with_secret(
-                        xmr_rpc,
-                        xmr_net,
-                        &rec_snapshot.xmr_lock_spend_pk,
-                        &view_pk,
-                        Some(&maker_xmr_share_le),
-                        &view_sk_le,
-                        rec_snapshot.xmr_restore_height.unwrap_or(0),
-                        &wallet_name,
-                        "",
-                        dest_addr,
-                        &t_be,
-                        false,
-                        Duration::from_secs(2),
-                        Duration::from_secs(60),
-                    )
-                };
-                match sweep_res {
-                    Ok(txid) => xmr_sweep_txid = Some(txid),
-                    Err(e) => {
-                        zeroize_bytes(&mut t_be);
-                        zeroize_bytes(&mut maker_xmr_share_le);
-                        write_error(stream, "502 Bad Gateway", &format!("xmr sweep failed: {e}"));
-                        return;
-                    }
+            saved
+        } else {
+            // Authoritatively fetch the settled Schnorr balance signature from `ShieldedPoolServer`,
+            // extract `t = s - s_hat (mod N)`, and verify cross-curve equality `t * G_ed == T_ed`!
+            let leg = ShieldedPoolLeg {
+                pool_addr,
+                expected_pool_id,
+                socks5_proxy: socks5_opt,
+                swap_id: shielded_swap_id,
+                asset_id,
+                expected_amount: shielded_amount,
+                t_secp: rec_snapshot.t_secp,
+                expected_t_ed: Some(rec_snapshot.t_ed),
+                taker_msc1_address: rec_snapshot.taker_msc1_address.clone().unwrap_or_default(),
+                taker_wallet: None,
+                maker_wallet: None,
+            };
+            let dummy_claim = ClaimArtifact {
+                txid_or_hex: String::new(),
+                revealed_secret: None,
+            };
+            match leg.extract_secret_from_claim(&dummy_claim) {
+                Ok(s) => s,
+                Err(e) => {
+                    zeroize_bytes(&mut maker_xmr_share_le);
+                    write_error(stream, "400 Bad Request", &e.to_string());
+                    return;
                 }
             }
-        }
-        zeroize_bytes(&mut t_be);
-        zeroize_bytes(&mut maker_xmr_share_le);
-
-        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(rec) = st.records.get_mut(&proposal_key) else {
-            write_error(stream, "404 Not Found", "unknown proposal_id");
-            return;
         };
-        let final_sweep_txid = if !rec.claimed {
-            rec.claimed = true;
-            rec.extracted_ed_verified = true;
-            rec.xmr_sweep_txid = xmr_sweep_txid;
-            let phase = if rec.xmr_sweep_txid.is_some() {
-                SwapPhase::XmrSwept
-            } else {
-                SwapPhase::BtcClaimed
+
+        let has_live_backend = live_snapshot.is_some();
+
+        // CRITICAL DURABILITY STEP (B-2): Persist `SwapPhase::BtcClaimed` WITH
+        // `adaptor_secret_be` BEFORE checking live sweep config or calling
+        // `monero-wallet-rpc`, keeping `claimed = false` whenever a live backend
+        // must still sweep XMR so missing config or RPC failure can never strand
+        // the secret or falsely report settlement complete.
+        {
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(rec) = st.records.get_mut(&proposal_key) else {
+                zeroize_bytes(&mut t_be);
+                zeroize_bytes(&mut maker_xmr_share_le);
+                write_error(stream, "404 Not Found", "unknown proposal_id");
+                return;
             };
+            if rec.claimed && (!has_live_backend || rec.xmr_sweep_txid.is_some()) {
+                zeroize_bytes(&mut t_be);
+                zeroize_bytes(&mut maker_xmr_share_le);
+                let sweep_field = match &rec.xmr_sweep_txid {
+                    Some(txid) => format!(r#","xmr_sweep_txid":"{}""#, json_escape(txid)),
+                    None => String::new(),
+                };
+                let resp = format!(
+                    r#"{{"ok":true,"swap_id":"{}","status":"claimed","cross_curve_secret_verified":true{sweep_field}}}"#,
+                    hex::encode(&shielded_swap_id)
+                );
+                write_json(stream, "200 OK", &resp);
+                return;
+            }
+            rec.extracted_ed_verified = true;
+            rec.adaptor_secret_be = Some(t_be);
+            if !has_live_backend {
+                rec.claimed = true;
+            }
             let rec_clone = rec.clone();
-            let sweep = rec.xmr_sweep_txid.clone();
-            if let Err(e) = st.persist_record(&proposal_key, &rec_clone, phase) {
+            if let Err(e) = st.persist_record(&proposal_key, &rec_clone, SwapPhase::BtcClaimed) {
+                zeroize_bytes(&mut t_be);
+                zeroize_bytes(&mut maker_xmr_share_le);
                 write_error(
                     stream,
                     "500 Internal Server Error",
@@ -5266,18 +5286,112 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                 );
                 return;
             }
-            sweep
-        } else {
-            rec.xmr_sweep_txid.clone()
+        }
+
+        if !has_live_backend {
+            zeroize_bytes(&mut t_be);
+            zeroize_bytes(&mut maker_xmr_share_le);
+            let resp = format!(
+                r#"{{"ok":true,"swap_id":"{}","status":"claimed","cross_curve_secret_verified":true}}"#,
+                hex::encode(&shielded_swap_id)
+            );
+            write_json(stream, "200 OK", &resp);
+            return;
+        }
+
+        let live = live_snapshot.as_ref().unwrap();
+        let sweep_dest = rec_snapshot
+            .xmr_claim_dest_address
+            .as_ref()
+            .or(live.xmr_claim_dest_address.as_ref());
+        let (Some(xmr_rpc), Some(view_sk_le), Some(dest_addr)) =
+            (&live.xmr_rpc, swap_view_sk_le, sweep_dest)
+        else {
+            zeroize_bytes(&mut t_be);
+            zeroize_bytes(&mut maker_xmr_share_le);
+            write_error(
+                stream,
+                "503 Service Unavailable",
+                "settle_shielded cannot sweep XMR (missing live monero-wallet-rpc, verified per-swap view secret, or xmr_claim_dest_address); adaptor secret journaled and swap not marked claimed",
+            );
+            return;
         };
 
-        let sweep_field = match final_sweep_txid {
-            Some(txid) => format!(r#","xmr_sweep_txid":"{}""#, json_escape(&txid)),
-            None => String::new(),
+        let view_pk = rec_snapshot.xmr_lock_view_pk;
+        let wallet_name =
+            format!("maker-shielded-sweep-{}", &hex::encode(&shielded_swap_id)[..16]);
+        let sweep_txid = {
+            let _xmr_guard = xmr_rpc_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            {
+                let st = state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(rec) = st.records.get(&proposal_key) {
+                    if rec.claimed && rec.xmr_sweep_txid.is_some() {
+                        zeroize_bytes(&mut t_be);
+                        zeroize_bytes(&mut maker_xmr_share_le);
+                        let txid = rec.xmr_sweep_txid.as_deref().unwrap_or_default();
+                        let resp = format!(
+                            r#"{{"ok":true,"swap_id":"{}","status":"claimed","cross_curve_secret_verified":true,"xmr_sweep_txid":"{}"}}"#,
+                            hex::encode(&shielded_swap_id),
+                            json_escape(txid)
+                        );
+                        write_json(stream, "200 OK", &resp);
+                        return;
+                    }
+                }
+            }
+            let sweep_res = sweep_monero_lock_with_secret(
+                xmr_rpc,
+                xmr_net,
+                &rec_snapshot.xmr_lock_spend_pk,
+                &view_pk,
+                Some(&maker_xmr_share_le),
+                &view_sk_le,
+                rec_snapshot.xmr_restore_height.unwrap_or(0),
+                &wallet_name,
+                "",
+                dest_addr,
+                &t_be,
+                false,
+                Duration::from_secs(2),
+                Duration::from_secs(60),
+            );
+            zeroize_bytes(&mut t_be);
+            zeroize_bytes(&mut maker_xmr_share_le);
+            match sweep_res {
+                Ok(txid) => txid,
+                Err(e) => {
+                    write_error(stream, "502 Bad Gateway", &format!("xmr sweep failed: {e}"));
+                    return;
+                }
+            }
         };
+
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(rec) = st.records.get_mut(&proposal_key) else {
+            write_error(stream, "404 Not Found", "unknown proposal_id");
+            return;
+        };
+        rec.claimed = true;
+        rec.extracted_ed_verified = true;
+        rec.xmr_sweep_txid = Some(sweep_txid.clone());
+        if let Some(sec) = rec.adaptor_secret_be.as_mut() {
+            zeroize_bytes(sec);
+        }
+        rec.adaptor_secret_be = None;
+        let rec_clone = rec.clone();
+        if let Err(e) = st.persist_record(&proposal_key, &rec_clone, SwapPhase::XmrSwept) {
+            write_error(
+                stream,
+                "500 Internal Server Error",
+                &format!("journal save failed: {e}"),
+            );
+            return;
+        }
+
         let resp = format!(
-            r#"{{"ok":true,"swap_id":"{}","status":"claimed","cross_curve_secret_verified":true{sweep_field}}}"#,
-            hex::encode(&shielded_swap_id)
+            r#"{{"ok":true,"swap_id":"{}","status":"claimed","cross_curve_secret_verified":true,"xmr_sweep_txid":"{}"}}"#,
+            hex::encode(&shielded_swap_id),
+            json_escape(&sweep_txid)
         );
         write_json(stream, "200 OK", &resp);
         return;
