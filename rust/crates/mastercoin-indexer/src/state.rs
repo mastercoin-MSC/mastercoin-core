@@ -7,9 +7,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use mastercoin_wire::hash::sha256;
-use mastercoin_wire::{hex, BondWithdrawAction, Network, OmniPayload, PegConfig, PegMode};
+use mastercoin_wire::{hex, AddressKind, BondWithdrawAction, Network, OmniPayload, PegConfig, PegMode};
 
-use crate::parse::{decode_omni_address_bytes, ParsedOmniTx};
+use crate::parse::{decode_omni_address_bytes, is_allowed_output_type, ParsedOmniTx};
 use crate::ductor_witness::DuctorWitnessState;
 use crate::perps_checkpoint::PerpsCheckpointState;
 use crate::pq_recovery::PqRecoveryState;
@@ -1493,9 +1493,12 @@ impl OmniState {
                 if !prop.managed || !authorized || !prop.freezing_enabled {
                     return Err("FreezeTokens requires authorized issuer/delegate with freezing enabled".to_string());
                 }
-                let target = decode_omni_address_bytes(address_bytes, self.network)
-                    .ok_or("FreezeTokens invalid address bytes")?
-                    .encode();
+                let target = decode_freeze_target_address(
+                    address_bytes,
+                    self.network,
+                    block_height,
+                    "FreezeTokens",
+                )?;
                 if !self.frozen.insert((target, *property_id)) {
                     return Err("FreezeTokens target address is already frozen".to_string());
                 }
@@ -1519,9 +1522,12 @@ impl OmniState {
                 if !prop.managed || !authorized || !prop.freezing_enabled {
                     return Err("UnfreezeTokens requires authorized issuer/delegate with freezing enabled".to_string());
                 }
-                let target = decode_omni_address_bytes(address_bytes, self.network)
-                    .ok_or("UnfreezeTokens invalid address bytes")?
-                    .encode();
+                let target = decode_freeze_target_address(
+                    address_bytes,
+                    self.network,
+                    block_height,
+                    "UnfreezeTokens",
+                )?;
                 if !self.frozen.remove(&(target, *property_id)) {
                     return Err("UnfreezeTokens target address is not frozen".to_string());
                 }
@@ -4369,6 +4375,225 @@ mod describe_payload_tests {
             let pkt = payload.encode();
             assert_eq!(pkt[..2], described.0.to_be_bytes(), "{:?}", payload);
             assert_eq!(pkt[2..4], described.1.to_be_bytes(), "{:?}", payload);
+        }
+    }
+}
+
+/// Decode and validate a Type 185/186 Freeze/Unfreeze target address, matching
+/// `src/omnicore/tx.cpp:1151-1175` and `1218-1242`: `WITNESS_V0_BYTE` (`0xFF`)
+/// requires `WITNESS_V0_BLOCK` and `WITNESS_V1_BYTE` (`0xFE`) requires
+/// `WITNESS_V1_BLOCK` (both `NEVER_ACTIVATED_BLOCK` on Mainnet).
+fn decode_freeze_target_address(
+    address_bytes: &[u8],
+    network: Network,
+    block_height: u32,
+    op_name: &str,
+) -> Result<String, String> {
+    let addr = decode_omni_address_bytes(address_bytes, network)
+        .ok_or_else(|| format!("{} invalid address bytes", op_name))?;
+    if matches!(
+        addr.kind,
+        AddressKind::P2wpkh(_) | AddressKind::P2wsh(_) | AddressKind::P2tr(_)
+    ) && !is_allowed_output_type(&addr.kind, network, block_height)
+    {
+        return Err(format!(
+            "{} witness target not activated at block {}",
+            op_name, block_height
+        ));
+    }
+    Ok(addr.encode())
+}
+
+#[cfg(test)]
+mod freeze_witness_activation_tests {
+    use super::*;
+    use mastercoin_wire::address::{OMNI_WITNESS_V0_BYTE, OMNI_WITNESS_V1_BYTE};
+
+    fn setup_freezable_property(network: Network) -> (OmniState, String, u32) {
+        let mut state = OmniState::new(network);
+        let issuer = "1IssuerAddressForFreezeTest".to_string();
+        let prop_id = 3u32;
+        state.properties.insert(
+            prop_id,
+            PropertyInfo {
+                property_id: prop_id,
+                ecosystem: 1,
+                property_type: 2,
+                managed: true,
+                name: "FreezeToken".to_string(),
+                category: "Test".to_string(),
+                subcategory: "Freeze".to_string(),
+                url: String::new(),
+                data: String::new(),
+                issuer: issuer.clone(),
+                delegate: None,
+                freezing_enabled: true,
+                total_tokens: 1_000,
+            },
+        );
+        (state, issuer, prop_id)
+    }
+
+    fn make_tx(sender: &str, payload: OmniPayload) -> ParsedOmniTx {
+        ParsedOmniTx {
+            txid: "aa".repeat(32),
+            sender: sender.to_string(),
+            reference: None,
+            stm_outputs: BTreeMap::new(),
+            payload,
+            raw_payload: Vec::new(),
+            fee_paid: 1_000,
+        }
+    }
+
+    #[test]
+    fn mainnet_rejects_witness_v0_and_v1_freeze_and_unfreeze() {
+        let (mut state, issuer, prop_id) = setup_freezable_property(Network::Mainnet);
+
+        let mut p2wpkh = vec![OMNI_WITNESS_V0_BYTE];
+        p2wpkh.extend_from_slice(&[0x11; 20]);
+        let mut p2wsh = vec![OMNI_WITNESS_V0_BYTE];
+        p2wsh.extend_from_slice(&[0x22; 32]);
+        let mut p2tr = vec![OMNI_WITNESS_V1_BYTE];
+        p2tr.extend_from_slice(&[0x33; 32]);
+
+        for (label, addr_bytes) in [("p2wpkh", p2wpkh), ("p2wsh", p2wsh), ("p2tr", p2tr)] {
+            let freeze_tx = make_tx(
+                &issuer,
+                OmniPayload::FreezeTokens {
+                    property_id: prop_id,
+                    amount: 0,
+                    address_bytes: addr_bytes.clone(),
+                },
+            );
+            let res = state.apply_tx(&freeze_tx, 900_000);
+            assert!(!res.valid, "Mainnet FreezeTokens should reject {}", label);
+            assert!(
+                state.frozen.is_empty(),
+                "self.frozen must remain empty after rejected {}",
+                label
+            );
+
+            // Even if the decoded address were somehow present in self.frozen,
+            // Mainnet UnfreezeTokens must reject it and leave self.frozen untouched.
+            let decoded = decode_omni_address_bytes(&addr_bytes, Network::Mainnet)
+                .unwrap()
+                .encode();
+            state.frozen.insert((decoded.clone(), prop_id));
+            let unfreeze_tx = make_tx(
+                &issuer,
+                OmniPayload::UnfreezeTokens {
+                    property_id: prop_id,
+                    amount: 0,
+                    address_bytes: addr_bytes,
+                },
+            );
+            let res = state.apply_tx(&unfreeze_tx, 900_000);
+            assert!(!res.valid, "Mainnet UnfreezeTokens should reject {}", label);
+            assert!(
+                state.frozen.contains(&(decoded.clone(), prop_id)),
+                "self.frozen must not be mutated by rejected UnfreezeTokens for {}",
+                label
+            );
+            state.frozen.remove(&(decoded, prop_id));
+        }
+    }
+
+    #[test]
+    fn mainnet_allows_p2pkh_and_p2sh_freeze_and_unfreeze() {
+        let (mut state, issuer, prop_id) = setup_freezable_property(Network::Mainnet);
+
+        let mut p2pkh = vec![0x00];
+        p2pkh.extend_from_slice(&[0x44; 20]);
+        let mut p2sh = vec![0x05];
+        p2sh.extend_from_slice(&[0x55; 20]);
+
+        for (label, addr_bytes) in [("p2pkh", p2pkh), ("p2sh", p2sh)] {
+            let expected = decode_omni_address_bytes(&addr_bytes, Network::Mainnet)
+                .unwrap()
+                .encode();
+
+            let freeze_tx = make_tx(
+                &issuer,
+                OmniPayload::FreezeTokens {
+                    property_id: prop_id,
+                    amount: 0,
+                    address_bytes: addr_bytes.clone(),
+                },
+            );
+            let res = state.apply_tx(&freeze_tx, 900_000);
+            assert!(
+                res.valid,
+                "Mainnet FreezeTokens failed for {}: {:?}",
+                label, res.reason
+            );
+            assert!(state.frozen.contains(&(expected.clone(), prop_id)));
+
+            let unfreeze_tx = make_tx(
+                &issuer,
+                OmniPayload::UnfreezeTokens {
+                    property_id: prop_id,
+                    amount: 0,
+                    address_bytes: addr_bytes,
+                },
+            );
+            let res = state.apply_tx(&unfreeze_tx, 900_000);
+            assert!(
+                res.valid,
+                "Mainnet UnfreezeTokens failed for {}: {:?}",
+                label, res.reason
+            );
+            assert!(!state.frozen.contains(&(expected, prop_id)));
+        }
+    }
+
+    #[test]
+    fn regtest_allows_witness_v0_and_v1_freeze_and_unfreeze() {
+        let (mut state, issuer, prop_id) = setup_freezable_property(Network::Regtest);
+
+        let mut p2wpkh = vec![OMNI_WITNESS_V0_BYTE];
+        p2wpkh.extend_from_slice(&[0x11; 20]);
+        let mut p2wsh = vec![OMNI_WITNESS_V0_BYTE];
+        p2wsh.extend_from_slice(&[0x22; 32]);
+        let mut p2tr = vec![OMNI_WITNESS_V1_BYTE];
+        p2tr.extend_from_slice(&[0x33; 32]);
+
+        for (label, addr_bytes) in [("p2wpkh", p2wpkh), ("p2wsh", p2wsh), ("p2tr", p2tr)] {
+            let expected = decode_omni_address_bytes(&addr_bytes, Network::Regtest)
+                .unwrap()
+                .encode();
+
+            let freeze_tx = make_tx(
+                &issuer,
+                OmniPayload::FreezeTokens {
+                    property_id: prop_id,
+                    amount: 0,
+                    address_bytes: addr_bytes.clone(),
+                },
+            );
+            let res = state.apply_tx(&freeze_tx, 100);
+            assert!(
+                res.valid,
+                "Regtest FreezeTokens failed for {}: {:?}",
+                label, res.reason
+            );
+            assert!(state.frozen.contains(&(expected.clone(), prop_id)));
+
+            let unfreeze_tx = make_tx(
+                &issuer,
+                OmniPayload::UnfreezeTokens {
+                    property_id: prop_id,
+                    amount: 0,
+                    address_bytes: addr_bytes,
+                },
+            );
+            let res = state.apply_tx(&unfreeze_tx, 100);
+            assert!(
+                res.valid,
+                "Regtest UnfreezeTokens failed for {}: {:?}",
+                label, res.reason
+            );
+            assert!(!state.frozen.contains(&(expected, prop_id)));
         }
     }
 }
