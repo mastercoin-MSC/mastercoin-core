@@ -646,8 +646,35 @@ impl EvmRpcClient {
         data: &[u8],
         block_tag: &str,
     ) -> Result<Vec<u8>, SwapError> {
+        self.eth_call_inner(None, to, data, block_tag)
+    }
+
+    /// `eth_call` with an explicit `from`, so a state-changing call can be
+    /// dry-run exactly as the signer would execute it. A contract revert
+    /// surfaces as a JSON-RPC error here and never reaches the mempool.
+    pub fn eth_call_from(
+        &self,
+        from: &[u8; 20],
+        to: &[u8; 20],
+        data: &[u8],
+        tag: &str,
+    ) -> Result<Vec<u8>, SwapError> {
+        self.eth_call_inner(Some(from), to, data, tag)
+    }
+
+    fn eth_call_inner(
+        &self,
+        from: Option<&[u8; 20]>,
+        to: &[u8; 20],
+        data: &[u8],
+        block_tag: &str,
+    ) -> Result<Vec<u8>, SwapError> {
+        let from_field = match from {
+            Some(addr) => format!(r#""from":"0x{}", "#, hex::encode(addr)),
+            None => String::new(),
+        };
         let params = format!(
-            r#"[{{"to":"0x{}","data":"0x{}"}},"{block_tag}"]"#,
+            r#"[{{{from_field}"to":"0x{}","data":"0x{}"}},"{block_tag}"]"#,
             hex::encode(to),
             hex::encode(data)
         );
@@ -697,6 +724,15 @@ impl EvmRpcClient {
         hex::decode(stripped).map_err(|e| SwapError::Rpc(format!("invalid eth_getCode hex: {e}")))
     }
 
+    /// Query native balance (wei) at `addr` (`eth_getBalance`).
+    pub fn eth_get_balance(&self, addr: &[u8; 20], block_tag: &str) -> Result<u128, SwapError> {
+        let params = format!(r#"["0x{}","{block_tag}"]"#, hex::encode(addr));
+        let resp = self.call_raw("eth_getBalance", &params)?;
+        let hex_str = extract_json_str(&resp, "result")
+            .ok_or_else(|| SwapError::Rpc(format!("missing result in eth_getBalance: {resp}")))?;
+        parse_hex_u128(&hex_str)
+    }
+
     /// Query `eth_getTransactionReceipt`: returns `Ok(None)` while pending, or
     /// `Ok(Some((block_number, status_ok)))` once mined.
     pub fn eth_get_transaction_receipt_status(
@@ -709,7 +745,7 @@ impl EvmRpcClient {
         }
         let params = format!(r#"["0x{}"]"#, clean.to_ascii_lowercase());
         let resp = self.call_raw("eth_getTransactionReceipt", &params)?;
-        if resp.contains(r#""result":null"#) || resp.contains(r#""result": null"#) {
+        if receipt_result_is_pending_shaped(&resp) {
             return Ok(None);
         }
         let blk_hex = extract_json_str(&resp, "blockNumber").ok_or_else(|| {
@@ -741,7 +777,7 @@ impl EvmRpcClient {
         }
         let params = format!(r#"["0x{}"]"#, clean.to_ascii_lowercase());
         let resp = self.call_raw("eth_getTransactionReceipt", &params)?;
-        if resp.contains(r#""result":null"#) || resp.contains(r#""result": null"#) {
+        if receipt_result_is_pending_shaped(&resp) {
             return Ok(None);
         }
         let blk_hex = extract_json_str(&resp, "blockNumber")
@@ -892,6 +928,71 @@ pub fn parse_eth_address(s: &str) -> Result<[u8; 20], SwapError> {
     Ok(bytes.try_into().unwrap())
 }
 
+fn has_non_null_json_error(resp: &str) -> bool {
+    let key = r#""error""#;
+    let mut offset = 0usize;
+    while let Some(rel) = resp[offset..].find(key) {
+        let pos = offset + rel;
+        let prev = resp[..pos].trim_end().as_bytes().last().copied();
+        offset = pos + key.len();
+        if !matches!(prev, Some(b'{') | Some(b',')) {
+            continue;
+        }
+        let rest = resp[offset..].trim_start();
+        let Some(after_colon) = rest.strip_prefix(':') else {
+            return true;
+        };
+        let after_val = after_colon.trim_start();
+        let Some(tail) = after_val.strip_prefix("null") else {
+            return true;
+        };
+        let next = tail.trim_start().as_bytes().first().copied();
+        if !matches!(next, Some(b',') | Some(b'}')) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Match ONLY explicit pending sentinels (`null`, `"pending"`, `"queued"`)
+/// in an `eth_getTransactionReceipt` JSON-RPC response. Unexpected JSON
+/// types/values (numbers, booleans, arrays, arbitrary strings such as
+/// `"0x0"`, receipt objects, malformed syntax, or error responses) return
+/// `false` so callers fail closed instead of treating corrupt responses
+/// as pending (QA #1109 B-3).
+pub fn receipt_result_is_pending_shaped(resp: &str) -> bool {
+    if has_non_null_json_error(resp) {
+        return false;
+    }
+    let key = r#""result""#;
+    let mut offset = 0usize;
+    while let Some(rel) = resp[offset..].find(key) {
+        let pos = offset + rel;
+        let prev = resp[..pos].trim_end().as_bytes().last().copied();
+        offset = pos + key.len();
+        if !matches!(prev, Some(b'{') | Some(b',')) {
+            continue;
+        }
+        let rest = resp[offset..].trim_start();
+        let Some(after_colon) = rest.strip_prefix(':') else {
+            return false;
+        };
+        let after = after_colon.trim_start();
+        let tail = if let Some(t) = after.strip_prefix("null") {
+            t
+        } else if let Some(t) = after.strip_prefix(r#""pending""#) {
+            t
+        } else if let Some(t) = after.strip_prefix(r#""queued""#) {
+            t
+        } else {
+            return false;
+        };
+        let next = tail.trim_start().as_bytes().first().copied();
+        return matches!(next, Some(b',') | Some(b'}'));
+    }
+    false
+}
+
 fn parse_hex_u64(s: &str) -> Result<u64, SwapError> {
     let stripped = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
     if stripped.is_empty() {
@@ -922,4 +1023,135 @@ fn extract_json_str(json: &str, key: &str) -> Option<String> {
     let inner = &after[1..];
     let end = inner.find('"')?;
     Some(inner[..end].to_string())
+}
+
+#[cfg(test)]
+mod receipt_pending_shape_tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    use super::{receipt_result_is_pending_shaped, EvmRpcClient};
+
+    #[test]
+    fn explicit_pending_sentinels_are_pending_shaped() {
+        for resp in [
+            r#"{"jsonrpc":"2.0","id":1,"result":null}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result": null }"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":"pending"}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result": "queued", "extra":1}"#,
+            r#"{"jsonrpc":"2.0","id":1,"error":null,"result":null}"#,
+        ] {
+            assert!(
+                receipt_result_is_pending_shaped(resp),
+                "explicit pending sentinel must be accepted: {resp}"
+            );
+        }
+    }
+
+    #[test]
+    fn unexpected_or_malformed_receipt_results_fail_closed() {
+        for resp in [
+            r#"{"jsonrpc":"2.0","id":1,"result":"0x0"}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":"0x1"}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":"unknown"}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":"PENDING"}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":"pending_tx"}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":"queued_tx"}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":0}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":123}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":true}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":false}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":[]}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":{}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":{"blockNumber":"0x1","status":"0x1","logs":[]}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":{"status":"0x1"}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":nullified}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":null123}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":::null}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":null"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":null,"error":{"code":-32000,"message":"boom"}}"#,
+            r#"{"jsonrpc":"2.0","id":1}"#,
+            r#"not-json-at-all"#,
+        ] {
+            assert!(
+                !receipt_result_is_pending_shaped(resp),
+                "unexpected/malformed receipt result must fail closed: {resp}"
+            );
+        }
+    }
+
+    fn serve_once(body: &'static str) -> (String, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req = [0u8; 4096];
+            let _ = stream.read(&mut req);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[test]
+    fn receipt_call_sites_fail_closed_on_non_pending_results() {
+        let tx_hash = format!("0x{}", "ab".repeat(32));
+        for pending_body in [
+            r#"{"jsonrpc":"2.0","id":1,"result":null}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":"pending"}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":"queued"}"#,
+        ] {
+            let (url, h) = serve_once(pending_body);
+            assert_eq!(
+                EvmRpcClient::new(url)
+                    .eth_get_transaction_receipt_status(&tx_hash)
+                    .unwrap(),
+                None,
+                "status call site must treat {pending_body} as pending"
+            );
+            h.join().unwrap();
+
+            let (url, h) = serve_once(pending_body);
+            assert_eq!(
+                EvmRpcClient::new(url)
+                    .eth_get_swap_locked_receipt(&tx_hash, &[0xEE; 20])
+                    .unwrap(),
+                None,
+                "swap_locked call site must treat {pending_body} as pending"
+            );
+            h.join().unwrap();
+        }
+
+        for bad_body in [
+            r#"{"jsonrpc":"2.0","id":1,"result":"0x0"}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":42}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":true}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":[]}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":nullified}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":{"status":"0x1"}}"#,
+        ] {
+            let (url, h) = serve_once(bad_body);
+            assert!(
+                EvmRpcClient::new(url)
+                    .eth_get_transaction_receipt_status(&tx_hash)
+                    .is_err(),
+                "status call site must fail closed on {bad_body}"
+            );
+            h.join().unwrap();
+
+            let (url, h) = serve_once(bad_body);
+            assert!(
+                EvmRpcClient::new(url)
+                    .eth_get_swap_locked_receipt(&tx_hash, &[0xEE; 20])
+                    .is_err(),
+                "swap_locked call site must fail closed on {bad_body}"
+            );
+            h.join().unwrap();
+        }
+    }
 }

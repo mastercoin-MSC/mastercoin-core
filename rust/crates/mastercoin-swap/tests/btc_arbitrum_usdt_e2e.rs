@@ -27,10 +27,10 @@ use mastercoin_swap::adapter::evm_rpc::{
     abi_selector, compute_evm_swap_id, swap_locked_event_topic, EvmRpcClient, EvmSwapTuple,
 };
 use mastercoin_swap::btc_evm_swap::{
-    btc_evm_timelocks_for, btc_locker_extract_and_claim_evm, btc_locker_refund_btc,
+    btc_evm_timelocks_for, btc_locker_extract_and_claim_evm_at_time, btc_locker_refund_btc,
     btc_locker_verify_and_presign_claim_at_time, btc_locker_verify_evm_and_fund_btc_at_time,
     derive_btc_evm_lock_bundle_at_time, ensure_safe_btc_claim_window, evm_depositor_lock_asset_at_time,
-    evm_depositor_mark_ready_at_time, evm_depositor_partial_sign_claim, evm_depositor_refund_asset,
+    evm_depositor_mark_ready_at_time, evm_depositor_partial_sign_claim, evm_depositor_refund_asset_at_time,
     evm_depositor_verify_and_claim_btc, musig2_generate_nonce, validate_btc_evm_timelocks_at_time,
     BtcEvmLockBundle, BtcEvmSwapTerms, Musig2PubNonce, Musig2SecNonce,
     DEFAULT_BTC_CLAIM_SAFETY_BLOCKS, DEFAULT_BTC_EVM_CSV_BLOCKS,
@@ -796,7 +796,7 @@ fn test_direct_btc_taproot_to_arbitrum_one_usdt_atomic_swap_e2e() {
     }
 
     // Step 4: Bob extracts `t` from confirmed Bitcoin witness (>= 6 confs) and claims Arbitrum USDT!
-    let evm_claim = btc_locker_extract_and_claim_evm(
+    let evm_claim = btc_locker_extract_and_claim_evm_at_time(
         &btc_rpc,
         &bob_arb,
         &bundle,
@@ -810,6 +810,7 @@ fn test_direct_btc_taproot_to_arbitrum_one_usdt_atomic_swap_e2e() {
         Duration::from_millis(10),
         Duration::from_secs(2),
         None,
+        now_unix,
     )
     .expect("Bob extracts t from BTC and claims Arbitrum USDT");
     assert_eq!(evm_claim.verified_commitment, bundle.evm_params.claim_commitment);
@@ -1020,12 +1021,23 @@ fn test_btc_arbitrum_usdt_adversarial_guards_and_abort_refunds() {
     .expect("Bob CSV BTC refund must succeed at 72 confs");
     assert_eq!(btc_ref.txid.len(), 64);
 
-    let arb_ref = evm_depositor_refund_asset(
+    // QA #1092 blocker 1 - TEST BUG, guard is spec-correct: the RT-C4
+    // refund guard (refund_reveal_safe, unit-pinned in evm.rs) allows an
+    // EVM refund reveal only a full margin before t0 (early abort) or
+    // at/after t1. This test advanced the mock chain only to exactly t0
+    // (to close the early-abort window so Bob could fund BTC), which is
+    // inside the claim window [t0, t1): revealing s_a there would let
+    // the counterparty claim while Alice refunds - a gameable leg,
+    // which the no-gameable-leg standard forbids. The honest refund
+    // remains reachable at/after t1, so advance the mock chain to t1.
+    arb_state.lock().unwrap().block_timestamp = t1;
+    let arb_ref = evm_depositor_refund_asset_at_time(
         &alice_arb,
         &bundle,
         &lock_rcpt.evm_handle,
         &r_sk.to_be_bytes(),
         None,
+        t1,
     )
     .expect("Alice Arbitrum USDT refund must succeed");
     assert!(arb_ref.starts_with("0x"));
@@ -1137,9 +1149,11 @@ fn test_btc_arbitrum_usdt_bytecode_pin_and_receipt_nonce_recovery() {
     let bundle = derive_btc_evm_lock_bundle_at_time(&terms, t_pt, r_pt, now_unix).unwrap();
     let btc_rpc = BitcoinRpcClient::new(btc_mock.addr.clone());
 
+    let code_hash = keccak256(&arb_state.lock().unwrap().escrow_code);
     let alice_arb = EvmAdapter::new(42161, format!("http://{}", arb_mock.addr), escrow)
         .unwrap()
-        .with_signer_sk(alice_sk);
+        .with_signer_sk(alice_sk)
+        .with_expected_escrow_code_hash(code_hash);
     let lock_rcpt = evm_depositor_lock_asset_at_time(&alice_arb, &bundle, now_unix).unwrap();
     evm_depositor_mark_ready_at_time(&alice_arb, &bundle, &lock_rcpt.evm_handle, now_unix).unwrap();
 
@@ -1180,6 +1194,24 @@ fn test_btc_arbitrum_usdt_bytecode_pin_and_receipt_nonce_recovery() {
     assert!(empty_err.to_string().contains("empty runtime bytecode"), "got: {empty_err}");
     assert_eq!(btc_state.lock().unwrap().send_count, 0);
     arb_state.lock().unwrap().escrow_code = saved_code;
+
+    // 2b. B-2: unpinned mainnet escrow with non-empty bytecode MUST still fail closed.
+    let unpinned_err = btc_locker_verify_evm_and_fund_btc_at_time(
+        &bob_unpinned,
+        &btc_rpc,
+        &bundle,
+        &lock_rcpt.evm_handle,
+        t_pt,
+        r_pt,
+        100_000,
+        now_unix,
+    )
+    .expect_err("unpinned mainnet escrow must refuse to fund BTC");
+    assert!(
+        unpinned_err.to_string().contains("expected_escrow_code_hash"),
+        "got: {unpinned_err}"
+    );
+    assert_eq!(btc_state.lock().unwrap().send_count, 0);
 
     // 3. Concurrent nextNonce() race recovery: simulate another user taking nonces 7..9 so Alice's
     //    lock tx actually received on-chain nonce = 10 in the mined SwapLocked event!
