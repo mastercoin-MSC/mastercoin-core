@@ -178,7 +178,7 @@ impl U256 {
 
 #[inline(always)]
 fn ct_select_u64(choice: u64, a: u64, b: u64) -> u64 {
-    let mask = 0u64.wrapping_sub(choice & 1);
+    let mask = core::hint::black_box(0u64.wrapping_sub(choice & 1));
     (a & mask) | (b & !mask)
 }
 
@@ -364,6 +364,7 @@ impl EdFe {
         ct_select_edfe(self.ct_is_zero(), EdFe::ZERO, EdFe(r.0))
     }
 
+    #[inline(never)]
     pub fn mul(self, rhs: EdFe) -> EdFe {
         let mut t = [0u64; 8];
         for i in 0..4 {
@@ -638,6 +639,7 @@ pub fn ed_mul_g(k: U256) -> EdPoint {
     res
 }
 
+#[inline(never)]
 pub fn ed_mul_g_ct(k: U256) -> EdPoint {
     let k = ed_reduce_mod_l(k);
     let tbl = ed_g_pow2_table();
