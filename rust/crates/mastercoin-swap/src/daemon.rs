@@ -3583,6 +3583,11 @@ fn dispatch_maker_http<W: Write>(
             );
             return;
         }
+        let prev_claim_sighash = rec.claim_sighash;
+        let prev_presig = rec.presig.clone();
+        let prev_btc_claim_dest_spk = rec.btc_claim_dest_spk.clone();
+        let prev_btc_claim_fee_sats = rec.btc_claim_fee_sats;
+        let prev_live_claim_presig_issued = rec.live_claim_presig_issued;
         rec.claim_sighash = real_claim_sighash;
         rec.presig = real_presig.clone();
         rec.btc_claim_dest_spk = Some(dest_spk);
@@ -3591,6 +3596,13 @@ fn dispatch_maker_http<W: Write>(
         if let Err(e) =
             st.transition_and_persist(&swap_id, SwapPhase::XmrFunded, PersistScrub::Keep)
         {
+            if let Some(rec) = st.records.get_mut(&swap_id) {
+                rec.claim_sighash = prev_claim_sighash;
+                rec.presig = prev_presig;
+                rec.btc_claim_dest_spk = prev_btc_claim_dest_spk;
+                rec.btc_claim_fee_sats = prev_btc_claim_fee_sats;
+                rec.live_claim_presig_issued = prev_live_claim_presig_issued;
+            }
             write_error(
                 stream,
                 "500 Internal Server Error",
@@ -4066,7 +4078,7 @@ fn dispatch_maker_http<W: Write>(
         let swap_id: [u8; 32] = id_v.try_into().unwrap();
         let sig: [u8; 64] = sig_v.try_into().unwrap();
 
-        let (rec_snapshot, live_snapshot, xmr_rpc_mutex, xmr_net, expected_xmr_piconero, mut maker_xmr_share_le, mut swap_view_sk_le) = {
+        let (rec_snapshot, live_snapshot, xmr_rpc_mutex, xmr_net, expected_xmr_piconero, mut maker_xmr_share_le, mut swap_view_sk_le, is_l1_btc) = {
             let st = state.lock().unwrap_or_else(|e| e.into_inner());
             let Some(rec) = st.records.get(&swap_id) else {
                 write_error(stream, "404 Not Found", "unknown swap_id");
@@ -4082,18 +4094,21 @@ fn dispatch_maker_http<W: Write>(
                 rec.maker_xmr_spend_share_le,
                 // Per-swap lock view secret for this record's lock (712-F4).
                 st.per_swap_view_keys(&swap_id).map(|(sk, _)| sk),
+                matches!(st.asset_mode, SwapAssetMode::L1Btc),
             )
         };
 
         // Live-swap settlement gate: once real BTC funding exists
         // (broadcast, or journaled write-ahead past `Proposed`),
         // the propose-time placeholder pre-signature is never
-        // valid here. Settlement requires the real claim
-        // pre-signature issued by `POST /swap/claim_presig` —
+        // valid here for L1 BTC swaps. Settlement requires the real
+        // claim pre-signature issued by `POST /swap/claim_presig` —
         // which itself verified confirmed XMR funding at the full
         // agreed amount — before any journal phase may advance.
+        // L1 Omni swaps cannot call `/swap/claim_presig` (which is
+        // L1Btc-only), so do not deadlock them on this flag.
         let has_real_funding = settle_requires_live_claim(&rec_snapshot);
-        if has_real_funding && !rec_snapshot.live_claim_presig_issued {
+        if is_l1_btc && has_real_funding && !rec_snapshot.live_claim_presig_issued {
             zeroize_bytes(&mut maker_xmr_share_le);
             write_error(
                 stream,
@@ -4230,6 +4245,53 @@ fn dispatch_maker_http<W: Write>(
                         }
                     }
                 }
+            }
+            // Bind the claim transaction to this swap's funding outpoint
+            // so an unrelated confirmed Taproot transaction carrying the
+            // adapted signature cannot authorize scrubbing recovery secrets.
+            let (Some(ftxid), Some(fvout)) = (
+                rec_snapshot.btc_funding_txid.as_deref(),
+                rec_snapshot.btc_funding_vout,
+            ) else {
+                zeroize_bytes(&mut t_be);
+                zeroize_bytes(&mut maker_xmr_share_le);
+                write_error(
+                    stream,
+                    "409 Conflict",
+                    "swap is missing funding outpoint; cannot verify claim spend",
+                );
+                return;
+            };
+            let Ok(target_outpoint) = OutPoint::from_display_hex(ftxid, fvout) else {
+                zeroize_bytes(&mut t_be);
+                zeroize_bytes(&mut maker_xmr_share_le);
+                write_error(
+                    stream,
+                    "500 Internal Server Error",
+                    "swap has invalid funding outpoint",
+                );
+                return;
+            };
+            let spends_funding_outpoint = btc_rpc
+                .get_raw_transaction_hex_in_block(&claim_txid, resolved_bhash.as_deref())
+                .ok()
+                .and_then(|raw_hex| hex::decode(&raw_hex).ok())
+                .and_then(|raw| mastercoin_wire::tx::Transaction::deserialize(&raw).ok())
+                .map(|tx| {
+                    tx.inputs
+                        .iter()
+                        .any(|inp| inp.previous_output == target_outpoint)
+                })
+                .unwrap_or(false);
+            if !spends_funding_outpoint {
+                zeroize_bytes(&mut t_be);
+                zeroize_bytes(&mut maker_xmr_share_le);
+                write_error(
+                    stream,
+                    "400 Bad Request",
+                    "btc_claim_txid does not spend this swap's funding outpoint",
+                );
+                return;
             }
             if let Err(e) = crate::live::extract_secret_from_confirmed_taproot_tx_in_block(
                 btc_rpc,
@@ -8529,6 +8591,168 @@ mod auth_and_funding_tests {
         assert!(
             matches!(after, crate::watchtower::WatchtowerDecision::TriggerTimeoutRefund { .. }),
             "past maturity BtcClaimed must guard the funded output with the CSV refund, got: {after:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn regression_pr1050_b1_claim_presig_rolls_back_on_journal_failure() {
+        let (mut cfg, mut rec, _sig) = unit_settle_setup();
+        cfg.xmr_view_pk = monero_public_from_secret_le(&[0x11u8; 32]);
+        unit_live_funded_record(&mut rec);
+        rec.live_claim_presig_issued = false;
+        rec.refund_presig = Some(rec.presig.clone());
+        let orig_sighash = rec.claim_sighash;
+        let mock_xmr = unit_mock_rpc(|req| {
+            if req.contains("get_transfers") {
+                return r#"{"result":{"in":[{"txid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","amount":2000000000000,"confirmations":10,"unlock_time":0,"double_spend_seen":false,"locked":false,"subaddr_index":{"major":0,"minor":0}}]},"error":null,"id":"0"}"#.to_string();
+            }
+            if req.contains("get_balance") {
+                return r#"{"result":{"balance":2000000000000,"unlocked_balance":2000000000000},"error":null,"id":"0"}"#.to_string();
+            }
+            r#"{"result":{},"error":null,"id":"0"}"#.to_string()
+        });
+        let dir = unit_temp_dir("pr1050-b1-rollback");
+        let mut live = unit_live(&dir, None);
+        std::fs::remove_dir_all(&dir).expect("remove journal dir");
+        std::fs::write(&dir, b"block").expect("write blocker file");
+        live.xmr_rpc = Some(crate::monero_leg::MoneroWalletRpcClient::new(mock_xmr));
+        live.xmr_view_sk_le = Some([0x11u8; 32]);
+        let mut st = MakerSwapState::new_with_live(cfg, live);
+        let id = [0xB1u8; 32];
+        rec.journal_phase = SwapPhase::BtcFunded;
+        st.records.insert(id, rec);
+        let state = unit_state_arc(st);
+
+        let dest_spk = format!("5120{}", "33".repeat(32));
+        let body = format!(
+            r#"{{"swap_id":"{}","btc_claim_dest_spk":"{}","btc_fee_sats":1000}}"#,
+            hex::encode(&id),
+            dest_spk
+        );
+        let first = unit_dispatch(
+            &state,
+            "POST /swap/claim_presig HTTP/1.1",
+            &body,
+            Some("token-settle-live"),
+        );
+        assert!(
+            first.starts_with("HTTP/1.1 500") && first.contains("journal save failed"),
+            "journal failure must return 500, got: {first}"
+        );
+        {
+            let st = state.lock().unwrap();
+            let rec = st.records.get(&id).expect("record");
+            assert!(
+                !rec.live_claim_presig_issued,
+                "live_claim_presig_issued must roll back on journal failure"
+            );
+            assert_eq!(rec.claim_sighash, orig_sighash);
+            assert_eq!(rec.btc_claim_dest_spk, None);
+            assert_eq!(rec.btc_claim_fee_sats, None);
+        }
+        // Retry with the same destination/fee must NOT hit the idempotent 200 OK branch.
+        let retry = unit_dispatch(
+            &state,
+            "POST /swap/claim_presig HTTP/1.1",
+            &body,
+            Some("token-settle-live"),
+        );
+        assert!(
+            retry.starts_with("HTTP/1.1 500") && retry.contains("journal save failed"),
+            "retry after failed journal save must still fail with 500, got: {retry}"
+        );
+        let _ = std::fs::remove_file(&dir);
+    }
+
+    #[test]
+    fn regression_pr1050_b2_settle_rejects_unrelated_btc_claim_txid() {
+        use mastercoin_wire::tx::{Transaction, TxIn, TxOut};
+        let (cfg, mut rec, sig) = unit_settle_setup();
+        unit_live_funded_record(&mut rec);
+        rec.live_claim_presig_issued = true;
+        // Build a Taproot transaction that spends an UNRELATED outpoint
+        // (aa..aa:7 instead of f1..f1:0), carrying the valid signature in its witness.
+        let unrelated_tx = Transaction {
+            version: 2,
+            inputs: vec![TxIn {
+                previous_output: OutPoint::from_display_hex(&"aa".repeat(32), 7).unwrap(),
+                script_sig: Vec::new(),
+                sequence: 0xffff_fffe,
+                witness: vec![sig.to_vec()],
+            }],
+            outputs: vec![TxOut {
+                value: 99_000,
+                script_pubkey: p2tr_spk_from_xonly(&[9u8; 32]),
+            }],
+            lock_time: 0,
+        };
+        let unrelated_hex = hex::encode(&unrelated_tx.serialize());
+        let mock_btc = unit_mock_rpc(move |req| {
+            if req.contains("getrawtransaction") {
+                if req.contains(",true") {
+                    return r#"{"result":{"confirmations":6,"blockhash":"1111111111111111111111111111111111111111111111111111111111111111"},"error":null,"id":"x"}"#.to_string();
+                }
+                return format!(r#"{{"result":"{unrelated_hex}","error":null,"id":"x"}}"#);
+            }
+            r#"{"result":null,"error":null,"id":"x"}"#.to_string()
+        });
+        let dir = unit_temp_dir("pr1050-b2-unrelated-claim");
+        let live = unit_live(&dir, Some(BitcoinRpcClient::new(mock_btc)));
+        let mut st = MakerSwapState::new_with_live(cfg, live);
+        let id = [0xB2u8; 32];
+        rec.journal_phase = SwapPhase::XmrFunded;
+        st.records.insert(id, rec);
+        let state = unit_state_arc(st);
+
+        let resp = unit_dispatch(
+            &state,
+            "POST /swap/settle HTTP/1.1",
+            &format!(
+                r#"{{"swap_id":"{}","bip340_sig":"{}","btc_claim_txid":"{}"}}"#,
+                hex::encode(&id),
+                hex::encode(&sig),
+                "bb".repeat(32)
+            ),
+            None,
+        );
+        assert!(
+            resp.starts_with("HTTP/1.1 400")
+                && resp.contains("btc_claim_txid does not spend this swap's funding outpoint"),
+            "unrelated btc_claim_txid must be rejected with 400, got: {resp}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn regression_pr1050_b3_funded_l1omni_settle_not_deadlocked_by_claim_presig_gate() {
+        let (cfg, mut rec, sig) = unit_settle_setup();
+        unit_live_funded_record(&mut rec);
+        rec.live_claim_presig_issued = false;
+        let dir = unit_temp_dir("pr1050-b3-l1omni-settle");
+        let mut st = MakerSwapState::new_with_live(cfg, unit_live(&dir, None));
+        st.asset_mode = SwapAssetMode::L1Omni {
+            property_id: 31,
+            property_amount: 100_000_000_000,
+        };
+        let id = [0xB3u8; 32];
+        rec.journal_phase = SwapPhase::XmrFunded;
+        st.records.insert(id, rec);
+        let state = unit_state_arc(st);
+
+        let resp = unit_dispatch(
+            &state,
+            "POST /swap/settle HTTP/1.1",
+            &format!(
+                r#"{{"swap_id":"{}","bip340_sig":"{}"}}"#,
+                hex::encode(&id),
+                hex::encode(&sig)
+            ),
+            None,
+        );
+        assert!(
+            resp.starts_with("HTTP/1.1 503") && resp.contains("live bitcoind RPC"),
+            "funded L1Omni settle must pass the L1Btc-only claim_presig gate and reach live verification, got: {resp}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
