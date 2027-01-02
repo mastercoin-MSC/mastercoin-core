@@ -2051,7 +2051,7 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         };
 
         // Snapshot context and check duplicate BEFORE releasing lock for heavy DLEQ verification
-        let (context_bytes, maker_xmr_spend_pk, mut maker_share_le, live_btc_enabled) = {
+        let (context_bytes, maker_xmr_spend_pk, mut maker_share_le, live_mode_enabled) = {
             let st = state.lock().unwrap_or_else(|e| e.into_inner());
             if st.records.contains_key(&swap_id)
                 || st.used_proposal_commitments.contains(&proposal_commitment)
@@ -2071,23 +2071,24 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                 write_error(stream, "503 Service Unavailable", "maker spend-share registry capacity reached");
                 return;
             }
-            let live_btc = st.live.as_ref().is_some_and(|l| l.btc_rpc.is_some());
+            let live_mode = st.live.is_some();
             (
                 st.config.context.as_bytes().to_vec(),
                 st.config.xmr_spend_pk_for_swap(&swap_id),
                 st.config.xmr_spend_share_le_for_swap(&swap_id),
-                live_btc,
+                live_mode,
             )
         };
 
-        // Wave 8C CRITICAL F-01: when the daemon has a live BTC-funding backend,
+        // Wave 8C CRITICAL F-01: when the daemon runs in live mode (`st.live.is_some()`,
+        // including `--journal-dir` / `--xmr-rpc` configurations without `--btc-rpc`),
         // `POST /swap/propose` MUST NEVER act as a BIP-340 signing oracle over an
         // arbitrary caller-chosen `claim_sighash` (which could be a real BIP-341
         // sighash spending a funded Taproot UTXO before XMR is locked). Require the
         // domain-separated non-BIP-341 placeholder hash `SHA256("Mastercoin:LivePropose:v1" || t_secp || t_ed)`.
         // Real BIP-341 claim pre-signatures are issued exclusively by `POST /swap/claim_presig`
         // after BTC funding, refund_presig registration, and confirmed XMR lock verification.
-        if live_btc_enabled {
+        if live_mode_enabled {
             let mut placeholder_preimage = Vec::with_capacity(91);
             placeholder_preimage.extend_from_slice(b"Mastercoin:LivePropose:v1");
             placeholder_preimage.extend_from_slice(&t_secp);
@@ -2098,7 +2099,7 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                 write_error(
                     stream,
                     "400 Bad Request",
-                    "live BTC daemon requires Mastercoin:LivePropose:v1 placeholder claim_sighash on /swap/propose",
+                    "live daemon requires Mastercoin:LivePropose:v1 placeholder claim_sighash on /swap/propose",
                 );
                 return;
             }

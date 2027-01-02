@@ -601,10 +601,52 @@ fn test_stage_e_maker_daemon_with_atomic_journal_persistence() {
 
     let server = MakerSwapServer::start_with_live("127.0.0.1:0", cfg, live).unwrap();
     let client = TakerSwapClient::new(server.bind_addr.clone());
-    let (_quote, proposal, settlement) = client
-        .execute_full_negotiation(sha256(b"stage-e-daemon-sighash"))
+    let quote = client.fetch_quote().unwrap();
+    let (secret, t_secp, t_ed) = mastercoin_swap::dleq::generate_adaptor_secret();
+    let (_, _, proof) = mastercoin_swap::dleq::prove_cross_curve_dleq(
+        &secret,
+        quote.context.as_bytes(),
+        mastercoin_swap::dleq::DEFAULT_DLEQ_ROUNDS,
+    )
+    .unwrap();
+    let mut pre = Vec::with_capacity(91);
+    pre.extend_from_slice(b"Mastercoin:LivePropose:v1");
+    pre.extend_from_slice(&t_secp);
+    pre.extend_from_slice(&t_ed);
+    let placeholder_sighash = sha256(&pre);
+    let swap_id = mastercoin_swap::daemon::compute_swap_id(&t_secp, &t_ed, &placeholder_sighash);
+    let taker_refund_xonly =
+        mul_g_ct(Scalar::from_be_bytes_mod_n(&sha256(b"stage-e-daemon-taker-refund")))
+            .x_only_bytes();
+    let proposal = client
+        .propose_swap(
+            &swap_id,
+            &t_secp,
+            &t_ed,
+            &proof,
+            &placeholder_sighash,
+            &taker_refund_xonly,
+        )
         .unwrap();
-    assert_eq!(settlement.status, "claimed");
+    let completed_sig = mastercoin_swap::secp340::bip340_adaptor_complete_agg_internal(
+        &proposal.presig,
+        secret.to_secp_scalar(),
+        mul_g_ct(secret.to_secp_scalar()),
+        &proposal.btc_output_xonly,
+        &placeholder_sighash,
+    )
+    .unwrap();
+    let settle_resp = post_raw_http(
+        &server.bind_addr,
+        "/swap/settle",
+        &format!(
+            r#"{{"swap_id":"{}","bip340_sig":"{}"}}"#,
+            hex::encode(&proposal.swap_id),
+            hex::encode(&completed_sig)
+        ),
+    );
+    assert!(settle_resp.starts_with("HTTP/1.1 200"), "got: {settle_resp}");
+    assert!(settle_resp.contains(r#""status":"claimed""#), "got: {settle_resp}");
 
     let persisted = journal.load(&proposal.swap_id).expect("persisted in journal");
     assert_eq!(persisted.phase, SwapPhase::BtcClaimed);
@@ -715,7 +757,11 @@ fn test_stage_e_daemon_security_guards_txid_validation_and_idempotent_settle() {
         mastercoin_swap::dleq::DEFAULT_DLEQ_ROUNDS,
     )
     .unwrap();
-    let claim_sighash = sha256(b"stage-e-sec-claim-sighash");
+    let mut pre = Vec::with_capacity(91);
+    pre.extend_from_slice(b"Mastercoin:LivePropose:v1");
+    pre.extend_from_slice(&t_secp);
+    pre.extend_from_slice(&t_ed);
+    let claim_sighash = sha256(&pre);
     let swap_id = mastercoin_swap::daemon::compute_swap_id(&t_secp, &t_ed, &claim_sighash);
     let taker_refund_xonly =
         mul_g_ct(Scalar::from_be_bytes_mod_n(&sha256(b"stage-e-sec-taker-refund"))).x_only_bytes();
@@ -1300,7 +1346,11 @@ fn test_stage_e_failed_sweep_secret_persistence_open_wallet_retry_and_no_txindex
         mastercoin_swap::dleq::DEFAULT_DLEQ_ROUNDS,
     )
     .unwrap();
-    let claim_sighash = sha256(b"stage-e-rem-claim-sighash");
+    let mut pre = Vec::with_capacity(91);
+    pre.extend_from_slice(b"Mastercoin:LivePropose:v1");
+    pre.extend_from_slice(&t_secp);
+    pre.extend_from_slice(&t_ed);
+    let claim_sighash = sha256(&pre);
     let swap_id = mastercoin_swap::daemon::compute_swap_id(&t_secp, &t_ed, &claim_sighash);
     let taker_refund_xonly =
         mul_g_ct(Scalar::from_be_bytes_mod_n(&sha256(b"stage-e-rem-taker-refund"))).x_only_bytes();

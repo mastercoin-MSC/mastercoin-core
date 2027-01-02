@@ -3,7 +3,7 @@
 //! Live exploit reproductions:
 //! 1. CRITICAL F-01: `POST /swap/propose` signing-oracle BTC theft —
 //!    - Replaying `(t_secp, t_ed)` with a second `claim_sighash` is refused with 409 Conflict.
-//!    - On a live BTC-funding daemon (`live.btc_rpc.is_some()`), passing any raw BIP-341
+//!    - On a live daemon (`st.live.is_some()`, including without `--btc-rpc`), passing any raw BIP-341
 //!      `claim_sighash` != `SHA256("Mastercoin:LivePropose:v1" || t_secp || t_ed)` is refused
 //!      with 400 Bad Request, blocking pre-XMR BIP-341 signature extraction completely.
 //! 2. HIGH DLEQ: `map_secp_adaptor_secret_to_ed_scalar` fails closed (`None`) on mid-range
@@ -26,7 +26,7 @@ use mastercoin_shielded::wallet_daemon::ShieldedWallet;
 use mastercoin_swap::adapter::evm::{
     commitment_from_secp_point, EvmAdapter, EvmLockHandle, EvmLockParams, MAINNET_CLAIM_WINDOW_SECS,
 };
-use mastercoin_swap::adapter::evm_rpc::compute_evm_swap_id;
+use mastercoin_swap::adapter::evm_rpc::{abi_selector, compute_evm_swap_id, EvmSwapTuple};
 use mastercoin_swap::adapter::solana::{
     base64_encode, compute_solana_swap_id, derive_solana_escrow_pda,
     verify_ed25519_secret_matches_pk, SolanaAdapter, SolanaCluster, SolanaEscrowAccount,
@@ -43,10 +43,13 @@ use mastercoin_swap::dleq::{
     prove_cross_curve_dleq, DEFAULT_DLEQ_ROUNDS, ED_L, U256,
 };
 use mastercoin_swap::journal::SwapJournal;
-use mastercoin_swap::monero_leg::{monero_public_from_secret_le, MoneroNetwork};
+use mastercoin_swap::monero_leg::{
+    monero_public_from_secret_le, MoneroNetwork, MoneroWalletRpcClient,
+};
 use mastercoin_swap::secp340::{mul_g_ct, Scalar};
 use mastercoin_swap::taproot_leg::TaprootNetwork;
 use mastercoin_wire::hash::sha256;
+use mastercoin_wire::hex;
 
 const TEST_OPERATOR_TOKEN: &str =
     "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -629,7 +632,11 @@ fn wave8c_f01_propose_and_propose_shielded_share_durable_adaptor_registry() {
     let (s2, t_secp2, t_ed2) = generate_adaptor_secret();
     let (_, _, proof2) =
         prove_cross_curve_dleq(&s2, quote.context.as_bytes(), DEFAULT_DLEQ_ROUNDS).unwrap();
-    let sh2 = sha256(b"wave8c-l1-first-sighash");
+    let mut sh2_pre = Vec::with_capacity(91);
+    sh2_pre.extend_from_slice(b"Mastercoin:LivePropose:v1");
+    sh2_pre.extend_from_slice(&t_secp2);
+    sh2_pre.extend_from_slice(&t_ed2);
+    let sh2 = sha256(&sh2_pre);
     let id2 = compute_swap_id(&t_secp2, &t_ed2, &sh2);
     client
         .propose_swap(&id2, &t_secp2, &t_ed2, &proof2, &sh2, &taker_refund_xonly)
@@ -691,5 +698,439 @@ fn wave8c_f01_propose_and_propose_shielded_share_durable_adaptor_registry() {
     );
 
     server2.stop();
+    let _ = std::fs::remove_dir_all(&journal_dir);
+}
+
+#[derive(Clone, Copy)]
+struct EvmLockMockConfig {
+    chain_id: u64,
+    block_number: u64,
+    block_timestamp: u64,
+    stage: u64,
+    paused: bool,
+    blacklisted_usdt_addr: Option<[u8; 20]>,
+    blacklisted_usdc_addr: Option<[u8; 20]>,
+    escrow_balance: u128,
+}
+
+fn run_evm_verify_lock_finalized_case(
+    cfg: EvmLockMockConfig,
+    params: &EvmLockParams,
+    handle: &EvmLockHandle,
+    sa_secp: &[u8; 33],
+    sa_ed: &[u8; 32],
+    sb_secp: &[u8; 33],
+    sb_ed: &[u8; 32],
+) -> Result<mastercoin_swap::adapter::VerifiedCounterpartyLock, mastercoin_swap::swap_leg::SwapError> {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop.clone();
+
+    let swaps_sel = hex::encode(&abi_selector("swaps(bytes32)"));
+    let paused_sel = hex::encode(&abi_selector("paused()"));
+    let bl_usdt_sel = hex::encode(&abi_selector("isBlackListed(address)"));
+    let bl_usdc_sel = hex::encode(&abi_selector("isBlacklisted(address)"));
+    let bal_sel = hex::encode(&abi_selector("balanceOf(address)"));
+    let dec_sel = hex::encode(&abi_selector("decimals()"));
+    let bl_usdt_hex = cfg.blacklisted_usdt_addr.map(|a| hex::encode(&a));
+    let bl_usdc_hex = cfg.blacklisted_usdc_addr.map(|a| hex::encode(&a));
+
+    let jh = thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            if let Ok((mut s, _)) = listener.accept() {
+                let req = read_full_http_request(&mut s);
+                let req_lc = req.to_ascii_lowercase();
+                let resp_body = if req.contains("eth_chainId") {
+                    format!(r#"{{"jsonrpc":"2.0","id":1,"result":"0x{:x}"}}"#, cfg.chain_id)
+                } else if req.contains("eth_getCode") {
+                    // Valid non-proxy minimal runtime bytecode.
+                    r#"{"jsonrpc":"2.0","id":1,"result":"0x6080604052"}"#.to_string()
+                } else if req.contains("eth_getBlockByNumber") {
+                    format!(
+                        r#"{{"jsonrpc":"2.0","id":1,"result":{{"number":"0x{:x}","timestamp":"0x{:x}"}}}}"#,
+                        cfg.block_number, cfg.block_timestamp
+                    )
+                } else if req.contains("eth_call") {
+                    if req_lc.contains(&swaps_sel) {
+                        format!(r#"{{"jsonrpc":"2.0","id":1,"result":"0x{:064x}"}}"#, cfg.stage)
+                    } else if req_lc.contains(&paused_sel) {
+                        format!(
+                            r#"{{"jsonrpc":"2.0","id":1,"result":"0x{:064x}"}}"#,
+                            u64::from(cfg.paused)
+                        )
+                    } else if req_lc.contains(&bl_usdt_sel) {
+                        let flagged = bl_usdt_hex
+                            .as_ref()
+                            .is_some_and(|h| req_lc.contains(h));
+                        format!(
+                            r#"{{"jsonrpc":"2.0","id":1,"result":"0x{:064x}"}}"#,
+                            u64::from(flagged)
+                        )
+                    } else if req_lc.contains(&bl_usdc_sel) {
+                        let flagged = bl_usdc_hex
+                            .as_ref()
+                            .is_some_and(|h| req_lc.contains(h));
+                        format!(
+                            r#"{{"jsonrpc":"2.0","id":1,"result":"0x{:064x}"}}"#,
+                            u64::from(flagged)
+                        )
+                    } else if req_lc.contains(&bal_sel) {
+                        format!(
+                            r#"{{"jsonrpc":"2.0","id":1,"result":"0x{:064x}"}}"#,
+                            cfg.escrow_balance
+                        )
+                    } else if req_lc.contains(&dec_sel) {
+                        format!(r#"{{"jsonrpc":"2.0","id":1,"result":"0x{:064x}"}}"#, 6u64)
+                    } else {
+                        r#"{"jsonrpc":"2.0","id":1,"result":"0x0"}"#.to_string()
+                    }
+                } else {
+                    r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"unknown"}}"#
+                        .to_string()
+                };
+                write_http_json_response(&mut s, &resp_body);
+            } else {
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+    });
+
+    let live_evm = EvmAdapter::new(cfg.chain_id, format!("http://{addr}"), params.escrow).unwrap();
+    let res = <EvmAdapter as CounterpartySettlementAdapter>::verify_lock_finalized(
+        &live_evm,
+        params,
+        handle,
+        Some(sa_secp),
+        sa_ed,
+        Some(sb_secp),
+        sb_ed,
+    );
+    stop.store(true, Ordering::Relaxed);
+    let _ = jh.join();
+    res
+}
+
+fn make_valid_mainnet_evm_lock() -> (
+    EvmLockParams,
+    EvmLockHandle,
+    [u8; 33],
+    [u8; 32],
+    [u8; 33],
+    [u8; 32],
+    u64,
+) {
+    let (sa, sa_secp, sa_ed) = generate_adaptor_secret();
+    let (sb, sb_secp, sb_ed) = generate_adaptor_secret();
+    let refund_commitment = commitment_from_secp_point(mul_g_ct(sa.to_secp_scalar())).unwrap();
+    let claim_commitment = commitment_from_secp_point(mul_g_ct(sb.to_secp_scalar())).unwrap();
+    let finalized_ts = 1_750_000_000u64;
+    let params = EvmLockParams {
+        chain_id: 42161,
+        escrow: [0xEE; 20],
+        asset: [0xFD; 20],
+        amount_atomic: 1_000_000,
+        monero_network: MoneroNetwork::Mainnet,
+        xmr_amount_piconero: 1_000_000_000,
+        depositor: [0x11; 20],
+        recipient: [0x22; 20],
+        claim_commitment,
+        refund_commitment,
+        t0: finalized_ts + 3_600,
+        t1: finalized_ts + 3_600 + MAINNET_CLAIM_WINDOW_SECS,
+        quote_nonce: [0x77; 32],
+    };
+    let swap_id = compute_evm_swap_id(
+        params.chain_id,
+        &params.escrow,
+        &EvmSwapTuple {
+            depositor: params.depositor,
+            recipient: params.recipient,
+            asset: params.asset,
+            amount: params.amount_atomic,
+            claim_commitment: params.claim_commitment,
+            refund_commitment: params.refund_commitment,
+            t0: params.t0,
+            t1: params.t1,
+            nonce: 1,
+        },
+    );
+    let handle = EvmLockHandle {
+        swap_id,
+        nonce: 1,
+        lock_tx_hash: "0x02".into(),
+        lock_block: 100,
+    };
+    (params, handle, sa_secp, sa_ed, sb_secp, sb_ed, finalized_ts)
+}
+
+#[test]
+fn wave8c_f04_evm_verify_lock_finalized_rejects_paused_erc20() {
+    let (params, handle, sa_secp, sa_ed, sb_secp, sb_ed, finalized_ts) =
+        make_valid_mainnet_evm_lock();
+    let base = EvmLockMockConfig {
+        chain_id: params.chain_id,
+        block_number: 100,
+        block_timestamp: finalized_ts,
+        stage: 1, // EvmSwapStage::Pending
+        paused: false,
+        blacklisted_usdt_addr: None,
+        blacklisted_usdc_addr: None,
+        escrow_balance: params.amount_atomic,
+    };
+
+    // Positive control proves the mock accepts a healthy ERC-20 lock on verify_lock_finalized.
+    let ok = run_evm_verify_lock_finalized_case(
+        base, &params, &handle, &sa_secp, &sa_ed, &sb_secp, &sb_ed,
+    )
+    .expect("healthy ERC-20 lock must pass verify_lock_finalized");
+    assert_eq!(ok.amount_atomic, params.amount_atomic);
+
+    // Negative case (a): paused() == true MUST fail closed (fails if evm.rs:1322-1331 is reverted).
+    let paused_cfg = EvmLockMockConfig { paused: true, ..base };
+    let err = run_evm_verify_lock_finalized_case(
+        paused_cfg, &params, &handle, &sa_secp, &sa_ed, &sb_secp, &sb_ed,
+    )
+    .expect_err("paused ERC-20 must be rejected by verify_lock_finalized")
+    .to_string();
+    assert!(
+        err.contains("PAUSED"),
+        "expected PAUSED rejection from verify_lock_finalized, got: {err}"
+    );
+}
+
+#[test]
+fn wave8c_f04_evm_verify_lock_finalized_rejects_blacklisted_escrow() {
+    let (params, handle, sa_secp, sa_ed, sb_secp, sb_ed, finalized_ts) =
+        make_valid_mainnet_evm_lock();
+    let base = EvmLockMockConfig {
+        chain_id: params.chain_id,
+        block_number: 100,
+        block_timestamp: finalized_ts,
+        stage: 1, // EvmSwapStage::Pending
+        paused: false,
+        blacklisted_usdt_addr: None,
+        blacklisted_usdc_addr: None,
+        escrow_balance: params.amount_atomic,
+    };
+
+    // Negative case (b1): USDT isBlackListed(escrow) == true MUST fail closed.
+    let usdt_bl_cfg = EvmLockMockConfig {
+        blacklisted_usdt_addr: Some(params.escrow),
+        ..base
+    };
+    let err_usdt = run_evm_verify_lock_finalized_case(
+        usdt_bl_cfg, &params, &handle, &sa_secp, &sa_ed, &sb_secp, &sb_ed,
+    )
+    .expect_err("USDT-blacklisted escrow must be rejected by verify_lock_finalized")
+    .to_string();
+    assert!(
+        err_usdt.contains("BLACKLISTED") && err_usdt.contains("escrow"),
+        "expected BLACKLISTED escrow rejection (USDT selector), got: {err_usdt}"
+    );
+
+    // Negative case (b2): USDC isBlacklisted(escrow) == true MUST fail closed.
+    let usdc_bl_cfg = EvmLockMockConfig {
+        blacklisted_usdc_addr: Some(params.escrow),
+        ..base
+    };
+    let err_usdc = run_evm_verify_lock_finalized_case(
+        usdc_bl_cfg, &params, &handle, &sa_secp, &sa_ed, &sb_secp, &sb_ed,
+    )
+    .expect_err("USDC-blacklisted escrow must be rejected by verify_lock_finalized")
+    .to_string();
+    assert!(
+        err_usdc.contains("BLACKLISTED") && err_usdc.contains("escrow"),
+        "expected BLACKLISTED escrow rejection (USDC selector), got: {err_usdc}"
+    );
+}
+
+#[test]
+fn wave8c_f04_evm_verify_lock_finalized_rejects_underfunded_erc20() {
+    let (params, handle, sa_secp, sa_ed, sb_secp, sb_ed, finalized_ts) =
+        make_valid_mainnet_evm_lock();
+    let underfunded_cfg = EvmLockMockConfig {
+        chain_id: params.chain_id,
+        block_number: 100,
+        block_timestamp: finalized_ts,
+        stage: 1, // EvmSwapStage::Pending
+        paused: false,
+        blacklisted_usdt_addr: None,
+        blacklisted_usdc_addr: None,
+        escrow_balance: params.amount_atomic - 1,
+    };
+
+    // Negative case (c): balanceOf(escrow) < amount_atomic MUST fail closed
+    // (fails if evm.rs:1322-1331 is reverted).
+    let err = run_evm_verify_lock_finalized_case(
+        underfunded_cfg, &params, &handle, &sa_secp, &sa_ed, &sb_secp, &sb_ed,
+    )
+    .expect_err("underfunded ERC-20 escrow must be rejected by verify_lock_finalized")
+    .to_string();
+    assert!(
+        err.contains("balanceOf") && err.contains("underfunded"),
+        "expected balanceOf underfunded rejection from verify_lock_finalized, got: {err}"
+    );
+}
+
+#[test]
+fn wave8c_f05_solana_verify_lock_finalized_rejects_underfunded_native_sol_lamports() {
+    let program_id = sha256(b"wave8c-sol-native-lamports-program");
+    let expected_owner_b58 = mastercoin_wire::base58::encode(&program_id);
+    let (_, _, sa_ed) = generate_adaptor_secret();
+    let (_, _, sb_ed) = generate_adaptor_secret();
+
+    let params = SolanaLockParams {
+        cluster: SolanaCluster::MainnetBeta,
+        program_id,
+        mint: [0u8; 32], // native SOL
+        amount_atomic: 1_000_000,
+        monero_network: MoneroNetwork::Mainnet,
+        xmr_amount_piconero: 1_000_000_000,
+        depositor: [0x11; 32],
+        recipient: [0x22; 32],
+        claim_pk_ed: sb_ed,
+        refund_pk_ed: sa_ed,
+        t0: 1_750_003_600,
+        t1: 1_750_007_200,
+        quote_nonce: [0x88; 32],
+    };
+    let swap_id = compute_solana_swap_id(&params);
+    let escrow_pda = derive_solana_escrow_pda(&program_id, &swap_id);
+    let acc = SolanaEscrowAccount {
+        stage: SolanaEscrowStage::Pending,
+        swap_id,
+        depositor: params.depositor,
+        recipient: params.recipient,
+        mint: params.mint,
+        amount_atomic: params.amount_atomic,
+        claim_pk_ed: sb_ed,
+        refund_pk_ed: sa_ed,
+        t0: params.t0,
+        t1: params.t1,
+        revealed_secret: [0u8; 32],
+    };
+    let b64 = base64_encode(&acc.encode());
+    let handle = SolanaLockHandle {
+        swap_id,
+        escrow_pda,
+        lock_signature: "5NativeSolSig".into(),
+        lock_slot: 309_999_999,
+    };
+
+    let run_case = |lamports: u64| {
+        let owner = expected_owner_b58.clone();
+        let data_b64 = b64.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let jh = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                if let Ok((mut s, _)) = listener.accept() {
+                    let req = read_full_http_request(&mut s);
+                    let resp_body = if req.contains("getSlot") {
+                        r#"{"jsonrpc":"2.0","id":1,"result":310000000}"#.to_string()
+                    } else if req.contains("getBlockTime") {
+                        r#"{"jsonrpc":"2.0","id":1,"result":1750000000}"#.to_string()
+                    } else if req.contains("getAccountInfo") {
+                        format!(
+                            r#"{{"jsonrpc":"2.0","id":1,"result":{{"value":{{"owner":"{owner}","lamports":{lamports},"data":["{data_b64}","base64"]}}}}}}"#
+                        )
+                    } else {
+                        r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"unknown"}}"#
+                            .to_string()
+                    };
+                    write_http_json_response(&mut s, &resp_body);
+                } else {
+                    thread::sleep(Duration::from_millis(2));
+                }
+            }
+        });
+        let live_sol =
+            SolanaAdapter::new(SolanaCluster::MainnetBeta, format!("http://{addr}"), program_id);
+        let res = live_sol.verify_lock_finalized(&params, &handle, None, &sa_ed, None, &sb_ed);
+        stop.store(true, Ordering::Relaxed);
+        let _ = jh.join();
+        res
+    };
+
+    // Positive control: exact lamports == amount_atomic succeeds.
+    let ok = run_case(params.amount_atomic)
+        .expect("native SOL escrow with exact lamports must pass verify_lock_finalized");
+    assert_eq!(ok.amount_atomic, params.amount_atomic as u128);
+
+    // Negative case: lamports < amount_atomic MUST fail closed
+    // (fails if solana.rs:604-610 is reverted).
+    let err = run_case(params.amount_atomic - 1)
+        .expect_err("underfunded native SOL escrow must be rejected by verify_lock_finalized")
+        .to_string();
+    assert!(
+        err.contains("lamports"),
+        "expected lamports underfunding rejection from SolanaAdapter::verify_lock_finalized, got: {err}"
+    );
+}
+
+#[test]
+fn wave8c_f01_live_mode_without_btc_rpc_rejects_raw_sighash() {
+    let journal_dir = std::env::temp_dir().join(format!(
+        "mc_wave8c_live_no_btcrpc_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&journal_dir);
+    let journal = SwapJournal::open(&journal_dir).expect("open temp swap journal");
+
+    // Live daemon configured with --journal-dir and --xmr-rpc, WITHOUT --btc-rpc.
+    let live = MakerLiveBackend {
+        journal: Some(journal),
+        btc_rpc: None,
+        xmr_rpc: Some(MoneroWalletRpcClient::new("127.0.0.1:9".to_string())),
+        refund_sk: None,
+        xmr_view_sk_le: None,
+        xmr_claim_dest_address: None,
+        btc_min_confs: 1,
+        xmr_min_confs: 10,
+        btc_fee_sats: 500,
+    };
+    let mut server =
+        MakerSwapServer::start_with_live("127.0.0.1:0", maker_config(), live).expect("start live");
+    let client = TakerSwapClient::new(server.bind_addr.clone());
+    let quote = client.fetch_quote().expect("quote");
+
+    let (secret, t_secp, t_ed) = generate_adaptor_secret();
+    let (_, _, proof) =
+        prove_cross_curve_dleq(&secret, quote.context.as_bytes(), DEFAULT_DLEQ_ROUNDS).unwrap();
+    let taker_refund_xonly =
+        mul_g_ct(Scalar::from_be_bytes_mod_n(&sha256(b"wave8c-no-btc-refund"))).x_only_bytes();
+
+    let raw_sighash = sha256(b"attacker-chosen-raw-bip341-sighash-no-btcrpc");
+    let id_raw = compute_swap_id(&t_secp, &t_ed, &raw_sighash);
+    let err = client
+        .propose_swap(&id_raw, &t_secp, &t_ed, &proof, &raw_sighash, &taker_refund_xonly)
+        .expect_err("live daemon without --btc-rpc must reject raw sighash")
+        .to_string();
+    assert!(
+        err.contains("400") && err.contains("Mastercoin:LivePropose:v1"),
+        "expected 400 placeholder enforcement error without --btc-rpc, got: {err}"
+    );
+
+    // Control: domain-separated placeholder succeeds on the same daemon.
+    let mut pre = Vec::with_capacity(91);
+    pre.extend_from_slice(b"Mastercoin:LivePropose:v1");
+    pre.extend_from_slice(&t_secp);
+    pre.extend_from_slice(&t_ed);
+    let placeholder = sha256(&pre);
+    let id_ok = compute_swap_id(&t_secp, &t_ed, &placeholder);
+    client
+        .propose_swap(&id_ok, &t_secp, &t_ed, &proof, &placeholder, &taker_refund_xonly)
+        .expect("Mastercoin:LivePropose:v1 placeholder must be accepted without --btc-rpc");
+
+    server.stop();
     let _ = std::fs::remove_dir_all(&journal_dir);
 }
