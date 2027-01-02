@@ -227,8 +227,8 @@ int TXHistoryDialog::PopulateHistoryMap()
         }
 
         CTransactionRef wtx;
-        int blockHeight;
-        if (!GetTransaction(txHash, wtx, blockHeight)) continue;
+        int blockHeight = 0;
+        if (!GetRPCTransaction(txHash, wtx, blockHeight, walletModel ? &walletModel->wallet() : nullptr)) continue;
         if (blockHeight == 0) {
             // this transaction is unconfirmed, should be one of our pending transactions
             LOCK(cs_pending);

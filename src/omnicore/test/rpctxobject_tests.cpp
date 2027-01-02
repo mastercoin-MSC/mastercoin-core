@@ -90,10 +90,12 @@ BOOST_FIXTURE_TEST_CASE(canonical_active_block_tracks_invalidateblock_immediatel
     BOOST_CHECK_EQUAL(GetTxConfirmations(100, chainHeight, true), 1);
 }
 
-// Confirmed plain non-Omni Bitcoin transactions are not stored in Omni_TXDB,
-// but with -txindex active GetTransaction / populateRPCTransactionObject must
-// distinguish an existing non-Omni transaction (MP_TX_IS_NOT_OMNI_PROTOCOL)
-// from an unknown transaction hash (MP_TX_NOT_FOUND).
+// Confirmed plain non-Omni Bitcoin transactions are not stored in Omni_TXDB.
+// Even with -txindex active, the shared consensus GetTransaction() must NOT
+// fall back to g_txindex, while the read-only GetRPCTransaction() helper and
+// populateRPCTransactionObject() must distinguish an existing non-Omni
+// transaction (MP_TX_IS_NOT_OMNI_PROTOCOL) from an unknown transaction hash
+// (MP_TX_NOT_FOUND).
 BOOST_FIXTURE_TEST_CASE(plain_bitcoin_tx_returns_not_omni_protocol_while_unknown_returns_not_found, TestChain100Setup)
 {
     struct TxIndexGuard {
@@ -121,9 +123,14 @@ BOOST_FIXTURE_TEST_CASE(plain_bitcoin_tx_returns_not_omni_protocol_while_unknown
     BOOST_REQUIRE(g_txindex->BlockUntilSyncedToCurrentChain());
 
     const uint256 plainTxid = block101.vtx[0]->GetHash();
+    CTransactionRef sharedTx;
+    int sharedHeight = -1;
+    BOOST_CHECK(!GetTransaction(plainTxid, sharedTx, sharedHeight));
+    BOOST_CHECK(sharedTx == nullptr);
+
     CTransactionRef fetchedTx;
     int fetchedHeight = 0;
-    BOOST_REQUIRE(GetTransaction(plainTxid, fetchedTx, fetchedHeight));
+    BOOST_REQUIRE(mastercore::GetRPCTransaction(plainTxid, fetchedTx, fetchedHeight));
     BOOST_REQUIRE(fetchedTx != nullptr);
     BOOST_CHECK_EQUAL(fetchedTx->GetHash(), plainTxid);
     BOOST_CHECK_EQUAL(fetchedHeight, 101);
@@ -136,6 +143,7 @@ BOOST_FIXTURE_TEST_CASE(plain_bitcoin_tx_returns_not_omni_protocol_while_unknown
     CTransactionRef missingTx;
     int missingHeight = -1;
     BOOST_CHECK(!GetTransaction(unknownTxid, missingTx, missingHeight));
+    BOOST_CHECK(!mastercore::GetRPCTransaction(unknownTxid, missingTx, missingHeight));
     BOOST_CHECK_EQUAL(populateRPCTransactionObject(unknownTxid, txobj), MP_TX_NOT_FOUND);
     BOOST_CHECK_EQUAL(populateRPCExplorerTransactionObject(unknownTxid, txobj), MP_TX_NOT_FOUND);
 }

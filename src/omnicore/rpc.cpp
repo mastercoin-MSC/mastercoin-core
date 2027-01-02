@@ -868,8 +868,8 @@ static UniValue omni_getpayload(const JSONRPCRequest& request)
     }
 
     CTransactionRef tx;
-    int blockHeight;
-    if (!GetTransaction(txid, tx, blockHeight)) {
+    int blockHeight = 0;
+    if (!GetRPCTransaction(txid, tx, blockHeight)) {
         PopulateFailure(MP_TX_NOT_FOUND);
     }
 

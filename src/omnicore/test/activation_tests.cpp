@@ -1,13 +1,40 @@
 #include <omnicore/activation.h>
+#include <omnicore/createpayload.h>
+#include <omnicore/createtx.h>
+#include <omnicore/dbspinfo.h>
+#include <omnicore/dbtransaction.h>
+#include <omnicore/notifications.h>
+#include <omnicore/omnicore.h>
 #include <omnicore/rules.h>
+#include <omnicore/sp.h>
 
+#include <coins.h>
+#include <consensus/amount.h>
+#include <index/txindex.h>
+#include <interfaces/chain.h>
+#include <key.h>
+#include <key_io.h>
+#include <primitives/block.h>
+#include <primitives/transaction.h>
+#include <script/script.h>
+#include <script/sign.h>
+#include <script/signingprovider.h>
+#include <script/standard.h>
+#include <sync.h>
 #include <util/system.h>
+#include <util/time.h>
+#include <util/translation.h>
 #include <test/util/setup_common.h>
+#include <validationinterface.h>
 
 #include <boost/test/unit_test.hpp>
 
+#include <chrono>
 #include <limits>
+#include <map>
 #include <string>
+#include <utility>
+#include <vector>
 
 using namespace mastercore;
 
@@ -249,6 +276,215 @@ BOOST_AUTO_TEST_CASE(deactivation_reorg_rewind_restores_surviving_activation)
 
     ClearActivations();
     ResetConsensusParams();
+}
+
+// Startup restoration in ProcessActivations() must use the consensus-only
+// GetTransaction() lookup and never fall back to Bitcoin Core's -txindex:
+// otherwise a node with -txindex enabled could restore activation, alert, or
+// freeze state that a node without -txindex skips.
+BOOST_FIXTURE_TEST_CASE(process_activations_ignores_txindex_only_txs_while_rpc_helper_finds_them, TestChain100Setup)
+{
+    SyncWithValidationInterfaceQueue();
+
+    struct CleanupGuard {
+        ~CleanupGuard()
+        {
+            if (g_txindex) {
+                g_txindex->Stop();
+                g_txindex.reset();
+            }
+            gArgs.ForceSetArg("-omniactivationallowsender", "");
+            gArgs.ForceSetArg("-omnialertallowsender", "");
+            LOCK(cs_tally);
+            ClearActivations();
+            ClearAlerts();
+            ClearFreezeState();
+            ResetConsensusParams();
+        }
+    } cleanup;
+
+    g_txindex = std::make_unique<TxIndex>(interfaces::MakeChain(m_node), 1 << 20, /*f_memory=*/true);
+    BOOST_REQUIRE(g_txindex->Start());
+
+    constexpr int64_t timeout_ms = 10 * 1000;
+    const int64_t time_start = GetTimeMillis();
+    while (!g_txindex->BlockUntilSyncedToCurrentChain()) {
+        BOOST_REQUIRE(time_start + timeout_ms > GetTimeMillis());
+        UninterruptibleSleep(std::chrono::milliseconds{50});
+    }
+
+    gArgs.ForceSetArg("-omniactivationallowsender", "any");
+    gArgs.ForceSetArg("-omnialertallowsender", "any");
+    {
+        LOCK(cs_tally);
+        ClearActivations();
+        ClearAlerts();
+        ClearFreezeState();
+        ResetConsensusParams();
+    }
+
+    // Fund four P2PKH outputs in block 101 so our Class C Omni transactions in
+    // block 102 spend an allowed input script type (PUBKEYHASH).
+    const PKHash senderDest{coinbaseKey.GetPubKey()};
+    const CScript senderScript = GetScriptForDestination(senderDest);
+    const std::string senderAddress = EncodeDestination(senderDest);
+    const CScript coinbaseScript = GetScriptForRawPubKey(coinbaseKey.GetPubKey());
+
+    std::vector<CMutableTransaction> fundTxns;
+    for (int i = 0; i < 4; ++i) {
+        fundTxns.push_back(CreateValidMempoolTransaction(
+            m_coinbase_txns[i], /*input_vout=*/0, /*input_height=*/i + 1,
+            coinbaseKey, senderScript, 49 * COIN, /*submit=*/false));
+    }
+    const CBlock block101 = CreateAndProcessBlock(fundTxns, coinbaseScript);
+    SyncWithValidationInterfaceQueue();
+    BOOST_REQUIRE_EQUAL(block101.vtx.size(), 5U);
+
+    // Register a managed property issued by senderAddress for the freeze tests.
+    CMPSPInfo::Entry sp;
+    sp.issuer = senderAddress;
+    sp.updateIssuer(101, 0, senderAddress);
+    sp.txid = block101.vtx[1]->GetHash();
+    sp.creation_block = block101.GetHash();
+    sp.update_block = block101.GetHash();
+    sp.prop_type = MSC_PROPERTY_TYPE_DIVISIBLE;
+    sp.name = "TxIndexIsolationTest";
+    sp.manual = true;
+    const uint32_t propId = WITH_LOCK(cs_tally, return pDbSpInfo->putSP(OMNI_PROPERTY_MSC, sp, 101));
+    BOOST_REQUIRE_GT(propId, 2U);
+
+    CKey frozenKey;
+    frozenKey.MakeNewKey(true);
+    const std::string frozenAddress = EncodeDestination(PKHash{frozenKey.GetPubKey()});
+
+    FillableSigningProvider keystore;
+    BOOST_REQUIRE(keystore.AddKey(coinbaseKey));
+    auto buildSignedOmniTx = [&](const CTransactionRef& prevTx, const std::vector<unsigned char>& payload) {
+        const PrevTxsEntry prevEntry(prevTx->GetHash(), 0, prevTx->vout[0].nValue, prevTx->vout[0].scriptPubKey);
+        CCoinsViewCacheOnly view;
+        InputsToView({prevEntry}, view);
+        CMutableTransaction mtx = OmniTxBuilder()
+            .addInputs({prevEntry})
+            .addOpReturn(payload)
+            .addChange(senderAddress, view, /*txFee=*/10000)
+            .build();
+        std::map<COutPoint, Coin> inputCoins{{prevEntry.outPoint, Coin(prevTx->vout[0], 101, /*fCoinBaseIn=*/false)}};
+        std::map<int, bilingual_str> inputErrors;
+        BOOST_REQUIRE(SignTransaction(mtx, &keystore, inputCoins, SIGHASH_ALL, inputErrors));
+        return mtx;
+    };
+
+    // On regtest MIN_ACTIVATION_BLOCKS=5 and MAX_ACTIVATION_BLOCKS=10, so
+    // activationBlock=109 is valid for a transaction mined in block 102.
+    constexpr uint16_t kTestFeature = FEATURE_TRADEALLPAIRS;
+    constexpr int kActivationBlock = 109;
+    const std::string kAlertMsg = "txindex-only-alert";
+
+    const CMutableTransaction actTx = buildSignedOmniTx(
+        block101.vtx[1], CreatePayload_ActivateFeature(kTestFeature, kActivationBlock, /*minClientVersion=*/0));
+    const CMutableTransaction alertTx = buildSignedOmniTx(
+        block101.vtx[2], CreatePayload_OmniCoreAlert(/*alertType=*/1, /*expiryValue=*/999999, kAlertMsg));
+    const CMutableTransaction enableFreezeTx = buildSignedOmniTx(
+        block101.vtx[3], CreatePayload_EnableFreezing(propId));
+    const CMutableTransaction freezeTx = buildSignedOmniTx(
+        block101.vtx[4], CreatePayload_FreezeTokens(propId, /*amount=*/0, frozenAddress));
+
+    const CBlock block102 = CreateAndProcessBlock({actTx, alertTx, enableFreezeTx, freezeTx}, coinbaseScript);
+    SyncWithValidationInterfaceQueue();
+    BOOST_REQUIRE(g_txindex->BlockUntilSyncedToCurrentChain());
+    BOOST_REQUIRE_EQUAL(block102.vtx.size(), 5U);
+
+    auto hasTestActivation = [&]() {
+        for (const auto& act : GetPendingActivations()) {
+            if (act.featureId == kTestFeature) return true;
+        }
+        for (const auto& act : GetCompletedActivations()) {
+            if (act.featureId == kTestFeature) return true;
+        }
+        return false;
+    };
+    auto hasTestAlert = [&]() {
+        for (const auto& alert : GetOmniCoreAlerts()) {
+            if (alert.alert_message == kAlertMsg) return true;
+        }
+        return false;
+    };
+
+    // BlockConnected applied all four transactions and recorded them in Omni_TXDB.
+    {
+        LOCK(cs_tally);
+        BOOST_REQUIRE(hasTestActivation());
+        BOOST_REQUIRE(hasTestAlert());
+        BOOST_REQUIRE(isFreezingEnabled(propId, 102));
+        BOOST_REQUIRE(isAddressFrozen(frozenAddress, propId));
+    }
+
+    const std::vector<mastercore::ActivationEntry> activations{
+        {{102, 1}, block102.vtx[1]->GetHash()},
+        {{102, 2}, block102.vtx[2]->GetHash()},
+        {{102, 3}, block102.vtx[3]->GetHash()},
+        {{102, 4}, block102.vtx[4]->GetHash()},
+    };
+
+    // Positive control: while the transactions exist in Omni_TXDB,
+    // ProcessActivations() restores activation, alert, and freeze state.
+    {
+        LOCK(cs_tally);
+        ClearActivations();
+        ClearAlerts();
+        ClearFreezeState();
+        ResetConsensusParams();
+        BOOST_REQUIRE(!hasTestActivation());
+        BOOST_REQUIRE(!hasTestAlert());
+        BOOST_REQUIRE(!isFreezingEnabled(propId, 102));
+        BOOST_REQUIRE(!isAddressFrozen(frozenAddress, propId));
+
+        mastercore::ProcessActivations(/*blockHeight=*/103, activations);
+        BOOST_CHECK(hasTestActivation());
+        BOOST_CHECK(hasTestAlert());
+        BOOST_CHECK(isFreezingEnabled(propId, 102));
+        BOOST_CHECK(isAddressFrozen(frozenAddress, propId));
+    }
+
+    // Regression check: wipe Omni_TXDB so the four confirmed transactions exist
+    // ONLY in Bitcoin Core's g_txindex (not in mempool and not in Omni_TXDB,
+    // while pCoinsCache still retains their inputs). Shared GetTransaction()
+    // must return false, GetRPCTransaction() must still find them via g_txindex,
+    // and ProcessActivations() must NOT restore activation, alert, or freeze state.
+    {
+        LOCK(cs_tally);
+        ClearActivations();
+        ClearAlerts();
+        ClearFreezeState();
+        ResetConsensusParams();
+        pDbTransaction->Clear();
+    }
+
+    for (const auto& [pos, txid] : activations) {
+        (void)pos;
+        CTransactionRef sharedTx;
+        int sharedHeight = -1;
+        BOOST_CHECK(!GetTransaction(txid, sharedTx, sharedHeight));
+        BOOST_CHECK(sharedTx == nullptr);
+
+        CTransactionRef rpcTx;
+        int rpcHeight = 0;
+        BOOST_REQUIRE(mastercore::GetRPCTransaction(txid, rpcTx, rpcHeight));
+        BOOST_REQUIRE(rpcTx != nullptr);
+        BOOST_CHECK_EQUAL(rpcTx->GetHash(), txid);
+        BOOST_CHECK_EQUAL(rpcHeight, 102);
+    }
+
+    {
+        LOCK(cs_tally);
+        mastercore::ProcessActivations(/*blockHeight=*/103, activations);
+        BOOST_CHECK(!hasTestActivation());
+        BOOST_CHECK(!IsFeatureActivated(kTestFeature, kActivationBlock));
+        BOOST_CHECK(!hasTestAlert());
+        BOOST_CHECK(!isFreezingEnabled(propId, 102));
+        BOOST_CHECK(!isFreezingEnabledOrPending(propId));
+        BOOST_CHECK(!isAddressFrozen(frozenAddress, propId));
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

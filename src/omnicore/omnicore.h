@@ -23,6 +23,7 @@ class CTransaction;
 #include <vector>
 #include <set>
 #include <unordered_map>
+#include <utility>
 
 // Store the state every 100 blocks to handle reorg
 int const STORE_EVERY_N_BLOCK = 100;
@@ -175,6 +176,10 @@ int64_t GetAvailableTokenBalance(const std::string& address, uint32_t propertyId
 int64_t GetReservedTokenBalance(const std::string& address, uint32_t propertyId);
 int64_t GetFrozenTokenBalance(const std::string& address, uint32_t propertyId);
 
+namespace interfaces {
+class Wallet;
+} // namespace interfaces
+
 namespace node {
 class NodeContext;
 };
@@ -213,6 +218,21 @@ namespace mastercore
 {
 //! In-memory collection of all amounts for all addresses for all properties
 extern std::unordered_map<std::string, CMPTally> mp_tally_map;
+
+using ActivationEntry = std::pair<std::pair<int, uint32_t>, uint256>;
+
+/** Startup restoration replay for persisted valid activation, deactivation,
+ *  alert, and freeze transactions up to `blockHeight`. Uses the consensus-only
+ *  `GetTransaction()` lookup so node options such as `-txindex` cannot alter
+ *  restored state. */
+void ProcessActivations(int blockHeight, const std::vector<ActivationEntry>& activations);
+
+/** Read-only RPC and wallet-listing transaction lookup. Checks mempool and
+ *  Omni_TXDB first, then falls back to Bitcoin Core's `-txindex` (when active,
+ *  for blocks on the active chain) and optionally `iWallet`. Must NEVER be
+ *  called from consensus, block-processing, reorg, or startup-restoration
+ *  paths (such as `ProcessActivations()` or `GetCoin()`). */
+bool GetRPCTransaction(const uint256& hash, CTransactionRef& txOut, int& blockHeight, interfaces::Wallet* iWallet = nullptr);
 
 /** Returns the encoding class, used to embed a payload. */
 int GetEncodingClass(const CTransaction& tx, int nBlock);
