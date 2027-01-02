@@ -1763,6 +1763,220 @@ def evm_reserve_report(chain_id, asset, vault, prop_id=None):
     }
 
 
+_DEX_CACHE_LOCK = threading.Lock()
+_DEX_CACHE = {}
+_DEX_CACHE_TTL_S = 15.0
+_DEX_MAX_ITEMS = 200
+
+
+def _safe_price_key(raw):
+    try:
+        v = float(raw)
+        return v if v >= 0 else float("inf")
+    except (TypeError, ValueError):
+        return float("inf")
+
+
+def _disclosures_by_property():
+    """Map property_id -> compact Trust & Freeze-Risk summary from operator-pinned disclosures."""
+    by_prop = {}
+    for _digest, val in load_por_disclosures().items():
+        try:
+            norm, _, _ = validate_reserve_report_obj(val)
+        except Exception:
+            continue
+        pid = norm.get("property_id")
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0 or pid in by_prop:
+            continue
+        disc = build_backing_disclosure(norm)
+        by_prop[pid] = {
+            "backing_model": disc["backing_model"],
+            "trust_tier_badge": disc["trust_tier_badge"],
+            "upstream_freeze_risk": disc["upstream_freeze_risk"],
+            "token_label": disc.get("token_label"),
+        }
+    return by_prop
+
+
+def _fetch_dex_props_map():
+    props = {}
+    raw_props = rpc("mc", "omni_listproperties", [])
+    if isinstance(raw_props, list):
+        for p in raw_props:
+            if not isinstance(p, dict):
+                continue
+            pid = p.get("propertyid")
+            if isinstance(pid, int) and not isinstance(pid, bool):
+                props[pid] = {
+                    "propertyid": pid,
+                    "name": p.get("name") or ("Property #%d" % pid),
+                    "divisible": bool(p.get("divisible", True)),
+                    "issuer": p.get("issuer"),
+                    "category": p.get("category"),
+                    "subcategory": p.get("subcategory"),
+                }
+    return props
+
+
+def _enrich_dex_sell(sell, props_map, disc_map):
+    pid = sell.get("propertyid")
+    pinfo = props_map.get(pid) if isinstance(pid, int) else None
+    out = dict(sell)
+    out["property_name"] = pinfo["name"] if pinfo else ("Property #%s" % pid)
+    out["divisible"] = pinfo["divisible"] if pinfo else True
+    out["backing_disclosure"] = disc_map.get(pid) if isinstance(pid, int) else None
+    return out
+
+
+def dex_orderbook_overview(prop_id=None, address=None):
+    """Return active L1 DEx (Token -> BTC) offers and MetaDEx markets from the local Signet node."""
+    cache_key = ("overview", prop_id, address)
+    now_m = time.monotonic()
+    with _DEX_CACHE_LOCK:
+        cached = _DEX_CACHE.get(cache_key)
+        if cached and (now_m - cached[0]) < _DEX_CACHE_TTL_S:
+            return 200, cached[1]
+
+    try:
+        raw_sells = rpc("mc", "omni_getactivedexsells", [address] if address else [])
+        raw_markets = rpc("mc", "omni_getactivemarkets", [])
+        props_map = _fetch_dex_props_map()
+    except Exception as e:
+        return 200, {
+            "network": "public Bitcoin Signet",
+            "available": False,
+            "freedex_active": True,
+            "metadex_active": True,
+            "error": str(e)[:180],
+            "property_filter": prop_id,
+            "address_filter": address,
+            "dex_btc_count": 0,
+            "dex_btc_sells": [],
+            "metadex_market_count": 0,
+            "metadex_markets": [],
+        }
+
+    disc_map = _disclosures_by_property()
+    sells = []
+    if isinstance(raw_sells, list):
+        for s in raw_sells:
+            if not isinstance(s, dict):
+                continue
+            if prop_id is not None and s.get("propertyid") != prop_id:
+                continue
+            sells.append(_enrich_dex_sell(s, props_map, disc_map))
+    sells.sort(key=lambda s: (int(s.get("propertyid") or 0), _safe_price_key(s.get("unitprice"))))
+    sells_capped = sells[:_DEX_MAX_ITEMS]
+
+    markets = []
+    if isinstance(raw_markets, list):
+        for m in raw_markets:
+            if not isinstance(m, dict):
+                continue
+            p_sale = m.get("propertyidforsale")
+            p_des = m.get("propertyiddesired")
+            if prop_id is not None and prop_id not in (p_sale, p_des):
+                continue
+            em = dict(m)
+            em["for_sale_name"] = props_map[p_sale]["name"] if p_sale in props_map else ("Property #%s" % p_sale)
+            em["desired_name"] = props_map[p_des]["name"] if p_des in props_map else ("Property #%s" % p_des)
+            em["for_sale_disclosure"] = disc_map.get(p_sale) if isinstance(p_sale, int) else None
+            em["desired_disclosure"] = disc_map.get(p_des) if isinstance(p_des, int) else None
+            markets.append(em)
+    markets_capped = markets[:_DEX_MAX_ITEMS]
+
+    body = {
+        "network": "public Bitcoin Signet",
+        "available": True,
+        "freedex_active": True,
+        "metadex_active": True,
+        "property_filter": prop_id,
+        "address_filter": address,
+        "dex_btc_count": len(sells),
+        "dex_btc_sells": sells_capped,
+        "metadex_market_count": len(markets),
+        "metadex_markets": markets_capped,
+    }
+    with _DEX_CACHE_LOCK:
+        if len(_DEX_CACHE) > 64:
+            _DEX_CACHE.clear()
+        _DEX_CACHE[cache_key] = (now_m, body)
+    return 200, body
+
+
+def pair_orderbook(prop_a, prop_b=None):
+    """Return MetaDEx orderbook for prop_a (or two-sided prop_a <-> prop_b) plus L1 DEx BTC sells for prop_a."""
+    if not isinstance(prop_a, int) or isinstance(prop_a, bool) or prop_a <= 0:
+        return 400, {"error": "property ID must be a positive integer"}
+    if prop_b is not None:
+        if not isinstance(prop_b, int) or isinstance(prop_b, bool) or prop_b <= 0:
+            return 400, {"error": "counterparty property ID must be a positive integer"}
+        if prop_a == prop_b:
+            return 400, {"error": "property IDs must differ for a trading pair"}
+
+    try:
+        props_map = _fetch_dex_props_map()
+        if prop_b is not None:
+            raw_asks = rpc("mc", "omni_getorderbook", [prop_a, prop_b])
+            raw_bids = rpc("mc", "omni_getorderbook", [prop_b, prop_a])
+        else:
+            raw_asks = rpc("mc", "omni_getorderbook", [prop_a])
+            raw_bids = []
+        raw_sells = rpc("mc", "omni_getactivedexsells", [])
+    except RpcError as e:
+        msg = str(e)
+        low = msg.lower()
+        if getattr(e, "code", None) == -8 or "does not exist" in low or "not found" in low:
+            return 404, {"error": msg[:180]}
+        return 200, {
+            "network": "public Bitcoin Signet",
+            "available": False,
+            "property_a": prop_a,
+            "property_b": prop_b,
+            "error": msg[:180],
+            "asks": [],
+            "bids": [],
+            "dex_btc_sells": [],
+        }
+    except Exception as e:
+        return 200, {
+            "network": "public Bitcoin Signet",
+            "available": False,
+            "property_a": prop_a,
+            "property_b": prop_b,
+            "error": str(e)[:180],
+            "asks": [],
+            "bids": [],
+            "dex_btc_sells": [],
+        }
+
+    disc_map = _disclosures_by_property()
+    asks = raw_asks[:_DEX_MAX_ITEMS] if isinstance(raw_asks, list) else []
+    bids = raw_bids[:_DEX_MAX_ITEMS] if isinstance(raw_bids, list) else []
+    dex_sells = []
+    if isinstance(raw_sells, list):
+        for s in raw_sells:
+            if isinstance(s, dict) and s.get("propertyid") == prop_a:
+                dex_sells.append(_enrich_dex_sell(s, props_map, disc_map))
+    dex_sells.sort(key=lambda s: _safe_price_key(s.get("unitprice")))
+
+    return 200, {
+        "network": "public Bitcoin Signet",
+        "available": True,
+        "property_a": prop_a,
+        "property_a_name": props_map[prop_a]["name"] if prop_a in props_map else ("Property #%d" % prop_a),
+        "property_a_disclosure": disc_map.get(prop_a),
+        "property_b": prop_b,
+        "property_b_name": (
+            props_map[prop_b]["name"] if prop_b in props_map else ("Property #%d" % prop_b)
+        ) if prop_b is not None else None,
+        "property_b_disclosure": disc_map.get(prop_b) if prop_b is not None else None,
+        "asks": asks,
+        "bids": bids,
+        "dex_btc_sells": dex_sells[:_DEX_MAX_ITEMS],
+    }
+
+
 def _try_run_issuer_por_verify(att_obj, report_canon_json, mcpr1_hex=None):
     """Optionally verify dual BIP-340 Schnorr sigs via SIGNET_ISSUER_BIN (shell=False, 0600 files)."""
     issuer_bin = os.environ.get("SIGNET_ISSUER_BIN", "").strip()
@@ -2581,9 +2795,40 @@ class ApiHandler(BaseHTTPRequestHandler):
             return self._send(200, {
                 "name": "Mastercoin Public Signet API (read-only)",
                 "network": "public Bitcoin Signet",
-                "endpoints": ["/blocks/tip/height", "/blocks/tip/hash", "/tx/<txid>", "/address/<addr>", "/verify/<txid>", "/evm-reserve/<chain_id>/<asset>/<vault>", "/por/inspect (POST)", "/summary", "/health"],
+                "endpoints": ["/blocks/tip/height", "/blocks/tip/hash", "/tx/<txid>", "/address/<addr>", "/verify/<txid>", "/evm-reserve/<chain_id>/<asset>/<vault>", "/por/inspect (POST)", "/dex", "/orderbook/<prop_a>[/<prop_b>]", "/summary", "/health"],
                 "ui": "https://signet.mastercoin.org/",
             })
+        if p == "/dex":
+            prop_id = None
+            addr = None
+            if u is not None:
+                qs = parse_qs(u.query or "")
+                raw_prop = (qs.get("property") or [""])[0].strip()
+                if raw_prop:
+                    if not re.match(r"^[1-9][0-9]*$", raw_prop):
+                        return self._send(400, {"error": "property query parameter must be a positive integer"})
+                    prop_id = int(raw_prop)
+                raw_addr = (qs.get("address") or [""])[0].strip()
+                if raw_addr:
+                    if not ADDR_RE.match(raw_addr):
+                        return self._send(400, {"error": "invalid address query parameter"})
+                    addr = raw_addr
+            code, res = dex_orderbook_overview(prop_id=prop_id, address=addr)
+            return self._send(code, res)
+        m = re.match(r"^/orderbook/([^/]+)(?:/([^/]+))?$", p)
+        if m:
+            raw_a = m.group(1)
+            raw_b = m.group(2)
+            if not re.match(r"^[1-9][0-9]*$", raw_a):
+                return self._send(400, {"error": "property ID must be a positive integer"})
+            prop_a = int(raw_a)
+            prop_b = None
+            if raw_b is not None:
+                if not re.match(r"^[1-9][0-9]*$", raw_b):
+                    return self._send(400, {"error": "counterparty property ID must be a positive integer"})
+                prop_b = int(raw_b)
+            code, res = pair_orderbook(prop_a, prop_b)
+            return self._send(code, res)
         m = re.match(r"^/evm-reserve/(\d+)/([^/]+)/([^/]+)$", p)
         if m:
             cid = int(m.group(1))

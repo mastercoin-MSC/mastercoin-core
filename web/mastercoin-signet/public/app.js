@@ -1410,6 +1410,7 @@
       const evmFlags = meta.asset
         ? ` \\\n  --evm-chain-id ${cid} --evm-vault ${vaultRaw} --evm-vault-kind ${vkind}`
         : "";
+      const utxoKind = net === "mainnet" ? "p2pkh" : "p2wpkh";
       const cliRecipe = [
         `# 1. Emit canonical reserve_report.json (hashed into MCPR1 report_sha256)`,
         `./rust/target/release/mastercoin-issuer reserve-report \\`,
@@ -1432,9 +1433,23 @@
         `./rust/target/release/mastercoin-issuer anchor-por \\`,
         `  --issuer-pubkey "<issuer_xonly_64hex>" --auditor-pubkey "<auditor_xonly_64hex>" \\`,
         `  --network-tag ${net} --attestation-file por_epoch1.json --report-file reserve_report.json \\`,
-        `  --utxo "<txid>:<vout>:<sats>:p2wpkh:@issuer.wif" --change "${changePlaceholder}" --rate 2`,
+        `  --utxo "<txid>:<vout>:<sats>:${utxoKind}:@issuer.wif" --change "${changePlaceholder}" --rate 2`,
         ``,
-        `# 4. Private peer-to-peer transfers (${shieldPrefix} Plonky3 STARK shielded pool; live on Signet today)`,
+        `# 4. List for real native L1 BTC on built-in DEx (FREEDEX active on Mainnet & Signet)`,
+        `#    Seller posts 100.00000000 of property #${propId} for 0.00105000 BTC (105,000 sats):`,
+        `./rust/target/release/mastercoin-tx build-dex-sell \\`,
+        `  --property ${propId} --action new --amount 10000000000 --btc-desired 105000 \\`,
+        `  --time-limit 10 --min-fee 1000 \\`,
+        `  --utxo "<seller_txid>:<vout>:<sats>:${utxoKind}:@issuer.wif" --change "${changePlaceholder}" --rate 2`,
+        `#    Buyer accepts (Type 22, fee >= min-fee) then settles BTC (Class A Exodus-marked):`,
+        `./rust/target/release/mastercoin-tx build-dex-accept \\`,
+        `  --property ${propId} --amount 10000000000 --seller "<seller_address>" --min-fee-sats 1000 \\`,
+        `  --utxo "<buyer_txid>:<vout>:<sats>:${utxoKind}:@buyer.wif" --change "<buyer_address>" --rate 2`,
+        `./rust/target/release/mastercoin-tx build-dex-pay \\`,
+        `  --seller "<seller_address>" --amount-sats 105000 \\`,
+        `  --utxo "<buyer_txid>:<vout>:<sats>:${utxoKind}:@buyer.wif" --change "<buyer_address>" --rate 2`,
+        ``,
+        `# 5. Private peer-to-peer transfers (${shieldPrefix} Plonky3 STARK shielded pool; live on Signet today)`,
         `#    Shield property #${propId} -> send privately to recipient ${shieldPrefix} -> Unshield anytime`,
         `#    (See doc/mastercoin/PEGGED-CURRENCIES-GUIDE.md for mastercoin-private-sender & mastercoin-swap makers)`,
       ].join("\n");
@@ -1443,7 +1458,7 @@
         ${renderRiskDisclosureBanner(discPreview, evmPreview, null)}
         <div class="kv-key table-heading mt-sm">Canonical <code>reserve_report.json</code> (100% deterministic)</div>
         <div class="hash-bar"><span>${escapeHtml(canonJson)}</span>${copyBtn(canonJson, "Copy JSON")}</div>
-        <div class="kv-key table-heading mt-md">4-Step Launch, Anchor &amp; Private-Send CLI Recipe ${copyBtn(cliRecipe, "Copy CLI Script")}</div>
+        <div class="kv-key table-heading mt-md">5-Step Launch, Anchor, BTC DEx &amp; Private-Send CLI Recipe ${copyBtn(cliRecipe, "Copy CLI Script")}</div>
         <pre class="code-block code-block-rounded">${escapeHtml(cliRecipe)}</pre>
       `;
     }
@@ -1555,6 +1570,220 @@
     }
   }
 
+  function decimalStrToAtomic(raw, divisible = true) {
+    const s = String(raw == null ? "" : raw).trim();
+    const m = s.match(/^(\d+)(?:\.(\d+))?$/);
+    if (!m) return "0";
+    if (!divisible) return m[1];
+    const whole = BigInt(m[1]);
+    const frac = (m[2] || "").slice(0, 8).padEnd(8, "0");
+    return (whole * 100000000n + BigInt(frac)).toString();
+  }
+
+  function renderDexSellsTable(sells) {
+    if (!Array.isArray(sells) || sells.length === 0) {
+      const sampleSell = [
+        `./rust/target/release/mastercoin-tx build-dex-sell \\`,
+        `  --property <id> --action new --amount 10000000000 --btc-desired 105000 \\`,
+        `  --time-limit 10 --min-fee 1000 \\`,
+        `  --utxo "<txid>:<vout>:<sats>:p2wpkh:@seller.wif" --change "<tb1q_seller>" --rate 2`,
+      ].join("\n");
+      return `
+        <div class="status-card">
+          <span>No active native L1 DEx BTC sell offers right now. Seed the first stablecoin &rarr; BTC offer with:</span>
+        </div>
+        <pre class="code-block code-block-rounded mt-sm">${escapeHtml(sampleSell)}</pre>
+      `;
+    }
+    const rows = sells.map((s) => {
+      const pid = Number(s.propertyid || 0);
+      const pname = s.property_name || `Property #${pid}`;
+      const div = s.divisible !== false;
+      const seller = String(s.seller || "");
+      const amtWillets = decimalStrToAtomic(s.amountavailable, div);
+      const btcSats = decimalStrToAtomic(s.bitcoindesired, true);
+      const minFeeSats = decimalStrToAtomic(s.minimumfee, true);
+      const disc = s.backing_disclosure;
+      const badgeHtml = disc
+        ? `<span class="badge ${disc.upstream_freeze_risk ? "badge-warn" : "badge-ok"}">${escapeHtml(disc.trust_tier_badge || disc.backing_model || "Disclosed")}</span>`
+        : `<span class="badge">Undisclosed</span>`;
+      const buyerCli = [
+        `# 1. Accept offer (Type 22; fee >= ${minFeeSats} sats)`,
+        `./rust/target/release/mastercoin-tx build-dex-accept \\`,
+        `  --property ${pid} --amount ${amtWillets} --seller ${shQuote(seller)} --min-fee-sats ${minFeeSats} \\`,
+        `  --utxo "<buyer_txid>:<vout>:<sats>:p2wpkh:@buyer.wif" --change "<tb1q_buyer>" --rate 2`,
+        `# 2. Pay BTC (Class A Exodus-marked settlement; zero OP_RETURN)`,
+        `./rust/target/release/mastercoin-tx build-dex-pay \\`,
+        `  --seller ${shQuote(seller)} --amount-sats ${btcSats} \\`,
+        `  --utxo "<buyer_txid>:<vout>:<sats>:p2wpkh:@buyer.wif" --change "<tb1q_buyer>" --rate 2`,
+      ].join("\n");
+      return `
+        <tr>
+          <td class="mono">#${escapeHtml(pid)} &middot; ${escapeHtml(pname)}</td>
+          <td>${badgeHtml}</td>
+          <td class="mono">${escapeHtml(String(s.amountavailable || "0"))}</td>
+          <td class="mono">${escapeHtml(String(s.bitcoindesired || "0"))} BTC</td>
+          <td class="mono">${escapeHtml(String(s.unitprice || "0"))}</td>
+          <td class="mono">${escapeHtml(String(s.timelimit || 0))} blk / ${escapeHtml(minFeeSats)} sat</td>
+          <td><a class="mono-link" href="#/address/${encodeURIComponent(seller)}">${escapeHtml(shortHash(seller, 8, 6))}</a></td>
+        </tr>
+        <tr>
+          <td colspan="7">
+            <details class="json-box">
+              <summary>Buy #${escapeHtml(pid)} for BTC &mdash; Copy <code>build-dex-accept</code> + <code>build-dex-pay</code> CLI</summary>
+              <div class="mt-sm">${copyBtn(buyerCli, "Copy Buyer CLI")}</div>
+              <pre class="code-block code-block-rounded mt-sm">${escapeHtml(buyerCli)}</pre>
+            </details>
+          </td>
+        </tr>
+      `;
+    }).join("");
+    return `
+      <div class="kv-key table-heading mt-sm">Active Native L1 DEx Offers (Token &rarr; Native BTC)</div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Property</th>
+              <th>Backing / Freeze</th>
+              <th>Available</th>
+              <th>BTC Desired</th>
+              <th>Unit Price (BTC)</th>
+              <th>Window / Min Fee</th>
+              <th>Seller</th>
+            </tr>
+          </thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>
+    `;
+  }
+
+  function renderMetaDexMarketsTable(markets) {
+    if (!Array.isArray(markets) || markets.length === 0) {
+      return `<p class="summary-note mt-md">No active MetaDEx (<code>Type 25</code>) token-to-token markets open yet. Pair any two properties with <code>mastercoin-tx build-swap</code>.</p>`;
+    }
+    const rows = markets.map((m) => `
+      <tr>
+        <td class="mono">#${escapeHtml(m.propertyidforsale)} &middot; ${escapeHtml(m.for_sale_name || "")}</td>
+        <td class="mono">#${escapeHtml(m.propertyiddesired)} &middot; ${escapeHtml(m.desired_name || "")}</td>
+        <td class="mono">${escapeHtml(m.offers)}</td>
+      </tr>
+    `).join("");
+    return `
+      <div class="kv-key table-heading mt-md">Active MetaDEx Markets (<code>Type 25</code> Order Books)</div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>For Sale</th>
+              <th>Desired</th>
+              <th>Open Orders</th>
+            </tr>
+          </thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>
+    `;
+  }
+
+  function renderMetaDexOrdersTable(title, orders) {
+    if (!Array.isArray(orders) || orders.length === 0) {
+      return `<p class="summary-note mt-sm">${escapeHtml(title)}: none open.</p>`;
+    }
+    const rows = orders.map((o) => {
+      const trader = String(o.address || "");
+      return `
+        <tr>
+          <td class="mono">#${escapeHtml(o.propertyidforsale)} (${escapeHtml(String(o.amountremaining || "0"))})</td>
+          <td class="mono">#${escapeHtml(o.propertyiddesired)} (${escapeHtml(String(o.amounttofill || "0"))})</td>
+          <td><a class="mono-link" href="#/address/${encodeURIComponent(trader)}">${escapeHtml(shortHash(trader, 8, 6))}</a></td>
+        </tr>
+      `;
+    }).join("");
+    return `
+      <div class="kv-key table-heading mt-md">${escapeHtml(title)}</div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Remaining For Sale</th>
+              <th>Remaining To Fill</th>
+              <th>Trader</th>
+            </tr>
+          </thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>
+    `;
+  }
+
+  function initDexOrderbook() {
+    const form = document.getElementById("dex-filter-form");
+    const out = document.getElementById("dex-orderbook-out");
+    if (!form || !out) return;
+
+    async function loadOrderbook(ev) {
+      if (ev) ev.preventDefault();
+      const propA = String(document.getElementById("dex-prop-filter")?.value || "").trim();
+      const propB = String(document.getElementById("dex-pair-filter")?.value || "").trim();
+
+      if (propA && !/^[1-9][0-9]*$/.test(propA)) {
+        out.innerHTML = `<div class="status-card error"><strong>Invalid Property ID:</strong> enter a positive integer.</div>`;
+        return;
+      }
+      if (propB && !/^[1-9][0-9]*$/.test(propB)) {
+        out.innerHTML = `<div class="status-card error"><strong>Invalid Counterparty ID:</strong> enter a positive integer.</div>`;
+        return;
+      }
+      if (propB && !propA) {
+        out.innerHTML = `<div class="status-card error"><strong>Missing base property:</strong> enter a Property ID when filtering a MetaDEx pair.</div>`;
+        return;
+      }
+      if (propA && propB && propA === propB) {
+        out.innerHTML = `<div class="status-card error"><strong>Invalid pair:</strong> Property ID and Counterparty ID must differ.</div>`;
+        return;
+      }
+
+      const path = propA && propB
+        ? `/orderbook/${encodeURIComponent(propA)}/${encodeURIComponent(propB)}`
+        : propA
+          ? `/orderbook/${encodeURIComponent(propA)}`
+          : "/dex";
+      out.innerHTML = `<div class="status-card"><span class="spinner"></span><span>Loading live Signet DEx &amp; MetaDEx orderbook&hellip;</span></div>`;
+      const { ok, data: d } = await apiGet(path);
+      if (!ok) {
+        out.innerHTML = `<div class="status-card error"><strong>Orderbook unavailable:</strong> ${escapeHtml(d.error || "API error")}</div>`;
+        return;
+      }
+      if (d.available === false) {
+        out.innerHTML = `<div class="status-card error"><strong>Node DEx feed offline:</strong> ${escapeHtml(d.error || "Mastercoin RPC temporarily unavailable")}</div>`;
+        return;
+      }
+
+      if (propA) {
+        const pairHeading = propB
+          ? `#${escapeHtml(d.property_a)} (${escapeHtml(d.property_a_name || "")}) ↔ #${escapeHtml(d.property_b)} (${escapeHtml(d.property_b_name || "")})`
+          : `#${escapeHtml(d.property_a)} (${escapeHtml(d.property_a_name || "")})`;
+        out.innerHTML = `
+          <div class="summary-note-tight">Pair view: <strong>${pairHeading}</strong></div>
+          ${renderDexSellsTable(d.dex_btc_sells)}
+          ${renderMetaDexOrdersTable(`MetaDEx Asks (Selling #${propA})`, d.asks)}
+          ${propB ? renderMetaDexOrdersTable(`MetaDEx Bids (Selling #${propB} for #${propA})`, d.bids) : ""}
+        `;
+      } else {
+        out.innerHTML = `
+          <div class="summary-note-tight">Live offers: <strong>${escapeHtml(d.dex_btc_count || 0)}</strong> native BTC DEx sell(s) &middot; <strong>${escapeHtml(d.metadex_market_count || 0)}</strong> MetaDEx market(s).</div>
+          ${renderDexSellsTable(d.dex_btc_sells)}
+          ${renderMetaDexMarketsTable(d.metadex_markets)}
+        `;
+      }
+    }
+
+    form.addEventListener("submit", loadOrderbook);
+    loadOrderbook();
+  }
+
   function route() {
     const h = location.hash || "";
     const p = location.pathname || "";
@@ -1585,6 +1814,7 @@
     initTheme();
     initPegSimulator();
     initProxyPorVerifier();
+    initDexOrderbook();
 
     const form = document.getElementById("search-form");
     const input = document.getElementById("q");

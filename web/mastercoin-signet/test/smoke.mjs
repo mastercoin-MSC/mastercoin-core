@@ -134,4 +134,22 @@ assert.match(js, /initPegLaunchGenerator/, "Missing initPegLaunchGenerator in ap
 assert.doesNotMatch(html, /\bstyle=/i, "Strict CSP: index.html must have zero inline style= attributes");
 assert.doesNotMatch(js, /\bstyle="/i, "Strict CSP: app.js must have zero inline style= attributes");
 
+// 8. Live L1 DEx & MetaDEx orderbook UI + build-dex-* CLI recipe checks
+for (const id of [
+  "dex-orderbook-section",
+  "dex-filter-form",
+  "dex-prop-filter",
+  "dex-pair-filter",
+  "dex-refresh-btn",
+  "dex-orderbook-out",
+]) {
+  assert.ok(html.includes(`id="${id}"`), `Missing #${id} in index.html`);
+}
+assert.match(js, /initDexOrderbook/, "Missing initDexOrderbook in app.js");
+assert.match(js, /\/dex/, "Missing /dex endpoint in app.js");
+assert.match(js, /\/orderbook\//, "Missing /orderbook/ endpoint in app.js");
+assert.match(js, /build-dex-sell/, "Missing build-dex-sell CLI recipe in app.js");
+assert.match(js, /build-dex-accept/, "Missing build-dex-accept CLI recipe in app.js");
+assert.match(js, /build-dex-pay/, "Missing build-dex-pay CLI recipe in app.js");
+
 console.log("mastercoin-signet smoke test: PASS");

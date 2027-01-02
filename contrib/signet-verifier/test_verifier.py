@@ -796,6 +796,190 @@ class TestSignetVerifierAllTypesDecode(unittest.TestCase):
             self.assertEqual(code_m, 200)
             self.assertIn(expected_word, body_m["backing_disclosure"]["freeze_risk_summary"])
 
+    def test_dex_and_metadex_orderbook_endpoints(self) -> None:
+        from unittest import mock
+
+        props = [
+            {"propertyid": 1, "name": "MasterCoin", "divisible": True, "issuer": "tb1qissuer1"},
+            {"propertyid": 8, "name": "mUSD (OP USDC-backed)", "divisible": True, "issuer": "tb1qissuer8"},
+        ]
+        dex_sells = [
+            {
+                "txid": "a" * 64,
+                "propertyid": 8,
+                "seller": "tb1qseller8",
+                "amountavailable": "100.00000000",
+                "bitcoindesired": "0.00105000",
+                "unitprice": "0.00001050",
+                "timelimit": 10,
+                "minimumfee": "0.00001000",
+                "amountaccepted": "0.00000000",
+                "accepts": [],
+            },
+            {
+                "txid": "b" * 64,
+                "propertyid": 1,
+                "seller": "tb1qseller1",
+                "amountavailable": "5.00000000",
+                "bitcoindesired": "0.00050000",
+                "unitprice": "0.00010000",
+                "timelimit": 12,
+                "minimumfee": "0.00000500",
+                "amountaccepted": "0.00000000",
+                "accepts": [],
+            },
+        ]
+        markets = [
+            {
+                "propertyidforsale": 8,
+                "propertyidforsaleisdivisible": True,
+                "propertyiddesired": 1,
+                "propertyiddesiredisdivisible": True,
+                "offers": 2,
+            }
+        ]
+        asks = [
+            {
+                "address": "tb1qask",
+                "txid": "c" * 64,
+                "propertyidforsale": 8,
+                "amountremaining": "50.00000000",
+                "propertyiddesired": 1,
+                "amounttofill": "0.50000000",
+            }
+        ]
+        bids = [
+            {
+                "address": "tb1qbid",
+                "txid": "d" * 64,
+                "propertyidforsale": 1,
+                "amountremaining": "0.40000000",
+                "propertyiddesired": 8,
+                "amounttofill": "40.00000000",
+            }
+        ]
+        disc_fixture = {
+            "e" * 64: {
+                "schema": "mcpr1_reserve_report_v1",
+                "network_tag": "signet",
+                "property_id": 8,
+                "token_label": "mUSD (OP USDC-backed)",
+                "backing_model": "evm_usdc_backed",
+                "l1_freeze_enabled": True,
+                "evm_reserve": {
+                    "chain_id": 10,
+                    "asset": "usdc",
+                    "token_contract": "0x0b2c639c533813f4aa9d7837caf62653d097ff85",
+                    "canonical_token_pinned": True,
+                    "token_decimals": 6,
+                    "vault_address": "0x" + "11" * 20,
+                    "vault_kind": "multisig",
+                    "snapshot_block": None,
+                    "snapshot_balance_raw": None,
+                },
+            }
+        }
+
+        def fake_rpc(_which, method, params=None):
+            if method == "omni_listproperties":
+                return props
+            if method == "omni_getactivedexsells":
+                if params and params[0]:
+                    return [s for s in dex_sells if s["seller"] == params[0]]
+                return dex_sells
+            if method == "omni_getactivemarkets":
+                return markets
+            if method == "omni_getorderbook":
+                if params == [8, 1]:
+                    return asks
+                if params == [1, 8]:
+                    return bids
+                if params == [8]:
+                    return asks
+                return []
+            raise AssertionError(f"unexpected rpc: {method} {params}")
+
+        with self.v._DEX_CACHE_LOCK:
+            self.v._DEX_CACHE.clear()
+        with mock.patch.object(self.v, "rpc", side_effect=fake_rpc), \
+             mock.patch.object(self.v, "load_por_disclosures", return_value=disc_fixture):
+            code, ov = self.v.dex_orderbook_overview()
+            self.assertEqual(code, 200)
+            self.assertTrue(ov["available"])
+            self.assertEqual(ov["dex_btc_count"], 2)
+            self.assertEqual(ov["metadex_market_count"], 1)
+            self.assertEqual(ov["dex_btc_sells"][1]["propertyid"], 8)
+            self.assertEqual(ov["dex_btc_sells"][1]["backing_disclosure"]["backing_model"], "evm_usdc_backed")
+            self.assertTrue(ov["dex_btc_sells"][1]["backing_disclosure"]["upstream_freeze_risk"])
+
+            # Filter by property_id and seller address
+            code_p, ov_p = self.v.dex_orderbook_overview(prop_id=8)
+            self.assertEqual(code_p, 200)
+            self.assertEqual(ov_p["dex_btc_count"], 1)
+            code_a, ov_a = self.v.dex_orderbook_overview(address="tb1qseller1")
+            self.assertEqual(code_a, 200)
+            self.assertEqual(ov_a["dex_btc_count"], 1)
+            self.assertEqual(ov_a["dex_btc_sells"][0]["propertyid"], 1)
+
+            # Two-sided MetaDEx pair orderbook + DEx BTC sells for prop_a
+            code_ob, ob = self.v.pair_orderbook(8, 1)
+            self.assertEqual(code_ob, 200)
+            self.assertEqual(len(ob["asks"]), 1)
+            self.assertEqual(len(ob["bids"]), 1)
+            self.assertEqual(len(ob["dex_btc_sells"]), 1)
+            self.assertEqual(ob["property_a_name"], "mUSD (OP USDC-backed)")
+            self.assertEqual(ob["property_b_name"], "MasterCoin")
+
+            # Single-property orderbook
+            code_ob1, ob1 = self.v.pair_orderbook(8)
+            self.assertEqual(code_ob1, 200)
+            self.assertEqual(len(ob1["asks"]), 1)
+            self.assertEqual(ob1["bids"], [])
+
+        # Identical or invalid IDs return HTTP 400
+        self.assertEqual(self.v.pair_orderbook(8, 8)[0], 400)
+        self.assertEqual(self.v.pair_orderbook(0)[0], 400)
+        self.assertEqual(self.v.pair_orderbook(8, 0)[0], 400)
+
+        # RPC outage degrades gracefully without HTTP 500
+        with self.v._DEX_CACHE_LOCK:
+            self.v._DEX_CACHE.clear()
+        with mock.patch.object(self.v, "rpc", side_effect=RuntimeError("node down")):
+            code_down, ov_down = self.v.dex_orderbook_overview()
+            self.assertEqual(code_down, 200)
+            self.assertFalse(ov_down["available"])
+            self.assertEqual(ov_down["dex_btc_sells"], [])
+            code_ob_down, ob_down = self.v.pair_orderbook(8, 1)
+            self.assertEqual(code_ob_down, 200)
+            self.assertFalse(ob_down["available"])
+
+        # Missing property returns HTTP 404
+        with mock.patch.object(self.v, "rpc", side_effect=self.v.RpcError(-8, "Property identifier does not exist")):
+            self.assertEqual(self.v.pair_orderbook(999)[0], 404)
+
+        # HTTP api_get query validation
+        class _DummyHandler:
+            def __init__(self):
+                self.status = None
+                self.body = None
+
+            def _send(self, code, body, ctype="application/json"):
+                self.status = code
+                self.body = body
+                return code, body
+
+        from urllib.parse import urlparse
+        h = _DummyHandler()
+        h.api_get = self.v.ApiHandler.api_get.__get__(h, self.v.ApiHandler)
+        h.api_get("/dex", urlparse("/dex?property=abc"))
+        self.assertEqual(h.status, 400)
+        h.api_get("/orderbook/0", urlparse("/orderbook/0"))
+        self.assertEqual(h.status, 400)
+        h.api_get("/orderbook/8/bad", urlparse("/orderbook/8/bad"))
+        self.assertEqual(h.status, 400)
+        h.api_get("/dex", urlparse("/dex?address=bad!addr"))
+        self.assertEqual(h.status, 400)
+
 
 class TestFaucetAndFaviconHtml(unittest.TestCase):
     @classmethod

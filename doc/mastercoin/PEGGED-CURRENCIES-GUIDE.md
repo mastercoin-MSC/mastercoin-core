@@ -126,6 +126,34 @@ A stablecoin only holds real `$1.00` (or `€1.00` / `1 oz gold`) value when hol
 2. **Reverse loop:** If `YourUSD` trades at `$1.01` worth of BTC, arbitrageurs deposit `$1.00` of `USDC` into the verified EVM vault, mint `YourUSD` (covered by the next `MCPR1` anchor), and sell it for `$1.01` of BTC on the L1 DEx (`Type 20`) or `mastercoin-swap`.
 3. **Issuer-seeded liquidity:** An issuer doesn't need Binance or Coinbase to bootstrap real value — posting resting `YourUSD ↔ BTC` liquidity via native L1 DEx (`Type 20`) + a `mastercoin-swap` maker node + an open 1:1 redemption desk is enough to give every holder immediate BTC convertibility.
 
+### Native L1 DEx (`YourUSD → BTC`) CLI Walkthrough
+
+Live today on **Bitcoin Mainnet** (`FEATURE_FREEDEX` active since block `627,250`) and **Public Signet** (genesis). Browse live open offers anytime at `https://signet.mastercoin.org/#dex-orderbook-section` or `GET https://signet-api.mastercoin.org/dex`.
+
+```sh
+# 1. Seller lists 100.00000000 of Property #8 for 0.00105000 BTC (105,000 sats)
+#    Payment window: 10 blocks; minimum buyer accept mining fee: 1,000 sats
+./rust/target/release/mastercoin-tx build-dex-sell \
+  --property 8 --action new --amount 10000000000 --btc-desired 105000 \
+  --time-limit 10 --min-fee 1000 \
+  --utxo "<seller_txid>:<vout>:<sats>:p2wpkh:@seller.wif" \
+  --change "<tb1q_seller>" --rate 2
+
+# 2. Buyer accepts (Type 22; --min-fee-sats enforces the seller's min_fee floor)
+./rust/target/release/mastercoin-tx build-dex-accept \
+  --property 8 --amount 10000000000 --seller "<tb1q_seller>" --min-fee-sats 1000 \
+  --utxo "<buyer_txid>:<vout>:<sats>:p2wpkh:@buyer.wif" \
+  --change "<tb1q_buyer>" --rate 2
+
+# 3. Buyer pays BTC within the 10-block window (Class A Exodus-marked; NO OP_RETURN!)
+./rust/target/release/mastercoin-tx build-dex-pay \
+  --seller "<tb1q_seller>" --amount-sats 105000 \
+  --utxo "<buyer_txid>:<vout>:<sats>:p2wpkh:@buyer.wif" \
+  --change "<tb1q_buyer>" --rate 2
+```
+
+> **Mainnet Address Note:** On Bitcoin Mainnet, `WITNESS_V0_BLOCK` and `WITNESS_V1_BLOCK` remain at `NEVER_ACTIVATED_BLOCK`, so `mastercoin-tx` enforces **P2PKH (`1...`) or P2SH-P2WPKH (`3...`)** inputs/recipients for `build-dex-sell`, `build-dex-accept`, and `build-dex-pay` (use `p2pkh` / `p2sh-p2wpkh` instead of `p2wpkh` in `--utxo`). Never attach third-party `--fee-utxo` inputs to `build-dex-pay`, because Omni identifies the buyer from the largest-value input address.
+
 ---
 
 ## 5. Private Peer-to-Peer Transfers (`smsc1` / `msc1` Shielding)

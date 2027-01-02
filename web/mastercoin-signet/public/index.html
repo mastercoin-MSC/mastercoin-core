@@ -395,6 +395,34 @@
           </details>
         </div>
       </div>
+
+      <div id="dex-orderbook-section" class="sheet proxy-sheet">
+        <div class="sheet-head">
+          <div>
+            <h3 class="sheet-title">Live Native Bitcoin L1 DEx &amp; MetaDEx Orderbook (Stablecoin &harr; BTC)</h3>
+          </div>
+          <span class="badge badge-ok">FREEDEX Active (Mainnet &amp; Signet)</span>
+        </div>
+        <div class="sheet-body">
+          <p class="peg-intro">
+            Any Mastercoin pegged currency can be listed directly for <strong>native L1 BTC</strong> via <code>Type 20</code> (<code>build-dex-sell</code>), accepted with <code>Type 22</code> (<code>build-dex-accept</code>), and settled with an Exodus-marked payment (<code>build-dex-pay</code>) &mdash; live on Bitcoin Mainnet since block <code>627,250</code> and Signet genesis. Use a counterparty property ID below for the two-sided <strong>MetaDEx</strong> (<code>Type 25</code>) limit order book.
+          </p>
+          <form id="dex-filter-form" class="peg-sim-grid" autocomplete="off">
+            <label class="peg-field">
+              <span class="kv-key">Property ID (optional, e.g. 3 or 8)</span>
+              <input id="dex-prop-filter" class="peg-input mono" type="number" min="1" step="1" placeholder="All properties" />
+            </label>
+            <label class="peg-field">
+              <span class="kv-key">Counterparty Property ID (optional, MetaDEx pair)</span>
+              <input id="dex-pair-filter" class="peg-input mono" type="number" min="1" step="1" placeholder="e.g. 1 (OMN/MSC)" />
+            </label>
+            <div class="proxy-actions">
+              <button id="dex-refresh-btn" type="submit" class="btn btn-primary">Refresh Live Orderbook</button>
+            </div>
+          </form>
+          <div id="dex-orderbook-out" class="proxy-out" aria-live="polite"></div>
+        </div>
+      </div>
     </section>
   </main>
 

@@ -5,9 +5,10 @@ use std::env;
 use std::process::ExitCode;
 
 use mastercoin_tx::{
-    audit_tx_quantum_exposure, build_class_c_tx, build_ductor_anchor_tx, build_pq_recovery_bind_tx,
-    build_send_to_many_with_hygiene, build_simple_send_with_hygiene, sign_p2pkh_input,
-    sign_p2sh_p2wpkh_input, sign_p2tr_keypath_input, sign_p2wpkh_input, BuildClassCRequest,
+    audit_tx_quantum_exposure, build_class_c_tx, build_class_c_tx_with_min_fee, build_dex_pay_tx,
+    build_ductor_anchor_tx, build_pq_recovery_bind_tx, build_send_to_many_with_hygiene,
+    build_simple_send_with_hygiene, sign_p2pkh_input, sign_p2sh_p2wpkh_input,
+    sign_p2tr_keypath_input, sign_p2wpkh_input, BuildClassCRequest, BuildDExPayRequest,
     BuildSendToManyRequest, BuildSimpleSendRequest, BuiltTransaction, PrevOut,
     QuantumHygienePolicy, SecretKey, SendToManyRecipient, SpendingKind, UtxoInput,
 };
@@ -21,6 +22,7 @@ use mastercoin_wire::pq_hash::{
 };
 use mastercoin_wire::script::{extract_tx_omni_class_c_payload, omni_class_c_script, p2tr_script_pubkey};
 use mastercoin_wire::single_use::{SingleUseStore, WotsLeafKey};
+use mastercoin_wire::tx::MAX_MONEY_SATS;
 use mastercoin_wire::vsize::{estimate_vsize, fee_sats, op_return_output_size, InputType, OutputType};
 use mastercoin_wire::vote::{
     offchain_ballot_digest, proposal_id_from_hex, McvtMessage, ProposalCreate, ProposalVote,
@@ -35,6 +37,8 @@ fn usage() {
 Usage:
   mastercoin-tx derive-address (--wif <wif|@path> | --wif-file <path>) [--network <mainnet|testnet|regtest>]
   mastercoin-tx payload simple-send --property <id> --amount <willets>
+  mastercoin-tx payload dex-sell --property <id> [--action <new|update|cancel>] [--amount <willets>] [--btc-desired <sats>] [--time-limit <1..255>] [--min-fee <sats>]
+  mastercoin-tx payload dex-accept --property <id> --amount <willets>
   mastercoin-tx payload proposal-create --property <id> --snapshot-height <h> --close-height <h> --options <2..16> --quorum-bps <0..10000> --threshold-bps <5001..10000> --proposal-hash <64hex> [--allow-offchain] [--include-reserves] [--min-proposer-bps <0..10000>]
   mastercoin-tx payload proposal-vote --proposal-id <64hex> --choice <0..16>
   mastercoin-tx payload offchain-vote-digest --network <mainnet|testnet|signet|regtest> --proposal-id <64hex> --voter <address> --choice <0..16> --nonce <u64>
@@ -62,6 +66,9 @@ Usage:
   mastercoin-tx payload close-crowdsale --property <id>
   mastercoin-tx build-send-nft --property <id> --start <u64> --end <u64> --to <address> --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
   mastercoin-tx build-set-nft-data --property <id> --start <u64> --end <u64> --issuer-data <true|false> --data <str> --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
+  mastercoin-tx build-dex-sell --property <id> [--action <new|update|cancel>] [--amount <willets>] [--btc-desired <sats>] [--time-limit <1..255>] [--min-fee <sats>] --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB> [--min-relay-kvb <3000>]
+  mastercoin-tx build-dex-accept --property <id> --amount <willets> --seller <address> [--min-fee-sats <sats>] --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB> [--min-relay-kvb <3000>] [--ref-sats <n>]
+  mastercoin-tx build-dex-pay --seller <address> --amount-sats <sats> --utxo <...> [--utxo ...] --change <address> --rate <sat/vB> [--min-relay-kvb <3000>]
   mastercoin-tx build-swap ...
   mastercoin-tx build-activate-feature --feature <id> --activation-block <h> [--min-version <v>] --utxo <...> --change <address> --rate <sat/vB>
   mastercoin-tx build-proposal-create --property <id> --snapshot-height <h> --close-height <h> --options <2..16> --quorum-bps <0..10000> --threshold-bps <5001..10000> --proposal-hash <64hex> [--allow-offchain] [--include-reserves] [--min-proposer-bps <0..10000>] --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
@@ -260,6 +267,30 @@ fn cmd_payload(args: &[String]) -> Result<(), String> {
             );
             Ok(())
         }
+        Some("dex-sell") => {
+            let payload = parse_dex_sell_payload(&args[1..])?;
+            let raw = payload.encode();
+            let spk = omni_class_c_script(&raw, true).map_err(|e| e.to_string())?;
+            println!(
+                "{{\"payload_hex\":\"{}\",\"op_return_script_hex\":\"{}\",\"script_bytes\":{}}}",
+                hex::encode(&raw),
+                hex::encode(&spk),
+                spk.len()
+            );
+            Ok(())
+        }
+        Some("dex-accept") => {
+            let payload = parse_dex_accept_payload(&args[1..])?;
+            let raw = payload.encode();
+            let spk = omni_class_c_script(&raw, true).map_err(|e| e.to_string())?;
+            println!(
+                "{{\"payload_hex\":\"{}\",\"op_return_script_hex\":\"{}\",\"script_bytes\":{}}}",
+                hex::encode(&raw),
+                hex::encode(&spk),
+                spk.len()
+            );
+            Ok(())
+        }
         Some("proposal-create") => {
             let (payload, _) = parse_proposal_create_args(&args[1..], false)?;
             let raw = payload.encode();
@@ -301,7 +332,7 @@ fn cmd_payload(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         _ => Err(
-            "usage: mastercoin-tx payload <simple-send | proposal-create | proposal-vote | offchain-vote-digest | decode> ..."
+            "usage: mastercoin-tx payload <simple-send | dex-sell | dex-accept | proposal-create | proposal-vote | offchain-vote-digest | decode> ..."
                 .to_string(),
         ),
     }
@@ -658,6 +689,467 @@ fn cmd_sign_input(args: &[String]) -> Result<(), String> {
         index,
         signed_hex
     );
+    Ok(())
+}
+
+fn parse_dex_sell_action(s: &str) -> Result<u8, String> {
+    match s.to_ascii_lowercase().as_str() {
+        "new" | "1" => Ok(1),
+        "update" | "2" => Ok(2),
+        "cancel" | "3" => Ok(3),
+        other => Err(format!(
+            "invalid --action '{}' (expected new|update|cancel or 1|2|3)",
+            other
+        )),
+    }
+}
+
+fn parse_dex_sell_payload(args: &[String]) -> Result<OmniPayload, String> {
+    let mut property_id: Option<u32> = None;
+    let mut sub_action: u8 = 1;
+    let mut amount_for_sale: u64 = 0;
+    let mut amount_desired: u64 = 0;
+    let mut time_limit: Option<u8> = None;
+    let mut min_fee: u64 = 0;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--property" => {
+                i += 1;
+                property_id = Some(
+                    args.get(i)
+                        .ok_or("missing --property")?
+                        .parse()
+                        .map_err(|_| "invalid --property u32")?,
+                );
+            }
+            "--action" => {
+                i += 1;
+                sub_action = parse_dex_sell_action(args.get(i).ok_or("missing --action")?)?;
+            }
+            "--amount" => {
+                i += 1;
+                amount_for_sale = args
+                    .get(i)
+                    .ok_or("missing --amount")?
+                    .parse()
+                    .map_err(|_| "invalid --amount u64")?;
+            }
+            "--btc-desired" => {
+                i += 1;
+                amount_desired = args
+                    .get(i)
+                    .ok_or("missing --btc-desired")?
+                    .parse()
+                    .map_err(|_| "invalid --btc-desired u64")?;
+            }
+            "--time-limit" => {
+                i += 1;
+                time_limit = Some(
+                    args.get(i)
+                        .ok_or("missing --time-limit")?
+                        .parse()
+                        .map_err(|_| "invalid --time-limit u8")?,
+                );
+            }
+            "--min-fee" => {
+                i += 1;
+                min_fee = args
+                    .get(i)
+                    .ok_or("missing --min-fee")?
+                    .parse()
+                    .map_err(|_| "invalid --min-fee u64")?;
+            }
+            other => return Err(format_unknown_flag(other)),
+        }
+        i += 1;
+    }
+
+    let property_id = property_id.ok_or("--property is required")?;
+    if property_id == 0 {
+        return Err("--property must be >= 1".to_string());
+    }
+    let resolved_time_limit = if sub_action == 3 {
+        if amount_for_sale != 0 || amount_desired != 0 || min_fee != 0 || time_limit.unwrap_or(0) != 0
+        {
+            return Err(
+                "cancel action requires --amount, --btc-desired, --time-limit, and --min-fee to be 0 or omitted"
+                    .to_string(),
+            );
+        }
+        0
+    } else {
+        let tl = time_limit.unwrap_or(10);
+        if amount_for_sale == 0 || amount_for_sale > i64::MAX as u64 {
+            return Err(
+                "--amount must be in 1..=9223372036854775807 (i64::MAX) for new/update"
+                    .to_string(),
+            );
+        }
+        if amount_desired == 0 || amount_desired > MAX_MONEY_SATS {
+            return Err(format!(
+                "--btc-desired must be in 1..={} sats for new/update",
+                MAX_MONEY_SATS
+            ));
+        }
+        if tl == 0 {
+            return Err("--time-limit must be in 1..=255 blocks for new/update".to_string());
+        }
+        if min_fee > MAX_MONEY_SATS {
+            return Err(format!("--min-fee must be <= {} sats", MAX_MONEY_SATS));
+        }
+        tl
+    };
+
+    Ok(OmniPayload::DexSell {
+        property_id,
+        amount_for_sale,
+        amount_desired,
+        time_limit: resolved_time_limit,
+        min_fee,
+        sub_action,
+    })
+}
+
+fn parse_dex_accept_payload(args: &[String]) -> Result<OmniPayload, String> {
+    let mut property_id: Option<u32> = None;
+    let mut amount: Option<u64> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--property" => {
+                i += 1;
+                property_id = Some(
+                    args.get(i)
+                        .ok_or("missing --property")?
+                        .parse()
+                        .map_err(|_| "invalid --property u32")?,
+                );
+            }
+            "--amount" => {
+                i += 1;
+                amount = Some(
+                    args.get(i)
+                        .ok_or("missing --amount")?
+                        .parse()
+                        .map_err(|_| "invalid --amount u64")?,
+                );
+            }
+            other => return Err(format_unknown_flag(other)),
+        }
+        i += 1;
+    }
+    let property_id = property_id.ok_or("--property is required")?;
+    let amount = amount.ok_or("--amount is required")?;
+    if property_id == 0 {
+        return Err("--property must be >= 1".to_string());
+    }
+    if amount == 0 || amount > i64::MAX as u64 {
+        return Err("--amount must be in 1..=9223372036854775807 (i64::MAX)".to_string());
+    }
+    Ok(OmniPayload::DexAccept {
+        property_id,
+        amount,
+    })
+}
+
+fn build_dex_sell_json(args: &[String]) -> Result<String, String> {
+    let mut payload_args = Vec::new();
+    let mut sender_inputs = Vec::new();
+    let mut fee_inputs = Vec::new();
+    let mut change_addr: Option<Address> = None;
+    let mut fee_rate: Option<u64> = None;
+    let mut min_relay_kvb: u64 = DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--utxo" => {
+                i += 1;
+                sender_inputs.push(parse_utxo_spec(args.get(i).ok_or("missing --utxo")?)?);
+            }
+            "--fee-utxo" => {
+                i += 1;
+                fee_inputs.push(parse_utxo_spec(args.get(i).ok_or("missing --fee-utxo")?)?);
+            }
+            "--change" => {
+                i += 1;
+                change_addr = Some(
+                    Address::parse(args.get(i).ok_or("missing --change")?)
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+            "--rate" => {
+                i += 1;
+                fee_rate = Some(
+                    args.get(i)
+                        .ok_or("missing --rate")?
+                        .parse()
+                        .map_err(|_| "invalid --rate")?,
+                );
+            }
+            "--min-relay-kvb" => {
+                i += 1;
+                min_relay_kvb = args
+                    .get(i)
+                    .ok_or("missing --min-relay-kvb")?
+                    .parse()
+                    .map_err(|_| "invalid --min-relay-kvb")?;
+            }
+            other @ ("--property" | "--action" | "--amount" | "--btc-desired" | "--time-limit"
+            | "--min-fee") => {
+                payload_args.push(other.to_string());
+                i += 1;
+                payload_args.push(
+                    args.get(i)
+                        .ok_or_else(|| format!("missing {} value", other))?
+                        .clone(),
+                );
+            }
+            other => return Err(format_unknown_flag(other)),
+        }
+        i += 1;
+    }
+
+    let payload = parse_dex_sell_payload(&payload_args)?;
+    let built = build_class_c_tx(&BuildClassCRequest {
+        payload,
+        recipient: None,
+        sender_inputs,
+        fee_inputs,
+        change_address: change_addr.ok_or("--change is required")?,
+        fee_rate_sat_vb: fee_rate.ok_or("--rate is required")?,
+        min_relay_fee_sat_kvb: min_relay_kvb,
+        reference_amount_sats: None,
+    })?;
+
+    let raw_hex = hex::encode(&built.tx.serialize());
+    Ok(format!(
+        "{{\"txid\":\"{}\",\"signed\":{},\"payload_hex\":\"{}\",\"fee_sats\":{},\"change_sats\":{},\"vsize\":{},\"raw_tx_hex\":\"{}\"}}",
+        built.tx.txid_hex(),
+        built.signed,
+        built.payload_hex,
+        built.fee_sats,
+        built.change_sats,
+        built.actual_vsize,
+        raw_hex
+    ))
+}
+
+fn cmd_build_dex_sell(args: &[String]) -> Result<(), String> {
+    println!("{}", build_dex_sell_json(args)?);
+    Ok(())
+}
+
+fn build_dex_accept_json(args: &[String]) -> Result<String, String> {
+    let mut payload_args = Vec::new();
+    let mut seller: Option<Address> = None;
+    let mut min_fee_sats: u64 = 0;
+    let mut sender_inputs = Vec::new();
+    let mut fee_inputs = Vec::new();
+    let mut change_addr: Option<Address> = None;
+    let mut fee_rate: Option<u64> = None;
+    let mut min_relay_kvb: u64 = DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB;
+    let mut ref_sats: Option<u64> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--seller" => {
+                i += 1;
+                seller = Some(
+                    Address::parse(args.get(i).ok_or("missing --seller")?)
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+            "--min-fee-sats" => {
+                i += 1;
+                min_fee_sats = args
+                    .get(i)
+                    .ok_or("missing --min-fee-sats")?
+                    .parse()
+                    .map_err(|_| "invalid --min-fee-sats u64")?;
+            }
+            "--utxo" => {
+                i += 1;
+                sender_inputs.push(parse_utxo_spec(args.get(i).ok_or("missing --utxo")?)?);
+            }
+            "--fee-utxo" => {
+                i += 1;
+                fee_inputs.push(parse_utxo_spec(args.get(i).ok_or("missing --fee-utxo")?)?);
+            }
+            "--change" => {
+                i += 1;
+                change_addr = Some(
+                    Address::parse(args.get(i).ok_or("missing --change")?)
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+            "--rate" => {
+                i += 1;
+                fee_rate = Some(
+                    args.get(i)
+                        .ok_or("missing --rate")?
+                        .parse()
+                        .map_err(|_| "invalid --rate")?,
+                );
+            }
+            "--min-relay-kvb" => {
+                i += 1;
+                min_relay_kvb = args
+                    .get(i)
+                    .ok_or("missing --min-relay-kvb")?
+                    .parse()
+                    .map_err(|_| "invalid --min-relay-kvb")?;
+            }
+            "--ref-sats" => {
+                i += 1;
+                ref_sats = Some(
+                    args.get(i)
+                        .ok_or("missing --ref-sats")?
+                        .parse()
+                        .map_err(|_| "invalid --ref-sats")?,
+                );
+            }
+            other @ ("--property" | "--amount") => {
+                payload_args.push(other.to_string());
+                i += 1;
+                payload_args.push(
+                    args.get(i)
+                        .ok_or_else(|| format!("missing {} value", other))?
+                        .clone(),
+                );
+            }
+            other => return Err(format_unknown_flag(other)),
+        }
+        i += 1;
+    }
+
+    if min_fee_sats > MAX_MONEY_SATS {
+        return Err(format!("--min-fee-sats must be <= {} sats", MAX_MONEY_SATS));
+    }
+    let payload = parse_dex_accept_payload(&payload_args)?;
+    let built = build_class_c_tx_with_min_fee(
+        &BuildClassCRequest {
+            payload,
+            recipient: Some(seller.ok_or("--seller is required")?),
+            sender_inputs,
+            fee_inputs,
+            change_address: change_addr.ok_or("--change is required")?,
+            fee_rate_sat_vb: fee_rate.ok_or("--rate is required")?,
+            min_relay_fee_sat_kvb: min_relay_kvb,
+            reference_amount_sats: ref_sats,
+        },
+        min_fee_sats,
+    )?;
+
+    let raw_hex = hex::encode(&built.tx.serialize());
+    Ok(format!(
+        "{{\"txid\":\"{}\",\"signed\":{},\"payload_hex\":\"{}\",\"reference_sats\":{},\"min_fee_sats\":{},\"fee_sats\":{},\"change_sats\":{},\"vsize\":{},\"raw_tx_hex\":\"{}\"}}",
+        built.tx.txid_hex(),
+        built.signed,
+        built.payload_hex,
+        built.reference_sats,
+        min_fee_sats,
+        built.fee_sats,
+        built.change_sats,
+        built.actual_vsize,
+        raw_hex
+    ))
+}
+
+fn cmd_build_dex_accept(args: &[String]) -> Result<(), String> {
+    println!("{}", build_dex_accept_json(args)?);
+    Ok(())
+}
+
+fn build_dex_pay_json(args: &[String]) -> Result<String, String> {
+    let mut seller: Option<Address> = None;
+    let mut amount_sats: Option<u64> = None;
+    let mut buyer_inputs = Vec::new();
+    let mut change_addr: Option<Address> = None;
+    let mut fee_rate: Option<u64> = None;
+    let mut min_relay_kvb: u64 = DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--seller" => {
+                i += 1;
+                seller = Some(
+                    Address::parse(args.get(i).ok_or("missing --seller")?)
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+            "--amount-sats" => {
+                i += 1;
+                amount_sats = Some(
+                    args.get(i)
+                        .ok_or("missing --amount-sats")?
+                        .parse()
+                        .map_err(|_| "invalid --amount-sats u64")?,
+                );
+            }
+            "--utxo" => {
+                i += 1;
+                buyer_inputs.push(parse_utxo_spec(args.get(i).ok_or("missing --utxo")?)?);
+            }
+            "--change" => {
+                i += 1;
+                change_addr = Some(
+                    Address::parse(args.get(i).ok_or("missing --change")?)
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+            "--rate" => {
+                i += 1;
+                fee_rate = Some(
+                    args.get(i)
+                        .ok_or("missing --rate")?
+                        .parse()
+                        .map_err(|_| "invalid --rate")?,
+                );
+            }
+            "--min-relay-kvb" => {
+                i += 1;
+                min_relay_kvb = args
+                    .get(i)
+                    .ok_or("missing --min-relay-kvb")?
+                    .parse()
+                    .map_err(|_| "invalid --min-relay-kvb")?;
+            }
+            other => return Err(format_unknown_flag(other)),
+        }
+        i += 1;
+    }
+
+    let built = build_dex_pay_tx(&BuildDExPayRequest {
+        seller: seller.ok_or("--seller is required")?,
+        amount_sats: amount_sats.ok_or("--amount-sats is required")?,
+        buyer_inputs,
+        change_address: change_addr.ok_or("--change is required")?,
+        fee_rate_sat_vb: fee_rate.ok_or("--rate is required")?,
+        min_relay_fee_sat_kvb: min_relay_kvb,
+    })?;
+
+    let exodus_sats = built.tx.outputs.first().map(|o| o.value).unwrap_or(0);
+    let raw_hex = hex::encode(&built.tx.serialize());
+    Ok(format!(
+        "{{\"txid\":\"{}\",\"signed\":{},\"exodus_sats\":{},\"payment_sats\":{},\"fee_sats\":{},\"change_sats\":{},\"vsize\":{},\"raw_tx_hex\":\"{}\"}}",
+        built.tx.txid_hex(),
+        built.signed,
+        exodus_sats,
+        built.reference_sats,
+        built.fee_sats,
+        built.change_sats,
+        built.actual_vsize,
+        raw_hex
+    ))
+}
+
+fn cmd_build_dex_pay(args: &[String]) -> Result<(), String> {
+    println!("{}", build_dex_pay_json(args)?);
     Ok(())
 }
 
@@ -3272,6 +3764,9 @@ fn main() -> ExitCode {
         "build-close-crowdsale" => cmd_build_managed("close-crowdsale", &args[2..]),
         "build-send-nft" => cmd_build_send_nft(&args[2..]),
         "build-set-nft-data" => cmd_build_set_nft_data(&args[2..]),
+        "build-dex-sell" => cmd_build_dex_sell(&args[2..]),
+        "build-dex-accept" => cmd_build_dex_accept(&args[2..]),
+        "build-dex-pay" => cmd_build_dex_pay(&args[2..]),
         "build-swap" => cmd_build_swap(&args[2..]),
         "build-activate-feature" => cmd_build_activate_feature(&args[2..]),
         "build-proposal-create" => cmd_build_proposal(&args[2..], true),
@@ -4194,5 +4689,139 @@ mod tests {
             "5".into(),
         ])
         .is_err());
+    }
+
+    #[test]
+    fn dex_cli_golden_payloads_and_bounds_tests() {
+        let seller_sk = SecretKey::from_bytes([0x41u8; 32], Network::Testnet).unwrap();
+        let buyer_sk = SecretKey::from_bytes([0x42u8; 32], Network::Testnet).unwrap();
+        let seller_addr = Address::p2wpkh_from_pubkey(&seller_sk.compressed_pubkey(), Network::Testnet).encode();
+        let buyer_addr = Address::p2wpkh_from_pubkey(&buyer_sk.compressed_pubkey(), Network::Testnet).encode();
+        let seller_utxo = format!("{}:0:100000:p2wpkh:{}", hex::encode(&[0xd1u8; 32]), seller_sk.to_wif());
+        let buyer_utxo = format!("{}:0:100000:p2wpkh:{}", hex::encode(&[0xd2u8; 32]), buyer_sk.to_wif());
+
+        // 1. Golden Type 20 DexSell (new) matches payload.rs vector byte-for-byte.
+        let sell_json = build_dex_sell_json(&[
+            "--property".into(), "1".into(),
+            "--action".into(), "new".into(),
+            "--amount".into(), "100000000".into(),
+            "--btc-desired".into(), "20000000".into(),
+            "--time-limit".into(), "10".into(),
+            "--min-fee".into(), "10000".into(),
+            "--utxo".into(), seller_utxo.clone(),
+            "--change".into(), seller_addr.clone(),
+            "--rate".into(), "2".into(),
+        ])
+        .unwrap();
+        assert!(
+            sell_json.contains(
+                "\"payload_hex\":\"00010014000000010000000005f5e1000000000001312d000a000000000000271001\""
+            ),
+            "unexpected sell_json: {sell_json}"
+        );
+        assert!(sell_json.contains("\"signed\":true"), "got: {sell_json}");
+
+        // Cancel action produces sub_action=3 with zero fields.
+        let cancel_p = parse_dex_sell_payload(&[
+            "--property".into(), "8".into(),
+            "--action".into(), "cancel".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            cancel_p,
+            OmniPayload::DexSell {
+                property_id: 8,
+                amount_for_sale: 0,
+                amount_desired: 0,
+                time_limit: 0,
+                min_fee: 0,
+                sub_action: 3,
+            }
+        );
+
+        // Update action parses cleanly.
+        let update_p = parse_dex_sell_payload(&[
+            "--property".into(), "8".into(),
+            "--action".into(), "update".into(),
+            "--amount".into(), "500".into(),
+            "--btc-desired".into(), "1000".into(),
+            "--time-limit".into(), "20".into(),
+            "--min-fee".into(), "500".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            update_p,
+            OmniPayload::DexSell {
+                property_id: 8,
+                amount_for_sale: 500,
+                amount_desired: 1000,
+                time_limit: 20,
+                min_fee: 500,
+                sub_action: 2,
+            }
+        );
+
+        // Negative bounds checks for dex-sell.
+        assert!(parse_dex_sell_payload(&[
+            "--property".into(), "0".into(),
+            "--amount".into(), "100".into(),
+            "--btc-desired".into(), "1000".into(),
+        ]).is_err());
+        assert!(parse_dex_sell_payload(&[
+            "--property".into(), "8".into(),
+            "--amount".into(), "0".into(),
+            "--btc-desired".into(), "1000".into(),
+        ]).is_err());
+        assert!(parse_dex_sell_payload(&[
+            "--property".into(), "8".into(),
+            "--amount".into(), (i64::MAX as u64 + 1).to_string(),
+            "--btc-desired".into(), "1000".into(),
+        ]).is_err());
+        assert!(parse_dex_sell_payload(&[
+            "--property".into(), "8".into(),
+            "--amount".into(), "100".into(),
+            "--btc-desired".into(), "1000".into(),
+            "--time-limit".into(), "0".into(),
+        ]).is_err());
+        assert!(parse_dex_sell_payload(&[
+            "--property".into(), "8".into(),
+            "--action".into(), "cancel".into(),
+            "--amount".into(), "1".into(),
+        ]).is_err());
+
+        // 2. Golden Type 22 DexAccept matches payload.rs vector and enforces --min-fee-sats.
+        let accept_json = build_dex_accept_json(&[
+            "--property".into(), "1".into(),
+            "--amount".into(), "130000000".into(),
+            "--seller".into(), seller_addr.clone(),
+            "--min-fee-sats".into(), "10000".into(),
+            "--utxo".into(), buyer_utxo.clone(),
+            "--change".into(), buyer_addr.clone(),
+            "--rate".into(), "1".into(),
+        ])
+        .unwrap();
+        assert!(
+            accept_json.contains("\"payload_hex\":\"00000016000000010000000007bfa480\""),
+            "unexpected accept_json: {accept_json}"
+        );
+        assert!(accept_json.contains("\"fee_sats\":10000"), "got: {accept_json}");
+        assert!(accept_json.contains("\"min_fee_sats\":10000"), "got: {accept_json}");
+        assert!(parse_dex_accept_payload(&[
+            "--property".into(), "1".into(),
+            "--amount".into(), (i64::MAX as u64 + 1).to_string(),
+        ]).is_err());
+
+        // 3. Class A build-dex-pay JSON carries exodus_sats=546 and payment_sats=20000.
+        let pay_json = build_dex_pay_json(&[
+            "--seller".into(), seller_addr,
+            "--amount-sats".into(), "20000".into(),
+            "--utxo".into(), buyer_utxo,
+            "--change".into(), buyer_addr,
+            "--rate".into(), "2".into(),
+        ])
+        .unwrap();
+        assert!(pay_json.contains("\"signed\":true"), "got: {pay_json}");
+        assert!(pay_json.contains("\"exodus_sats\":546"), "got: {pay_json}");
+        assert!(pay_json.contains("\"payment_sats\":20000"), "got: {pay_json}");
     }
 }

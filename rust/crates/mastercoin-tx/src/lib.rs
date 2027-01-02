@@ -9,10 +9,11 @@ pub mod sighash;
 
 pub use builder::{
     build_checkpoint_tx, build_checkpoint_tx_funded, build_class_c_tx,
-    build_class_c_tx_with_hygiene, build_ductor_anchor_tx, build_pq_recovery_bind_tx,
-    build_send_to_many, build_send_to_many_with_hygiene, build_simple_send,
-    build_simple_send_with_hygiene, BuildClassCRequest, BuildSendToManyRequest,
-    BuildSimpleSendRequest, BuiltTransaction, SendToManyRecipient, SpendingKind, UtxoInput,
+    build_class_c_tx_with_hygiene, build_class_c_tx_with_min_fee, build_dex_pay_tx,
+    build_ductor_anchor_tx, build_pq_recovery_bind_tx, build_send_to_many,
+    build_send_to_many_with_hygiene, build_simple_send, build_simple_send_with_hygiene,
+    BuildClassCRequest, BuildDExPayRequest, BuildSendToManyRequest, BuildSimpleSendRequest,
+    BuiltTransaction, SendToManyRecipient, SpendingKind, UtxoInput,
 };
 pub use crypto::{
     ecdsa_adaptor_decrypt, ecdsa_adaptor_extract, ecdsa_adaptor_sign, ecdsa_adaptor_verify,

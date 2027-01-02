@@ -273,12 +273,16 @@ fn build_op_return_tx(
     fee_rate_sat_vb: u64,
     min_relay_fee_sat_kvb: u64,
     reference_amount_sats: Option<u64>,
+    min_fee_sats: u64,
 ) -> Result<BuiltTransaction, String> {
     if sender_inputs.is_empty() {
         return Err("at least one sender UTXO is required".to_string());
     }
     if fee_rate_sat_vb == 0 {
         return Err("fee_rate_sat_vb must be >= 1".to_string());
+    }
+    if min_fee_sats > MAX_MONEY_SATS {
+        return Err(format!("min_fee_sats {} exceeds MAX_MONEY", min_fee_sats));
     }
 
     // Enforce Omni dust discipline (3x Core dust) on recipient reference output when present
@@ -357,7 +361,7 @@ fn build_op_return_tx(
     let vsize_with_change =
         estimate_vsize(&input_types, &with_change_sizes).map_err(|e| e.to_string())?
             + uncompressed_extra_vb;
-    let fee_with_change = fee_sats(vsize_with_change, fee_rate_sat_vb);
+    let fee_with_change = fee_sats(vsize_with_change, fee_rate_sat_vb).max(min_fee_sats);
 
     let (outputs, change_sats, actual_fee, modeled_vsize) = if total_in
         >= reference_sats
@@ -387,7 +391,7 @@ fn build_op_return_tx(
         let vsize_no_change =
             estimate_vsize(&input_types, &base_out_sizes).map_err(|e| e.to_string())?
                 + uncompressed_extra_vb;
-        let min_fee_no_change = fee_sats(vsize_no_change, fee_rate_sat_vb);
+        let min_fee_no_change = fee_sats(vsize_no_change, fee_rate_sat_vb).max(min_fee_sats);
         let required = reference_sats.saturating_add(min_fee_no_change);
         if total_in < required {
             return Err(format!(
@@ -409,6 +413,26 @@ fn build_op_return_tx(
         (outs, 0, fee, vsize_no_change)
     };
 
+    sign_and_finalize_tx(
+        &all_inputs,
+        outputs,
+        payload_hex,
+        reference_sats,
+        change_sats,
+        actual_fee,
+        modeled_vsize,
+    )
+}
+
+fn sign_and_finalize_tx(
+    all_inputs: &[&UtxoInput],
+    outputs: Vec<TxOut>,
+    payload_hex: String,
+    reference_sats: u64,
+    change_sats: u64,
+    fee_sats: u64,
+    modeled_vsize: usize,
+) -> Result<BuiltTransaction, String> {
     let mut tx = Transaction {
         version: 2,
         inputs: all_inputs
@@ -428,7 +452,7 @@ fn build_op_return_tx(
         .iter()
         .any(|u| u.kind == SpendingKind::P2tr && u.secret_key.is_some());
     let prevouts = if has_signed_p2tr {
-        Some(derive_prevouts_from_inputs(&all_inputs)?)
+        Some(derive_prevouts_from_inputs(all_inputs)?)
     } else {
         None
     };
@@ -463,7 +487,7 @@ fn build_op_return_tx(
         signed,
         reference_sats,
         change_sats,
-        fee_sats: actual_fee,
+        fee_sats,
         modeled_vsize,
         actual_vsize,
     })
@@ -471,6 +495,16 @@ fn build_op_return_tx(
 
 /// Assemble (and optionally offline-sign) any Omni Class C transaction.
 pub fn build_class_c_tx(req: &BuildClassCRequest) -> Result<BuiltTransaction, String> {
+    build_class_c_tx_with_min_fee(req, 0)
+}
+
+/// Assemble (and optionally offline-sign) any Omni Class C transaction enforcing an
+/// absolute minimum fee floor (`min_fee_sats`), required for DEx `Type 22` accepts whose
+/// consensus rule rejects mining fees below the seller offer's `min_fee`.
+pub fn build_class_c_tx_with_min_fee(
+    req: &BuildClassCRequest,
+    min_fee_sats: u64,
+) -> Result<BuiltTransaction, String> {
     if let Some(ref rcpt) = req.recipient {
         if is_exodus_address(rcpt) {
             return Err(
@@ -583,6 +617,173 @@ pub fn build_class_c_tx(req: &BuildClassCRequest) -> Result<BuiltTransaction, St
         req.fee_rate_sat_vb,
         req.min_relay_fee_sat_kvb,
         req.reference_amount_sats,
+        min_fee_sats,
+    )
+}
+
+/// Request for building an Omni Class A DEx BTC payment transaction (matches `omni_senddexpay`).
+///
+/// Output layout (NO `OP_RETURN`, so `omnicored` classifies the tx as `OMNI_CLASS_A` with
+/// `packet_size == 0` and dispatches `HandleDExPayments`):
+/// - `vout[0]`: Exodus marker output (`546` sat at default `3,000 sat/kvB`)
+/// - `vout[1]`: Seller BTC payment (`amount_sats`)
+/// - `vout[2]` (optional): Buyer BTC change output (`>= get_dust_threshold`)
+#[derive(Debug, Clone)]
+pub struct BuildDExPayRequest {
+    pub seller: Address,
+    pub amount_sats: u64,
+    /// Buyer-owned UTXOs only (Omni derives `strSender` from the largest-value input address).
+    pub buyer_inputs: Vec<UtxoInput>,
+    pub change_address: Address,
+    pub fee_rate_sat_vb: u64,
+    pub min_relay_fee_sat_kvb: u64,
+}
+
+/// Assemble (and optionally offline-sign) a Class A Exodus-marked DEx BTC settlement transaction.
+pub fn build_dex_pay_tx(req: &BuildDExPayRequest) -> Result<BuiltTransaction, String> {
+    if req.buyer_inputs.is_empty() {
+        return Err("at least one buyer UTXO is required".to_string());
+    }
+    if req.fee_rate_sat_vb == 0 {
+        return Err("fee_rate_sat_vb must be >= 1".to_string());
+    }
+    if is_exodus_address(&req.seller) {
+        return Err("ExodusAddress cannot be the DEx seller".to_string());
+    }
+    if is_mainnet_witness_address(&req.seller) {
+        return Err(format!(
+            "witness seller address {} cannot receive a DEx payment on mainnet (WITNESS_V0/V1_BLOCK = NEVER_ACTIVATED_BLOCK; omnicored ignores witness outputs)",
+            req.seller.encode()
+        ));
+    }
+    if !networks_compatible(req.seller.network, req.change_address.network) {
+        return Err("cross-network mismatch between seller and change_address".to_string());
+    }
+    if req.change_address.network == Network::Mainnet {
+        for u in &req.buyer_inputs {
+            if matches!(u.kind, SpendingKind::P2wpkh | SpendingKind::P2tr) {
+                return Err(
+                    "witness buyer input (P2WPKH/P2TR) cannot be used for DEx payment on mainnet (WITNESS_V0/V1_BLOCK = NEVER_ACTIVATED_BLOCK; use P2PKH or P2SH-P2WPKH)"
+                        .to_string(),
+                );
+            }
+        }
+    }
+    let seller_spk = req.seller.script_pubkey();
+    let change_spk = req.change_address.script_pubkey();
+    if seller_spk == change_spk {
+        return Err(
+            "change_address must differ from seller (sending change to seller would overpay the DEx offer)"
+                .to_string(),
+        );
+    }
+
+    let all_inputs: Vec<&UtxoInput> = req.buyer_inputs.iter().collect();
+    check_no_duplicate_outpoints(&all_inputs)?;
+    let uncompressed_extra_vb = check_builder_inputs(&all_inputs, req.min_relay_fee_sat_kvb)?;
+
+    let min_seller_dust = get_dust_threshold(&seller_spk, req.min_relay_fee_sat_kvb);
+    if req.amount_sats < min_seller_dust {
+        return Err(format!(
+            "payment amount {} sat is below dust threshold {} sat (at {} sat/kvB)",
+            req.amount_sats, min_seller_dust, req.min_relay_fee_sat_kvb
+        ));
+    }
+    if req.amount_sats > MAX_MONEY_SATS {
+        return Err(format!("payment amount {} sat exceeds MAX_MONEY", req.amount_sats));
+    }
+
+    let exodus_pkh = if req.seller.network == Network::Mainnet {
+        &EXODUS_MAINNET_PKH
+    } else {
+        &EXODUS_TESTNET_PKH
+    };
+    let exodus_spk = p2pkh_script_pubkey(exodus_pkh);
+    let exodus_sats = get_dust_threshold(&exodus_spk, req.min_relay_fee_sat_kvb).max(546);
+    let min_change_dust = get_dust_threshold(&change_spk, req.min_relay_fee_sat_kvb);
+
+    let total_in: u64 = all_inputs
+        .iter()
+        .try_fold(0u64, |acc, u| acc.checked_add(u.value_sats))
+        .ok_or_else(|| "input value overflow".to_string())?;
+    if total_in > MAX_MONEY_SATS {
+        return Err(format!("total input value {} sat exceeds MAX_MONEY", total_in));
+    }
+    let fixed_out_sats = exodus_sats
+        .checked_add(req.amount_sats)
+        .ok_or_else(|| "output value overflow".to_string())?;
+
+    let input_types: Vec<InputType> = all_inputs
+        .iter()
+        .map(|u| u.kind.to_vsize_input_type())
+        .collect();
+    let base_out_sizes = vec![
+        output_size_for_script(exodus_spk.len()),
+        output_size_for_script(seller_spk.len()),
+    ];
+    let mut with_change_sizes = base_out_sizes.clone();
+    with_change_sizes.push(output_size_for_script(change_spk.len()));
+
+    let vsize_with_change =
+        estimate_vsize(&input_types, &with_change_sizes).map_err(|e| e.to_string())?
+            + uncompressed_extra_vb;
+    let fee_with_change = fee_sats(vsize_with_change, req.fee_rate_sat_vb);
+
+    let (outputs, change_sats, actual_fee, modeled_vsize) = if total_in
+        >= fixed_out_sats
+            .saturating_add(fee_with_change)
+            .saturating_add(min_change_dust)
+    {
+        let change = total_in - fixed_out_sats - fee_with_change;
+        let outs = vec![
+            TxOut {
+                value: exodus_sats,
+                script_pubkey: exodus_spk,
+            },
+            TxOut {
+                value: req.amount_sats,
+                script_pubkey: seller_spk,
+            },
+            TxOut {
+                value: change,
+                script_pubkey: change_spk,
+            },
+        ];
+        (outs, change, fee_with_change, vsize_with_change)
+    } else {
+        let vsize_no_change =
+            estimate_vsize(&input_types, &base_out_sizes).map_err(|e| e.to_string())?
+                + uncompressed_extra_vb;
+        let min_fee_no_change = fee_sats(vsize_no_change, req.fee_rate_sat_vb);
+        let required = fixed_out_sats.saturating_add(min_fee_no_change);
+        if total_in < required {
+            return Err(format!(
+                "insufficient funds: total_in={} sat, required={} sat (exodus={} + payment={} + fee={} at {} sat/vB for {} vB)",
+                total_in, required, exodus_sats, req.amount_sats, min_fee_no_change, req.fee_rate_sat_vb, vsize_no_change
+            ));
+        }
+        let fee = total_in - fixed_out_sats;
+        let outs = vec![
+            TxOut {
+                value: exodus_sats,
+                script_pubkey: exodus_spk,
+            },
+            TxOut {
+                value: req.amount_sats,
+                script_pubkey: seller_spk,
+            },
+        ];
+        (outs, 0, fee, vsize_no_change)
+    };
+
+    sign_and_finalize_tx(
+        &all_inputs,
+        outputs,
+        String::new(),
+        req.amount_sats,
+        change_sats,
+        actual_fee,
+        modeled_vsize,
     )
 }
 
@@ -915,6 +1116,7 @@ pub fn build_checkpoint_tx_funded(
         fee_rate_sat_vb,
         min_relay_fee_sat_kvb,
         None,
+        0,
     )
 }
 
@@ -2169,5 +2371,204 @@ mod tests {
             .unwrap_err();
             assert!(err_main.contains("witness sender input"), "got: {err_main}");
         }
+    }
+
+    #[test]
+    fn dex_accept_min_fee_and_dex_pay_consensus_rules() {
+        let seller_sk = test_key(121, Network::Testnet);
+        let buyer_sk = test_key(122, Network::Testnet);
+        let seller_addr = Address::p2wpkh_from_pubkey(&seller_sk.compressed_pubkey(), Network::Testnet);
+        let buyer_addr = Address::p2wpkh_from_pubkey(&buyer_sk.compressed_pubkey(), Network::Testnet);
+
+        let buyer_utxo = UtxoInput {
+            outpoint: OutPoint::from_display_hex(&hex::encode(&[0xc1u8; 32]), 0).unwrap(),
+            value_sats: 100_000,
+            kind: SpendingKind::P2wpkh,
+            secret_key: Some(buyer_sk.clone()),
+        };
+
+        // 1. Type 22 DexAccept with min_fee_sats > rate * vsize honors floor and puts seller last.
+        let accept = build_class_c_tx_with_min_fee(
+            &BuildClassCRequest {
+                payload: OmniPayload::DexAccept {
+                    property_id: 8,
+                    amount: 10_000_000_000,
+                },
+                recipient: Some(seller_addr.clone()),
+                sender_inputs: vec![buyer_utxo.clone()],
+                fee_inputs: vec![],
+                change_address: buyer_addr.clone(),
+                fee_rate_sat_vb: 1,
+                min_relay_fee_sat_kvb: 3_000,
+                reference_amount_sats: None,
+            },
+            5_000,
+        )
+        .unwrap();
+        assert!(accept.signed);
+        assert_eq!(accept.fee_sats, 5_000);
+        assert_eq!(accept.tx.outputs.len(), 3);
+        assert_eq!(accept.tx.outputs[0].value, 0);
+        assert_eq!(accept.tx.outputs[1].script_pubkey, buyer_addr.script_pubkey());
+        assert_eq!(accept.tx.outputs[2].script_pubkey, seller_addr.script_pubkey());
+        let decoded = OmniPayload::decode(&hex::decode(&accept.payload_hex).unwrap()).unwrap();
+        assert_eq!(
+            decoded,
+            OmniPayload::DexAccept {
+                property_id: 8,
+                amount: 10_000_000_000,
+            }
+        );
+
+        // No-change path also enforces min_fee_sats floor.
+        let tight_utxo = UtxoInput {
+            outpoint: OutPoint::from_display_hex(&hex::encode(&[0xc2u8; 32]), 0).unwrap(),
+            value_sats: 5_000,
+            kind: SpendingKind::P2wpkh,
+            secret_key: Some(buyer_sk.clone()),
+        };
+        let err_tight = build_class_c_tx_with_min_fee(
+            &BuildClassCRequest {
+                payload: OmniPayload::DexAccept {
+                    property_id: 8,
+                    amount: 1_000,
+                },
+                recipient: Some(seller_addr.clone()),
+                sender_inputs: vec![tight_utxo],
+                fee_inputs: vec![],
+                change_address: buyer_addr.clone(),
+                fee_rate_sat_vb: 1,
+                min_relay_fee_sat_kvb: 3_000,
+                reference_amount_sats: None,
+            },
+            5_000,
+        )
+        .unwrap_err();
+        assert!(err_tight.contains("insufficient funds"), "got: {err_tight}");
+
+        // 2. Class A dex-pay on Signet/Testnet emits [Exodus(546), Seller, Change], ZERO OP_RETURN.
+        let pay = build_dex_pay_tx(&BuildDExPayRequest {
+            seller: seller_addr.clone(),
+            amount_sats: 25_000,
+            buyer_inputs: vec![buyer_utxo.clone()],
+            change_address: buyer_addr.clone(),
+            fee_rate_sat_vb: 2,
+            min_relay_fee_sat_kvb: 3_000,
+        })
+        .unwrap();
+        assert!(pay.signed);
+        assert!(pay.payload_hex.is_empty());
+        assert_eq!(pay.tx.outputs.len(), 3);
+        assert_eq!(pay.tx.outputs[0].value, 546);
+        assert_eq!(pay.tx.outputs[0].script_pubkey, p2pkh_script_pubkey(&EXODUS_TESTNET_PKH));
+        assert_eq!(pay.tx.outputs[1].value, 25_000);
+        assert_eq!(pay.tx.outputs[1].script_pubkey, seller_addr.script_pubkey());
+        assert_eq!(pay.tx.outputs[2].script_pubkey, buyer_addr.script_pubkey());
+        assert_eq!(
+            pay.tx.outputs[0].value + pay.tx.outputs[1].value + pay.tx.outputs[2].value + pay.fee_sats,
+            100_000
+        );
+        assert!(
+            pay.tx.outputs.iter().all(|o| !o.script_pubkey.starts_with(&[0x6a])),
+            "Class A DEx pay must NOT contain OP_RETURN"
+        );
+
+        // 3. Mainnet P2PKH dex-pay uses mainnet Exodus marker.
+        let main_seller_sk = test_key(123, Network::Mainnet);
+        let main_buyer_sk = test_key(124, Network::Mainnet);
+        let main_seller = Address::p2pkh_from_pubkey(&main_seller_sk.compressed_pubkey(), Network::Mainnet);
+        let main_buyer = Address::p2pkh_from_pubkey(&main_buyer_sk.compressed_pubkey(), Network::Mainnet);
+        let main_utxo = UtxoInput {
+            outpoint: OutPoint::from_display_hex(&hex::encode(&[0xc3u8; 32]), 0).unwrap(),
+            value_sats: 100_000,
+            kind: SpendingKind::P2pkh,
+            secret_key: Some(main_buyer_sk.clone()),
+        };
+        let main_pay = build_dex_pay_tx(&BuildDExPayRequest {
+            seller: main_seller.clone(),
+            amount_sats: 30_000,
+            buyer_inputs: vec![main_utxo],
+            change_address: main_buyer.clone(),
+            fee_rate_sat_vb: 3,
+            min_relay_fee_sat_kvb: 3_000,
+        })
+        .unwrap();
+        assert!(main_pay.signed);
+        assert_eq!(main_pay.tx.outputs[0].script_pubkey, p2pkh_script_pubkey(&EXODUS_MAINNET_PKH));
+        assert_eq!(main_pay.tx.outputs[0].value, 546);
+        assert_eq!(main_pay.tx.outputs[1].value, 30_000);
+
+        // 4. Negative safety guards.
+        let exodus_test = Address {
+            network: Network::Testnet,
+            kind: AddressKind::P2pkh(EXODUS_TESTNET_PKH),
+        };
+        assert!(build_dex_pay_tx(&BuildDExPayRequest {
+            seller: exodus_test,
+            amount_sats: 25_000,
+            buyer_inputs: vec![buyer_utxo.clone()],
+            change_address: buyer_addr.clone(),
+            fee_rate_sat_vb: 2,
+            min_relay_fee_sat_kvb: 3_000,
+        })
+        .is_err());
+
+        // Seller == change must fail closed.
+        assert!(build_dex_pay_tx(&BuildDExPayRequest {
+            seller: seller_addr.clone(),
+            amount_sats: 25_000,
+            buyer_inputs: vec![buyer_utxo.clone()],
+            change_address: seller_addr.clone(),
+            fee_rate_sat_vb: 2,
+            min_relay_fee_sat_kvb: 3_000,
+        })
+        .is_err());
+
+        // Cross-network mismatch must fail closed.
+        assert!(build_dex_pay_tx(&BuildDExPayRequest {
+            seller: main_seller.clone(),
+            amount_sats: 25_000,
+            buyer_inputs: vec![buyer_utxo.clone()],
+            change_address: buyer_addr.clone(),
+            fee_rate_sat_vb: 2,
+            min_relay_fee_sat_kvb: 3_000,
+        })
+        .is_err());
+
+        // Mainnet witness seller must fail closed.
+        let main_wit_seller =
+            Address::p2wpkh_from_pubkey(&main_seller_sk.compressed_pubkey(), Network::Mainnet);
+        let main_p2pkh_utxo = UtxoInput {
+            outpoint: OutPoint::from_display_hex(&hex::encode(&[0xc4u8; 32]), 0).unwrap(),
+            value_sats: 100_000,
+            kind: SpendingKind::P2pkh,
+            secret_key: Some(main_buyer_sk.clone()),
+        };
+        assert!(build_dex_pay_tx(&BuildDExPayRequest {
+            seller: main_wit_seller,
+            amount_sats: 25_000,
+            buyer_inputs: vec![main_p2pkh_utxo],
+            change_address: main_buyer.clone(),
+            fee_rate_sat_vb: 2,
+            min_relay_fee_sat_kvb: 3_000,
+        })
+        .is_err());
+
+        // Mainnet witness buyer input must fail closed.
+        let main_wit_utxo = UtxoInput {
+            outpoint: OutPoint::from_display_hex(&hex::encode(&[0xc5u8; 32]), 0).unwrap(),
+            value_sats: 100_000,
+            kind: SpendingKind::P2wpkh,
+            secret_key: Some(main_buyer_sk),
+        };
+        assert!(build_dex_pay_tx(&BuildDExPayRequest {
+            seller: main_seller,
+            amount_sats: 25_000,
+            buyer_inputs: vec![main_wit_utxo],
+            change_address: main_buyer,
+            fee_rate_sat_vb: 2,
+            min_relay_fee_sat_kvb: 3_000,
+        })
+        .is_err());
     }
 }
