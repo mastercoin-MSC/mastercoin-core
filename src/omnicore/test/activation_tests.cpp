@@ -25,6 +25,7 @@
 #include <util/time.h>
 #include <util/translation.h>
 #include <test/util/setup_common.h>
+#include <validation.h>
 #include <validationinterface.h>
 
 #include <boost/test/unit_test.hpp>
@@ -323,22 +324,34 @@ BOOST_FIXTURE_TEST_CASE(process_activations_ignores_txindex_only_txs_while_rpc_h
         ResetConsensusParams();
     }
 
-    // Fund four P2PKH outputs in block 101 so our Class C Omni transactions in
-    // block 102 spend an allowed input script type (PUBKEYHASH).
+    // Fund four P2PKH outputs from the single mature coinbase m_coinbase_txns[0]
+    // (height 1, depth 100 at block 101) so our Class C Omni transactions in
+    // block 102 each spend an allowed, mature PUBKEYHASH output.
     const PKHash senderDest{coinbaseKey.GetPubKey()};
     const CScript senderScript = GetScriptForDestination(senderDest);
     const std::string senderAddress = EncodeDestination(senderDest);
     const CScript coinbaseScript = GetScriptForRawPubKey(coinbaseKey.GetPubKey());
 
-    std::vector<CMutableTransaction> fundTxns;
+    FillableSigningProvider keystore;
+    BOOST_REQUIRE(keystore.AddKey(coinbaseKey));
+
+    CMutableTransaction fundMtx;
+    const COutPoint coinbaseOutpoint(m_coinbase_txns[0]->GetHash(), 0);
+    fundMtx.vin.emplace_back(coinbaseOutpoint);
     for (int i = 0; i < 4; ++i) {
-        fundTxns.push_back(CreateValidMempoolTransaction(
-            m_coinbase_txns[i], /*input_vout=*/0, /*input_height=*/i + 1,
-            coinbaseKey, senderScript, 49 * COIN, /*submit=*/false));
+        fundMtx.vout.emplace_back(10 * COIN, senderScript);
     }
-    const CBlock block101 = CreateAndProcessBlock(fundTxns, coinbaseScript);
+    {
+        std::map<COutPoint, Coin> fundInputCoins{
+            {coinbaseOutpoint, Coin(m_coinbase_txns[0]->vout[0], /*nHeightIn=*/1, /*fCoinBaseIn=*/true)}};
+        std::map<int, bilingual_str> fundErrors;
+        BOOST_REQUIRE(SignTransaction(fundMtx, &keystore, fundInputCoins, SIGHASH_ALL, fundErrors));
+    }
+
+    const CBlock block101 = CreateAndProcessBlock({fundMtx}, coinbaseScript);
     SyncWithValidationInterfaceQueue();
-    BOOST_REQUIRE_EQUAL(block101.vtx.size(), 5U);
+    BOOST_REQUIRE_EQUAL(block101.vtx.size(), 2U);
+    BOOST_REQUIRE_EQUAL(WITH_LOCK(::cs_main, return m_node.chainman->ActiveChain().Height()), 101);
 
     // Register a managed property issued by senderAddress for the freeze tests.
     CMPSPInfo::Entry sp;
@@ -357,10 +370,9 @@ BOOST_FIXTURE_TEST_CASE(process_activations_ignores_txindex_only_txs_while_rpc_h
     frozenKey.MakeNewKey(true);
     const std::string frozenAddress = EncodeDestination(PKHash{frozenKey.GetPubKey()});
 
-    FillableSigningProvider keystore;
-    BOOST_REQUIRE(keystore.AddKey(coinbaseKey));
-    auto buildSignedOmniTx = [&](const CTransactionRef& prevTx, const std::vector<unsigned char>& payload) {
-        const PrevTxsEntry prevEntry(prevTx->GetHash(), 0, prevTx->vout[0].nValue, prevTx->vout[0].scriptPubKey);
+    auto buildSignedOmniTx = [&](const CTransactionRef& prevTx, uint32_t prevOutIdx, const std::vector<unsigned char>& payload) {
+        const PrevTxsEntry prevEntry(
+            prevTx->GetHash(), prevOutIdx, prevTx->vout[prevOutIdx].nValue, prevTx->vout[prevOutIdx].scriptPubKey);
         CCoinsViewCacheOnly view;
         InputsToView({prevEntry}, view);
         CMutableTransaction mtx = OmniTxBuilder()
@@ -368,7 +380,8 @@ BOOST_FIXTURE_TEST_CASE(process_activations_ignores_txindex_only_txs_while_rpc_h
             .addOpReturn(payload)
             .addChange(senderAddress, view, /*txFee=*/10000)
             .build();
-        std::map<COutPoint, Coin> inputCoins{{prevEntry.outPoint, Coin(prevTx->vout[0], 101, /*fCoinBaseIn=*/false)}};
+        std::map<COutPoint, Coin> inputCoins{
+            {prevEntry.outPoint, Coin(prevTx->vout[prevOutIdx], /*nHeightIn=*/101, /*fCoinBaseIn=*/false)}};
         std::map<int, bilingual_str> inputErrors;
         BOOST_REQUIRE(SignTransaction(mtx, &keystore, inputCoins, SIGHASH_ALL, inputErrors));
         return mtx;
@@ -381,18 +394,19 @@ BOOST_FIXTURE_TEST_CASE(process_activations_ignores_txindex_only_txs_while_rpc_h
     const std::string kAlertMsg = "txindex-only-alert";
 
     const CMutableTransaction actTx = buildSignedOmniTx(
-        block101.vtx[1], CreatePayload_ActivateFeature(kTestFeature, kActivationBlock, /*minClientVersion=*/0));
+        block101.vtx[1], 0, CreatePayload_ActivateFeature(kTestFeature, kActivationBlock, /*minClientVersion=*/0));
     const CMutableTransaction alertTx = buildSignedOmniTx(
-        block101.vtx[2], CreatePayload_OmniCoreAlert(/*alertType=*/1, /*expiryValue=*/999999, kAlertMsg));
+        block101.vtx[1], 1, CreatePayload_OmniCoreAlert(/*alertType=*/1, /*expiryValue=*/999999, kAlertMsg));
     const CMutableTransaction enableFreezeTx = buildSignedOmniTx(
-        block101.vtx[3], CreatePayload_EnableFreezing(propId));
+        block101.vtx[1], 2, CreatePayload_EnableFreezing(propId));
     const CMutableTransaction freezeTx = buildSignedOmniTx(
-        block101.vtx[4], CreatePayload_FreezeTokens(propId, /*amount=*/0, frozenAddress));
+        block101.vtx[1], 3, CreatePayload_FreezeTokens(propId, /*amount=*/0, frozenAddress));
 
     const CBlock block102 = CreateAndProcessBlock({actTx, alertTx, enableFreezeTx, freezeTx}, coinbaseScript);
     SyncWithValidationInterfaceQueue();
     BOOST_REQUIRE(g_txindex->BlockUntilSyncedToCurrentChain());
     BOOST_REQUIRE_EQUAL(block102.vtx.size(), 5U);
+    BOOST_REQUIRE_EQUAL(WITH_LOCK(::cs_main, return m_node.chainman->ActiveChain().Height()), 102);
 
     auto hasTestActivation = [&]() {
         for (const auto& act : GetPendingActivations()) {
