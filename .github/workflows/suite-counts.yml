@@ -1,0 +1,160 @@
+# Suite Counts (dispatchable base counts for QA verdicts).
+#
+# Manually dispatched run that checks out an arbitrary ref and reports
+# per-crate passed/failed/ignored test counts in release mode, so the
+# base side of a head-vs-merge-base QA comparison does not have to be
+# gathered by hand. Counts go to the job summary and to a 14-day
+# artifact together with the full test logs. The job fails when any
+# selected suite fails; summary and artifact are published either way.
+name: Suite Counts
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag, or SHA to check out
+        required: true
+        default: main
+        type: string
+      suite:
+        description: Test suite to count
+        required: true
+        default: all
+        type: choice
+        options:
+          - shielded
+          - tx
+          - all
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.ref }}-${{ inputs.suite }}
+  cancel-in-progress: false
+
+jobs:
+  counts:
+    name: Counts (${{ inputs.suite }} @ ${{ inputs.ref }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Check out requested ref
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run selected suites (release) and collect counts
+        shell: bash
+        env:
+          SUITE: ${{ inputs.suite }}
+        run: |
+          mkdir -p suite-counts/logs
+          : > suite-counts/counts.tsv
+          echo "ref: ${{ inputs.ref }}" > suite-counts/meta.txt
+          echo "suite: ${{ inputs.suite }}" >> suite-counts/meta.txt
+          echo "sha: $(git rev-parse HEAD)" >> suite-counts/meta.txt
+          overall=0
+
+          # run_suite <slug> <label> <cargo args...>
+          # Runs one crate's release tests, appends a counts.tsv row,
+          # and records failure without aborting the remaining suites.
+          run_suite() {
+            local slug="$1" label="$2"
+            shift 2
+            local log="suite-counts/logs/${slug}.log"
+            echo "::group::${label}"
+            set -o pipefail
+            cargo test --release "$@" 2>&1 | tee "${log}"
+            local rc=${PIPESTATUS[0]}
+            set +o pipefail
+            echo "::endgroup::"
+            read -r passed failed ignored <<< "$(awk '
+              /^test result:/ {
+                for (i = 1; i <= NF; i++) {
+                  if ($i == "passed;")  p += $(i - 1)
+                  if ($i == "failed;")  f += $(i - 1)
+                  if ($i == "ignored;") g += $(i - 1)
+                }
+              }
+              END { printf "%d %d %d", p, f, g }' "${log}")"
+            printf '%s\t%s\t%s\t%s\n' "${label}" "${passed}" "${failed}" "${ignored}" >> suite-counts/counts.tsv
+            if [ "${rc}" -ne 0 ]; then
+              echo "Suite ${label} exited with code ${rc}" >> suite-counts/meta.txt
+              overall=1
+            fi
+          }
+
+          case "${SUITE}" in
+            shielded)
+              run_suite mastercoin-shielded "mastercoin-shielded" \
+                --manifest-path rust/Cargo.toml -p mastercoin-shielded
+              run_suite mastercoin-shielded-poc-rs "mastercoin-shielded (poc-rs)" \
+                --manifest-path contrib/mastercoin/poc-rs/Cargo.toml
+              ;;
+            tx)
+              run_suite mastercoin-tx "mastercoin-tx" \
+                --manifest-path rust/Cargo.toml -p mastercoin-tx
+              ;;
+            all)
+              mapfile -t crates < <(cargo metadata --manifest-path rust/Cargo.toml \
+                --format-version 1 --no-deps | python3 -c '
+          import json, sys
+          d = json.load(sys.stdin)
+          members = set(d["workspace_members"])
+          print("\n".join(sorted(p["name"] for p in d["packages"] if p["id"] in members)))')
+              if [ "${#crates[@]}" -eq 0 ]; then
+                echo "Could not enumerate rust workspace crates" >&2
+                exit 1
+              fi
+              for crate in "${crates[@]}"; do
+                run_suite "${crate}" "${crate}" \
+                  --manifest-path rust/Cargo.toml -p "${crate}"
+              done
+              run_suite mastercoin-shielded-poc-rs "mastercoin-shielded (poc-rs)" \
+                --manifest-path contrib/mastercoin/poc-rs/Cargo.toml
+              ;;
+            *)
+              echo "Unknown suite: ${SUITE}" >&2
+              exit 1
+              ;;
+          esac
+
+          {
+            echo "| Crate | Passed | Failed | Ignored |"
+            echo "| --- | ---: | ---: | ---: |"
+            while IFS=$'\t' read -r crate passed failed ignored; do
+              echo "| ${crate} | ${passed} | ${failed} | ${ignored} |"
+            done < suite-counts/counts.tsv
+          } > suite-counts/counts.md
+
+          cat suite-counts/counts.md
+          exit "${overall}"
+
+      - name: Publish counts to job summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "## Suite counts"
+            echo ""
+            cat suite-counts/meta.txt
+            echo ""
+            if [ -f suite-counts/counts.md ]; then
+              cat suite-counts/counts.md
+            else
+              echo "No counts were produced; see the uploaded logs artifact."
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload test logs and counts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: suite-counts-${{ inputs.suite }}-${{ github.run_id }}
+          path: suite-counts/
+          retention-days: 14
+          if-no-files-found: warn
