@@ -37,6 +37,7 @@ use mastercoin_wire::hex;
 
 pub mod batcher;
 pub mod hw;
+pub mod listing_bridge;
 pub mod supervisor;
 pub mod swap_bridge;
 pub mod ux;
