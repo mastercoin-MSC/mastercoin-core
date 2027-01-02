@@ -331,18 +331,23 @@ test("contributors distinguish David and Bernardo Johnston and omit unidentified
   assert.doesNotMatch(html, /David Johnston \(Bernardo\)|Unnamed git author|github\.com\/mastercoin-security/);
 });
 
-test("recorded award links to the original signed record and pending timestamp", async () => {
+test("recorded award links to the Mastercoin Record viewer and confirmed Bitcoin #982,651 OTS proof", async () => {
   const { createHash } = await import("node:crypto");
   const awards = section("recorded-awards");
   const dir = "contributors/awards/2027-001-alexis/";
+  assert.ok(awards.includes('href="' + dir + '"'), "missing viewer page link on contributors.html");
   for (const name of ["alexis-award-record.json", "alexis-award-record.json.asc", "alexis-award-record.json.ots"]) {
     assert.ok(awards.includes('href="' + dir + name + '"'), name);
     assert.ok(fs.existsSync(path.join(PUBLIC_DIR, dir, name)), name);
   }
   const record = fs.readFileSync(path.join(PUBLIC_DIR, dir, "alexis-award-record.json"));
   assert.equal(createHash("sha256").update(record).digest("hex"), "7b715cca14127aabc232ac35fdf6ca57dd020a9d708a816c2af094677e47d4a9");
+  const otsProof = fs.readFileSync(path.join(PUBLIC_DIR, dir, "alexis-award-record.json.ots"));
+  assert.ok(otsProof.includes(Buffer.from("0588960d73d71901", "hex")), "OTS proof must contain BitcoinBlockHeaderAttestation");
   assert.match(awards, /Promised/);
-  assert.match(awards, /timestamped, Bitcoin confirmation pending/);
+  assert.match(awards, /anchored in Bitcoin block 982,651/);
+  const viewerJs = fs.readFileSync(path.join(PUBLIC_DIR, "contributors/awards/award-viewer.js"), "utf8");
+  assert.doesNotMatch(viewerJs, /\.innerHTML\s*=|https?:\/\//);
 });
 
 test("wow-upgrade assets, telemetry, local SHA verifier, same-tab doors, and drift baseline are wired", () => {
