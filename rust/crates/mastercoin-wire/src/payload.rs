@@ -448,6 +448,25 @@ fn read_cstr(data: &[u8], pos: &mut usize) -> Result<String, WireError> {
     Ok(s)
 }
 
+fn read_cstr_strict_utf8(data: &[u8], pos: &mut usize) -> Result<String, WireError> {
+    let start = *pos;
+    while *pos < data.len() && data[*pos] != 0 {
+        *pos += 1;
+    }
+    if *pos >= data.len() {
+        return Err(WireError::InvalidPayload(
+            "unterminated null-delimited string".to_string(),
+        ));
+    }
+    let s = std::str::from_utf8(&data[start..*pos])
+        .map_err(|_| {
+            WireError::InvalidPayload("invalid UTF-8 in oracle address string".to_string())
+        })?
+        .to_owned();
+    *pos += 1; // consume '\0'
+    Ok(s)
+}
+
 /// Read an optional trailing C-string matching `CMPTransaction`'s zero-padded packet buffer
 /// (`Grant`, `Revoke`, `SetNonFungibleData`, `OmniCoreAlert`).
 fn read_cstr_or_eof(data: &[u8], pos: &mut usize) -> String {
@@ -1396,12 +1415,8 @@ impl OmniPayload {
                 }
                 let mut oracles = Vec::with_capacity(oracle_count);
                 for _ in 0..oracle_count {
-                    let s = read_cstr(data, &mut pos)?;
-                    if s.is_empty() {
-                        return Err(WireError::InvalidPayload(
-                            "empty oracle address in OracleSetUpdate".into(),
-                        ));
-                    }
+                    let s = read_cstr_strict_utf8(data, &mut pos)?;
+                    crate::peg::validate_oracle_address_cstr(&s)?;
                     if oracles.iter().any(|prev| prev == &s) {
                         return Err(WireError::InvalidPayload(
                             "duplicate oracle address in OracleSetUpdate".into(),
@@ -2061,6 +2076,35 @@ mod tests {
         let p2wsh_enc = p2wsh_unfreeze.encode();
         assert_eq!(p2wsh_enc.len(), 49);
         assert_eq!(OmniPayload::decode(&p2wsh_enc).unwrap(), p2wsh_unfreeze);
+
+        // 7. OracleSetUpdate & IssuanceManagedPegged enforce tx.cpp oracle string & epoch_blocks bounds
+        for bad_oracle in [
+            "a".repeat(256),
+            "1Bad AddressSpace".into(),
+            "1Bad,Comma".into(),
+            "1Bad|Pipe".into(),
+            "1Bad\nNewline".into(),
+            "1BadNonAsciié".into(),
+        ] {
+            let bad_upd = OmniPayload::OracleSetUpdate {
+                property_id: 5,
+                oracle_threshold: 1,
+                oracles: vec![bad_oracle],
+            }
+            .encode();
+            assert!(OmniPayload::decode(&bad_upd).is_err());
+        }
+
+        // Raw non-UTF8 byte (0xfe) in OracleSetUpdate oracle C-string must fail decode (never lossy U+FFFD)
+        let mut raw_upd = OmniPayload::OracleSetUpdate {
+            property_id: 5,
+            oracle_threshold: 1,
+            oracles: vec!["tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx".into()],
+        }
+        .encode();
+        let last_char = raw_upd.len() - 2;
+        raw_upd[last_char] = 0xfe;
+        assert!(OmniPayload::decode(&raw_upd).is_err());
     }
 }
 

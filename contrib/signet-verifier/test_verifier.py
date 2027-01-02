@@ -457,6 +457,127 @@ class TestSignetVerifierAllTypesDecode(unittest.TestCase):
         self.assertEqual(parsed["mode_name"], "Shield")
         self.assertEqual(parsed["delta"], "0.10000000")
 
+    def test_redteam_mcpr1_spoofing_supply_underreport_and_expiry(self) -> None:
+        from unittest import mock
+
+        exp_48 = (1_850_000_000).to_bytes(8, "big")[2:8]
+        digest = bytes.fromhex("cd" * 32)
+        mcpr = b"MCPR1\x01" + struct.pack(">IQQQ", 3, 1, 10_000_000_000_000, 10_050_000_000_000) + exp_48 + digest
+        payload_hex = (struct.pack(">HH", 0, 200) + mcpr).hex()
+
+        # Bare offline packet decode must NEVER claim solvency_verified=True without node cross-check
+        base_por = self.v.decode_class_c(payload_hex)["decoded_payload"]["mcpr1"]
+        self.assertFalse(base_por["solvency_verified"])
+        self.assertFalse(base_por["l1_anchor_verified"])
+        self.assertTrue(base_por["self_reported_solvent"])
+
+        real_issuer = "tb1qtqlw9fvp4d2pkdktvg6zca60hydqkxjuz9yayy"
+        attacker = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx"
+        tx_confirmed = {"confirmations": 10, "blocktime": 1_800_000_000}
+        mc_valid = {"consensus_valid": True}
+
+        # 1. Legitimate issuer + sufficient L1 supply + unexpired -> l1_anchor_verified=True
+        with mock.patch.object(
+            self.v,
+            "rpc",
+            return_value={"issuer": real_issuer, "totaltokens": "100000.00000000", "divisible": True, "name": "mUSD"},
+        ):
+            por_ok = dict(base_por)
+            self.v.verify_mcpr1_on_node(por_ok, tx_confirmed, mc_valid, real_issuer, now_unix=1_800_000_100)
+            self.assertTrue(por_ok["l1_anchor_verified"])
+            self.assertTrue(por_ok["issuer_authorized"])
+            self.assertTrue(por_ok["supply_covered"])
+            self.assertFalse(por_ok["expired"])
+            # Off-chain auditor dual-sig still required before solvency_verified
+            self.assertFalse(por_ok["solvency_verified"])
+
+        # 2. Third-party Type 200 spoofing (sender != property issuer) -> REJECTED
+        with mock.patch.object(
+            self.v,
+            "rpc",
+            return_value={"issuer": real_issuer, "totaltokens": "100000.00000000", "divisible": True, "name": "mUSD"},
+        ):
+            por_spoof = dict(base_por)
+            self.v.verify_mcpr1_on_node(por_spoof, tx_confirmed, mc_valid, attacker, now_unix=1_800_000_100)
+            self.assertFalse(por_spoof["l1_anchor_verified"])
+            self.assertFalse(por_spoof["issuer_authorized"])
+            self.assertEqual(por_spoof["verification_status"], "rejected_or_spoofed")
+
+        # 3. Crooked issuer minted 500,000 mUSD on L1 while claiming 100,000 mUSD in MCPR1 -> REJECTED
+        with mock.patch.object(
+            self.v,
+            "rpc",
+            return_value={"issuer": real_issuer, "totaltokens": "500000.00000000", "divisible": True, "name": "mUSD"},
+        ):
+            por_under = dict(base_por)
+            self.v.verify_mcpr1_on_node(por_under, tx_confirmed, mc_valid, real_issuer, now_unix=1_800_000_100)
+            self.assertFalse(por_under["l1_anchor_verified"])
+            self.assertFalse(por_under["supply_covered"])
+            self.assertEqual(por_under["verification_status"], "rejected_or_spoofed")
+
+        # 4. Expired MCPR1 anchor -> REJECTED
+        with mock.patch.object(
+            self.v,
+            "rpc",
+            return_value={"issuer": real_issuer, "totaltokens": "100000.00000000", "divisible": True, "name": "mUSD"},
+        ):
+            por_exp = dict(base_por)
+            self.v.verify_mcpr1_on_node(por_exp, tx_confirmed, mc_valid, real_issuer, now_unix=1_900_000_000)
+            self.assertFalse(por_exp["l1_anchor_verified"])
+            self.assertTrue(por_exp["expired"])
+
+    def test_redteam_polyglot_op_return_non_vin0_mcpt_and_private_bech32m(self) -> None:
+        # 1. Polyglot OP_RETURN smuggling: push starting with b"xxxxomni" MUST be ignored like omnicored
+        decoy_body = b"xxxxomni" + struct.pack(">HHIQ", 0, 0, 3, 999_000_000)
+        real_body = b"omni" + struct.pack(">HHIQ", 0, 0, 3, 100)
+        fake_tx = {
+            "vout": [
+                {"scriptPubKey": {"hex": (b"\x6a" + bytes([len(decoy_body)]) + decoy_body).hex()}},
+                {"scriptPubKey": {"hex": (b"\x6a" + bytes([len(real_body)]) + real_body).hex()}},
+            ]
+        }
+        found = self.v.find_omni_payloads(fake_tx)
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0]["vout"], 1)
+        self.assertEqual(found[0]["payload"], struct.pack(">HHIQ", 0, 0, 3, 100).hex())
+
+        # 2. Non-vin[0] decoy MCPT witness must NOT be classified as active mcpt_carrier
+        wire = (
+            b"MCPT"
+            + bytes([1, 2])
+            + struct.pack(">I", 3)
+            + bytes([1])
+            + struct.pack(">Q", 10_000_000)
+            + bytes([0])
+            + b"\x11" * 32
+            + b"\x22" * 64
+            + b"\x33" * 64
+            + bytes([0])
+            + struct.pack(">H", 0)
+            + struct.pack(">I", 4)
+            + b"\xde\xad\xbe\xef"
+        )
+        xonly = b"\x44" * 32
+        leaf = b"\x00\x63\x4c" + bytes([len(wire)]) + wire + b"\x68\x20" + xonly + b"\xac"
+        ctrl = (b"\xc0" + xonly).hex()
+        sig = ("aa" * 64)
+        decoy_mcpt_tx = {
+            "vin": [
+                {"txid": "11" * 32, "vout": 0, "scriptSig": {"hex": ""}, "txinwitness": ["bb" * 71, "02" + "cc" * 32]},
+                {"txid": "22" * 32, "vout": 0, "scriptSig": {"hex": ""}, "txinwitness": [sig, leaf.hex(), ctrl]},
+            ]
+        }
+        notes = self.v.analyze_inputs(decoy_mcpt_tx)
+        self.assertEqual([n for n in notes if n.get("mcpt_carrier")], [])
+
+        # 3. Unified private address BIP-350 Bech32m checksum validation
+        valid_smsc = "smsc1qqqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9swf7tvu"
+        self.assertTrue(self.v.is_valid_private_address(valid_smsc))
+        # Flip last checksum char ('u' -> 'q') -> must reject
+        self.assertFalse(self.v.is_valid_private_address(valid_smsc[:-1] + "q"))
+        # Legacy/internal smscpool1 prefix -> must reject
+        self.assertFalse(self.v.is_valid_private_address("smscpool1qqqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9s"))
+
 
 class TestFaucetAndFaviconHtml(unittest.TestCase):
     @classmethod

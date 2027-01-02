@@ -154,7 +154,12 @@
     const mc = d.mastercoin_core || {};
     const sp = d.shielded_pool || {};
     const byMode = sp.applied_by_mode || {};
-    const supplyMsc = (sp.shielded_supply_by_property || {})["1"] || "0";
+    const byProp = sp.shielded_supply_by_property || {};
+    const supplyMsc = byProp["1"] || "0";
+    const extraSupplyBadges = Object.entries(byProp)
+      .filter(([pid, val]) => pid !== "1" && Number(val) > 0)
+      .map(([pid, val]) => `<span class="badge badge-brand">#${escapeHtml(pid)}: ${escapeHtml(val)}</span>`)
+      .join(" ");
 
     const modeBadges = Object.keys(byMode).length
       ? Object.entries(byMode)
@@ -163,10 +168,13 @@
       : `<span class="badge">No applied modes yet</span>`;
 
     const behind = mc.blocks_behind_tip;
+    const isAtTip = Boolean(mc.synced) || (typeof behind === "number" && behind <= 0 && !mc.sync_note);
     const syncBadge = mc.available
-      ? mc.synced || behind <= 0
+      ? isAtTip
         ? `<span class="badge badge-ok">At Signet tip</span>`
-        : `<span class="badge badge-warn">${fmtNum(behind)} behind tip</span>`
+        : typeof behind === "number"
+          ? `<span class="badge badge-warn">${fmtNum(behind)} behind tip</span>`
+          : `<span class="badge badge-warn">${escapeHtml(mc.sync_note || "Sync status pending")}</span>`
       : `<span class="badge badge-err">Offline</span>`;
 
     const statsEl = document.getElementById("stats");
@@ -191,9 +199,9 @@
           <div class="stat-sub">${modeBadges}</div>
         </div>
         <div class="stat-card">
-          <div class="stat-label">Shielded Supply (MSC #1)</div>
-          <div class="stat-value mono">${escapeHtml(supplyMsc)} <span class="stat-unit">MSC</span></div>
-          <div class="stat-sub"><span class="badge">Property #1 Turnstile</span></div>
+          <div class="stat-label">Shielded Supply</div>
+          <div class="stat-value mono">${escapeHtml(supplyMsc)} <span class="stat-unit">MSC (#1)</span></div>
+          <div class="stat-sub">${extraSupplyBadges || '<span class="badge">Property #1 Turnstile</span>'}</div>
         </div>
       `;
     }
@@ -417,8 +425,13 @@
   }
 
   function renderMcptCard(carrier, summaryText) {
-    const verdict = carrier.consensus_verdict || (carrier.canonical ? "CANONICAL" : "UNKNOWN");
-    const verdictClass = /applied|valid|canonical/i.test(String(verdict)) ? "badge-ok" : "badge-warn";
+    const verdict = String(carrier.consensus_verdict || (carrier.canonical ? "CANONICAL (UNVERIFIED)" : "NON-CANONICAL"));
+    // Check negative words ('invalid'/'refused') BEFORE positive 'valid'/'applied' so 'invalid' never matches 'valid'!
+    const verdictClass = /\b(?:invalid|refused|non-canonical)\b/i.test(verdict)
+      ? "badge-err"
+      : /\bapplied\b|^valid:/i.test(verdict)
+        ? "badge-ok"
+        : "badge-warn";
     const unitLabel = Number(carrier.property) === 1 ? "MSC" : `units (Property #${carrier.property})`;
     const digests = [];
     if (carrier.merkle_root) digests.push(["Merkle Root", carrier.merkle_root]);
@@ -461,25 +474,62 @@
     `;
   }
 
-  function renderMcpr1Card(por) {
+  function renderMcpr1Card(por, txMeta = {}) {
+    const isRejected =
+      txMeta.invalid === true ||
+      por.issuer_authorized === false ||
+      por.supply_covered === false ||
+      por.expired === true;
+    let badgeClass = "badge-warn";
+    let badgeText = "L1 Digest Commitment (Off-Chain Audit Sig Required)";
+    if (isRejected) {
+      badgeClass = "badge-err";
+      badgeText = por.issuer_authorized === false
+        ? "Spoofed MCPR1 (Sender != Property Issuer)"
+        : por.supply_covered === false
+          ? "Undercollateralized vs Actual L1 Supply"
+          : por.expired === true
+            ? "Expired MCPR1 Anchor"
+            : "Consensus Invalid / Rejected";
+    } else if (por.solvency_verified === true && por.auditor_quorum_verified === true) {
+      badgeClass = "badge-ok";
+      badgeText = "Auditor Dual-Sig + L1 Supply Verified";
+    } else if (por.l1_anchor_verified === true) {
+      badgeClass = "badge-brand";
+      badgeText = "Issuer-Anchored L1 Claim (Issuer & L1 Supply Verified)";
+    } else if (txMeta.unconfirmed) {
+      badgeClass = "badge-warn";
+      badgeText = "Unconfirmed MCPR1 Claim (0-conf)";
+    }
+
+    const warnings = Array.isArray(por.verification_warnings) ? por.verification_warnings : [];
+    const warnHtml = warnings.length
+      ? `<p class="summary-note">${warnings.map((w) => escapeHtml(w)).join(" · ")}</p>`
+      : "";
+
     return `
       <div class="sheet">
         <div class="sheet-head">
           <h3 class="sheet-title">Proof-of-Reserve L1 Commitment (MCPR1 v${escapeHtml(por.version ?? 1)})</h3>
-          <span class="badge ${por.solvency_verified ? "badge-ok" : "badge-err"}">${por.solvency_verified ? "100%+ Solvency Verified" : "Undercollateralized"}</span>
+          <span class="badge ${badgeClass}">${escapeHtml(badgeText)}</span>
         </div>
         <div class="sheet-body">
+          ${warnHtml}
           ${renderKvGrid([
             ["Property ID", `#${escapeHtml(por.property)}`],
             ["Attestation Epoch", fmtNum(por.epoch)],
-            ["Off-Chain Reserves", escapeHtml(por.offchain_reserves)],
-            ["L1 Circulating Supply", escapeHtml(por.l1_circulating)],
-            ["Reserve Coverage", `${fmtNum(por.reserve_ratio_bps)} bps`],
-            ["Expiry", escapeHtml(fmtTime(por.expiry_unix))],
+            ["Claimed Off-Chain Reserves", escapeHtml(por.offchain_reserves)],
+            ["Claimed L1 Supply", escapeHtml(por.l1_circulating)],
+            por.actual_l1_supply != null ? ["Live Node L1 Supply", escapeHtml(por.actual_l1_supply)] : ["Live Node L1 Supply", ""],
+            ["Claimed Coverage", `${fmtNum(por.reserve_ratio_bps)} bps`],
+            por.issuer_authorized != null
+              ? ["Issuer Authorization", por.issuer_authorized ? '<span class="badge badge-ok">Matches Property Issuer</span>' : '<span class="badge badge-err">Mismatch (Non-Issuer Sender)</span>']
+              : ["Issuer Authorization", ""],
+            ["Expiry", `${escapeHtml(fmtTime(por.expiry_unix))}${por.expired ? ' <span class="badge badge-err">Expired</span>' : ""}`],
           ])}
           ${
             por.attestation_digest
-              ? `<div class="layer-list"><div class="digest-row"><span><span class="digest-tag">Dual-Signed Digest</span> &nbsp; ${escapeHtml(por.attestation_digest)}</span>${copyBtn(por.attestation_digest, "Copy", true)}</div></div>`
+              ? `<div class="layer-list"><div class="digest-row"><span><span class="digest-tag">Committed PoR Digest</span> &nbsp; ${escapeHtml(por.attestation_digest)}</span>${copyBtn(por.attestation_digest, "Copy", true)}</div></div>`
               : ""
           }
         </div>
@@ -487,8 +537,14 @@
     `;
   }
 
-  function renderPegCard(dp, pegStatus) {
+  function renderPegCard(dp, pegStatus, txMeta = {}) {
     const pg = dp.peg || {};
+    const liveCov = pegStatus ? (pegStatus.coverage_bps ?? pegStatus.coveragebps) : null;
+    const headerBadge = txMeta.invalid
+      ? '<span class="badge badge-err">Rejected / Inactive on L1</span>'
+      : pegStatus && pegStatus.regime
+        ? `<span class="badge badge-ok">Live Peg (${escapeHtml(pegStatus.regime)})</span>`
+        : '<span class="badge badge-warn">Decoded Payload (Feature 22 Inactive on Signet)</span>';
     const rows = [
       ["Operation", escapeHtml(dp.type || dp.peg_operation || "Pegged Currency")],
       pg.mode_label ? ["Peg Mode", escapeHtml(pg.mode_label)] : null,
@@ -506,7 +562,7 @@
       dp.price_usd ? ["Attested BTC/USD Price", `$${escapeHtml(dp.price_usd)}`] : null,
       dp.backed_supply != null ? ["Vault Backed Supply", escapeHtml(dp.backed_supply)] : null,
       pegStatus && pegStatus.regime ? ["Live Node Regime", escapeHtml(pegStatus.regime)] : null,
-      pegStatus && pegStatus.coverage_bps != null ? ["Live Coverage", `${fmtNum(pegStatus.coverage_bps)} bps`] : null,
+      liveCov != null ? ["Live Coverage", `${fmtNum(liveCov)} bps`] : null,
     ].filter(Boolean);
 
     const oracles = pg.oracles || dp.oracles || [];
@@ -514,7 +570,7 @@
       <div class="sheet">
         <div class="sheet-head">
           <h3 class="sheet-title">Mastercoin Pegged Currency Engine (PEG-DESIGN.md)</h3>
-          <span class="badge badge-brand">Types 54-Pegged &middot; 57&ndash;62</span>
+          ${headerBadge}
         </div>
         <div class="sheet-body">
           ${renderKvGrid(rows)}
@@ -548,6 +604,7 @@
     out.innerHTML = `<div class="status-card"><span class="spinner"></span><span>Verifying transaction <code class="mono">${escapeHtml(shortHash(txid))}</code> against local Signet node&hellip;</span></div>`;
 
     const { ok, data: d } = await apiGet(`/tx/${encodeURIComponent(txid)}`);
+    if (currentTarget !== txid) return;
     if (!ok) {
       out.innerHTML = `<div class="status-card error"><strong>Transaction lookup failed:</strong> ${escapeHtml(d.error || "Not found on public Signet")}</div>`;
       return;
@@ -594,15 +651,38 @@
       </div>
     `;
 
+    const omni = mc.omni_gettransaction;
+    const omniValid = omni && typeof omni.valid === "boolean"
+      ? omni.valid
+      : typeof mc.consensus_valid === "boolean"
+        ? mc.consensus_valid
+        : null;
+    const txMeta = {
+      invalid: omniValid === false,
+      unconfirmed: confs <= 0,
+    };
+
     if (carrier) {
       html += renderMcptCard(carrier, mc.summary);
-    } else if (mc.omni_gettransaction || (mc.omni_class_c_payloads || []).length || mc.summary) {
-      const omni = mc.omni_gettransaction;
+    } else if (omni || (mc.omni_class_c_payloads || []).length || mc.summary) {
+      const omniBadge =
+        omniValid === true
+          ? '<span class="badge badge-ok">Valid</span>'
+          : omniValid === false
+            ? '<span class="badge badge-err">Invalid</span>'
+            : confs <= 0
+              ? '<span class="badge badge-warn">Unconfirmed (0-conf)</span>'
+              : '<span class="badge">Class C Decoded</span>';
+      const propVal = omni && omni.propertyid != null
+        ? `#${escapeHtml(omni.propertyid)}`
+        : dp.property != null
+          ? `#${escapeHtml(dp.property)}`
+          : "";
       html += `
         <div class="sheet">
           <div class="sheet-head">
             <h3 class="sheet-title">Mastercoin / Omni Layer Decoding</h3>
-            ${omni ? `<span class="badge ${omni.valid ? "badge-ok" : "badge-err"}">${omni.valid ? "Valid" : "Invalid"}</span>` : `<span class="badge">Class C Decoded</span>`}
+            ${omniBadge}
           </div>
           <div class="sheet-body">
             ${mc.summary ? `<p class="summary-note">${escapeHtml(mc.summary)}</p>` : ""}
@@ -610,11 +690,12 @@
               omni
                 ? renderKvGrid([
                     ["Type", escapeHtml(omni.type)],
-                    ["Property", `#${escapeHtml(omni.propertyid)}`],
-                    ["Amount", escapeHtml(omni.amount)],
+                    ["Property", propVal],
+                    ["Amount", omni.amount != null ? escapeHtml(omni.amount) : ""],
                     ["Confirmations", fmtNum(omni.confirmations)],
                     ["Sender", omni.sendingaddress ? addrLink(omni.sendingaddress, true) : "—"],
                     ["Recipient", omni.referenceaddress ? addrLink(omni.referenceaddress, true) : "—"],
+                    omni.invalidreason ? ["Invalid Reason", escapeHtml(omni.invalidreason)] : ["Invalid Reason", ""],
                   ])
                 : ""
             }
@@ -624,11 +705,11 @@
       `;
     }
 
-    if (dp.mcpr1) {
-      html += renderMcpr1Card(dp.mcpr1);
+    if (!carrier && dp.mcpr1) {
+      html += renderMcpr1Card(dp.mcpr1, txMeta);
     }
-    if (dp.peg || dp.peg_operation || mc.omni_getpegstatus) {
-      html += renderPegCard(dp, mc.omni_getpegstatus);
+    if (!carrier && (dp.peg || dp.peg_operation || mc.omni_getpegstatus || mc.omni_getpeginfo)) {
+      html += renderPegCard(dp, mc.omni_getpeginfo || mc.omni_getpegstatus, txMeta);
     }
 
     if (d.pqsb) {
@@ -719,6 +800,7 @@
     out.innerHTML = `<div class="status-card"><span class="spinner"></span><span>Inspecting address <code class="mono">${escapeHtml(shortHash(addr))}</code>&hellip;</span></div>`;
 
     const { ok, data: d } = await apiGet(`/address/${encodeURIComponent(addr)}`);
+    if (currentTarget !== addr) return;
     if (!ok) {
       out.innerHTML = `<div class="status-card error"><strong>Address lookup failed:</strong> ${escapeHtml(d.error || "Not found on public Signet")}</div>`;
       return;
@@ -854,32 +936,61 @@
     const STALE_BLOCKS = 144n;
     const STALE_ESCALATION = 1440n;
 
-    const toAtomic = (id, fallback) => {
-      const el = document.getElementById(id);
-      const n = Number(el ? el.value : fallback);
-      if (!Number.isFinite(n) || n < 0) return 0n;
-      const clamped = Math.min(n, 90000000000);
-      return BigInt(Math.round(clamped * 1e8));
+    // Parse decimal strings directly into exact 1e8 BigInt willets without IEEE-754 float53 precision loss!
+    const parseDecimalWillets = (rawVal, fallbackStr) => {
+      const s = String(rawVal == null || String(rawVal).trim() === "" ? fallbackStr : rawVal).trim();
+      const m = s.match(/^(\d+)(?:\.(\d+))?$/);
+      if (!m) return { ok: false, value: 0n };
+      const whole = BigInt(m[1]);
+      const fracStr = (m[2] || "").slice(0, 8).padEnd(8, "0");
+      const val = whole * SCALE + BigInt(fracStr);
+      if (val > MAX_I64) return { ok: false, overflow: true, value: MAX_I64 };
+      return { ok: true, value: val };
     };
+
+    const readAtomic = (id, fallbackStr) => {
+      const el = document.getElementById(id);
+      return parseDecimalWillets(el ? el.value : fallbackStr, fallbackStr);
+    };
+
+    const fmtBigInt = (b) => b.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",");
 
     const fmtUnits = (willets, decimals = 4) => {
       const whole = willets / SCALE;
       const frac = String(willets % SCALE).padStart(8, "0").slice(0, decimals);
-      return `${Number(whole).toLocaleString("en-US")}.${frac}`;
+      return `${fmtBigInt(whole)}.${frac}`;
     };
 
     function recompute() {
-      const bond = toAtomic("peg-bond-btc", 2.0);
-      const price = toAtomic("peg-price-usd", 96000);
-      const supply = toAtomic("peg-supply-usd", 150000);
-      const delta = toAtomic("peg-delta-usd", 5000);
-      const redeem = toAtomic("peg-redeem-usd", 24000);
+      const bondR = readAtomic("peg-bond-btc", "2.0");
+      const priceR = readAtomic("peg-price-usd", "96000");
+      const supplyR = readAtomic("peg-supply-usd", "150000");
+      const deltaR = readAtomic("peg-delta-usd", "5000");
+      const redeemR = readAtomic("peg-redeem-usd", "24000");
+      const totalMbtcR = readAtomic("peg-total-mbtc", "10.0");
+      const backedMbtcR = readAtomic("peg-backed-mbtc", "10.2");
+
+      const allParsed = [bondR, priceR, supplyR, deltaR, redeemR, totalMbtcR, backedMbtcR];
+      if (allParsed.some((r) => !r.ok)) {
+        const msg = allParsed.some((r) => r.overflow)
+          ? "Input exceeds consensus INT64_MAX (92,233,720,368.54775807 units)."
+          : "Inputs must be non-negative decimal numbers (up to 8 fractional digits).";
+        outEl.innerHTML = `<div class="status-card error">${escapeHtml(msg)}</div>`;
+        return;
+      }
+
+      const bond = bondR.value;
+      const price = priceR.value;
+      const supply = supplyR.value;
+      const delta = deltaR.value;
+      const redeem = redeemR.value;
+      const totalMbtc = totalMbtcR.value;
+      const backedMbtc = backedMbtcR.value;
+
       const rawStale = Number((document.getElementById("peg-stale-blocks") || {}).value);
       const staleAge = BigInt(
         Number.isFinite(rawStale) && rawStale > 0 ? Math.min(Math.floor(rawStale), 1000000000) : 0
       );
-      const totalMbtc = toAtomic("peg-total-mbtc", 10.0);
-      const backedMbtc = toAtomic("peg-backed-mbtc", 10.2);
 
       if (price <= 0n) {
         outEl.innerHTML = `<div class="status-card error">Oracle BTC/USD price must be &gt; 0.</div>`;
@@ -898,23 +1009,25 @@
 
       const tripwireOk = totalMbtc <= MAX_I64 && totalMbtc <= backedMbtc;
       const heartbeatFresh = staleAge <= STALE_BLOCKS;
+      const settlementDeferred = !heartbeatFresh && regime !== "STALE_EXIT";
 
       const postSupply = supply + delta;
       const gradFloorBps = delta > 0n && postSupply > 0n
         ? MIN_BPS + ((BUFFER_BPS - MIN_BPS) * delta) / postSupply
         : BUFFER_BPS;
-      const postCovBps = postSupply > 0n ? (price * bond * 10000n) / (SCALE * postSupply) : BUFFER_BPS;
+      const postCovBps = postSupply > 0n ? (price * bond * 10000n) / (SCALE * postSupply) : null;
       const preNotRecovery = supply === 0n || (covBps !== null && covBps >= MIN_BPS);
       const issuanceAllowed =
         delta > 0n &&
         postSupply <= MAX_I64 &&
         preNotRecovery &&
+        postCovBps !== null &&
         postCovBps >= gradFloorBps &&
         tripwireOk &&
         heartbeatFresh &&
         regime !== "STALE_EXIT";
 
-      const cappedRedeem = supply > 0n && redeem > supply ? supply : redeem;
+      const cappedRedeem = redeem > supply ? supply : redeem;
       const rawPar = (cappedRedeem * SCALE) / price;
       const parSats = rawPar > MAX_I64 ? MAX_I64 : rawPar;
       const proRataShare = supply > 0n ? (bond * cappedRedeem) / supply : 0n;
@@ -927,24 +1040,36 @@
             ? "badge-warn"
             : "badge-err";
       badgeEl.className = `badge ${badgeClass}`;
-      badgeEl.textContent = `${regime} · ${covBps === null ? "No Supply" : `${Number(covBps).toLocaleString("en-US")} bps`}`;
+      badgeEl.textContent = `${regime} · ${covBps === null ? "No Supply" : `${fmtBigInt(covBps)} bps`}`;
 
       let blockReason = "Allowed (Post-Mint >= Graduated Floor)";
-      if (!tripwireOk) blockReason = "Frozen: Vault backed_supply Tripwire";
+      if (delta <= 0n) blockReason = "Rejected: Mint Delta Must Be > 0";
+      else if (postSupply > MAX_I64) blockReason = "Rejected: Post-Supply Exceeds INT64_MAX";
+      else if (!tripwireOk) blockReason = "Frozen: Vault backed_supply Tripwire";
       else if (regime === "STALE_EXIT") blockReason = "Frozen: STALE_EXIT (> 1,440 Blocks)";
       else if (!heartbeatFresh) blockReason = "Frozen: Heartbeat Stale (> 144 Blocks)";
       else if (!preNotRecovery) blockReason = "Frozen: RECOVERY (< 10,000 bps)";
-      else if (postCovBps < gradFloorBps) blockReason = `Frozen: Post-Cov ${postCovBps} < Floor ${gradFloorBps} bps`;
+      else if (postCovBps === null || postCovBps < gradFloorBps) {
+        blockReason = `Frozen: Post-Cov ${postCovBps === null ? 0n : postCovBps} < Floor ${gradFloorBps} bps`;
+      }
+
+      const covText = covBps === null
+        ? "null (initial supply = 0)"
+        : `${escapeHtml(fmtBigInt(covBps))} bps (${escapeHtml(fmtBigInt(covBps / 100n))}.${escapeHtml(String(covBps % 100n).padStart(2, "0"))}%)`;
+      const postCovText = postCovBps === null ? "null (0 supply)" : `${fmtBigInt(postCovBps)} bps`;
+      const payoutText = settlementDeferred
+        ? `Deferred (Stale 145–1,440 blk) · Est. ${escapeHtml(fmtUnits(payoutSats, 6))} mBTC`
+        : `${escapeHtml(fmtUnits(payoutSats, 6))} mBTC ($${escapeHtml(fmtUnits((payoutSats * price) / SCALE, 2))})`;
 
       outEl.innerHTML = renderKvGrid([
         ["Phase B Regime", `<span class="badge ${badgeClass}">${escapeHtml(regime)}</span>`],
         ["Collateral Value", `$${escapeHtml(fmtUnits((bond * price) / SCALE, 2))}`],
-        ["Coverage Ratio", covBps === null ? "null (initial supply = 0)" : `${escapeHtml(Number(covBps).toLocaleString("en-US"))} bps (${escapeHtml((Number(covBps) / 100).toFixed(2))}%)`],
-        ["Graduated Mint Floor", `${escapeHtml(Number(gradFloorBps).toLocaleString("en-US"))} bps (Post-Mint: ${escapeHtml(Number(postCovBps).toLocaleString("en-US"))} bps)`],
+        ["Coverage Ratio", covText],
+        ["Graduated Mint Floor", `${escapeHtml(fmtBigInt(gradFloorBps))} bps (Post-Mint: ${escapeHtml(postCovText)})`],
         ["Vault Solvency Tripwire", tripwireOk ? '<span class="badge badge-ok">PASS (backed >= supply)</span>' : '<span class="badge badge-err">TRIPPED (Type 58/60 Frozen)</span>'],
         ["Type 58 Mint Verdict", issuanceAllowed ? `<span class="badge badge-ok">${escapeHtml(blockReason)}</span>` : `<span class="badge badge-err">${escapeHtml(blockReason)}</span>`],
         ["Type 59 Par Claim", `${escapeHtml(fmtUnits(parSats, 6))} mBTC`],
-        ["Type 59 Epoch Payout", `${escapeHtml(fmtUnits(payoutSats, 6))} mBTC ($${escapeHtml(fmtUnits((payoutSats * price) / SCALE, 2))})`],
+        ["Type 59 Epoch Payout", payoutText],
       ]);
     }
 
@@ -994,12 +1119,13 @@
 
   function route() {
     const h = location.hash || "";
+    const p = location.pathname || "";
     const qp = new URLSearchParams(location.search || "").get("q");
     const q = qp ? qp.trim() : "";
     let m;
-    if ((m = h.match(/^#\/tx\/([0-9a-fA-F]{64})/))) {
+    if ((m = h.match(/^#\/tx\/([0-9a-fA-F]{64})/)) || (m = p.match(/^\/tx\/([0-9a-fA-F]{64})$/))) {
       showTx(m[1]);
-    } else if ((m = h.match(/^#\/address\/([a-zA-Z0-9]+)/))) {
+    } else if ((m = h.match(/^#\/address\/([a-zA-Z0-9]+)/)) || (m = p.match(/^\/address\/([a-zA-Z0-9]+)$/))) {
       showAddress(m[1]);
     } else if (q && /^[0-9a-fA-F]{64}$/.test(q)) {
       const input = document.getElementById("q");

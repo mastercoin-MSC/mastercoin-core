@@ -362,6 +362,18 @@ def check_phase_b_mbtc_musd_peg(bins: Dict[str, Path], verifier_mod: Any) -> Dem
         tmp = Path(td)
         profile_path = tmp / "signet_mbtc_profile.json"
         quotes_path = tmp / "signet_btc_usd_quotes.json"
+        watcher_wif_path = tmp / "watcher.wif"
+        peg_issuer_wif_path = tmp / "peg_issuer.wif"
+        oracle0_wif_path = tmp / "oracle0.wif"
+        redeemer_wif_path = tmp / "redeemer.wif"
+        for wpath, wval in (
+            (watcher_wif_path, watcher["wif"]),
+            (peg_issuer_wif_path, peg_issuer["wif"]),
+            (oracle0_wif_path, oracles[0]["wif"]),
+            (redeemer_wif_path, redeemer["wif"]),
+        ):
+            wpath.write_text(wval + "\n", encoding="utf-8")
+            os.chmod(wpath, 0o600)
         now_ts = 1_767_100_000
 
         # 1. Sign & cross-verify BitVM2 MBTC-PROFILE-V2 vault receipt on Signet
@@ -388,8 +400,8 @@ def check_phase_b_mbtc_musd_peg(bins: Dict[str, Path], verifier_mod: Any) -> Dem
             bridge_issuer["xonly_pubkey"],
             "--peg-issuer-pubkey",
             peg_issuer["xonly_pubkey"],
-            "--watcher-wif",
-            watcher["wif"],
+            "--watcher-wif-file",
+            str(watcher_wif_path),
             "--instance-id",
             "ab" * 32,
             "--signers",
@@ -469,7 +481,7 @@ def check_phase_b_mbtc_musd_peg(bins: Dict[str, Path], verifier_mod: Any) -> Dem
             "--withdraw-delay",
             "144",
             "--utxo",
-            f"{fake_txid}:0:500000:p2wpkh:{peg_issuer['wif']}",
+            f"{fake_txid}:0:500000:p2wpkh:@{peg_issuer_wif_path}",
             "--change",
             peg_issuer["tb1q"],
             "--rate",
@@ -506,7 +518,7 @@ def check_phase_b_mbtc_musd_peg(bins: Dict[str, Path], verifier_mod: Any) -> Dem
             "3",
             *oracle_flags,
             "--utxo",
-            f"{fake_txid}:1:500000:p2wpkh:{peg_issuer['wif']}",
+            f"{fake_txid}:1:500000:p2wpkh:@{peg_issuer_wif_path}",
             "--change",
             peg_issuer["tb1q"],
             "--rate",
@@ -541,10 +553,12 @@ def check_phase_b_mbtc_musd_peg(bins: Dict[str, Path], verifier_mod: Any) -> Dem
             str(profile_path),
             "--watcher-pubkey",
             watcher["xonly_pubkey"],
+            "--peg-issuer-pubkey",
+            peg_issuer["xonly_pubkey"],
             "--authorized-oracle",
             oracles[0]["tb1q"],
             "--utxo",
-            f"{fake_txid}:2:500000:p2wpkh:{oracles[0]['wif']}",
+            f"{fake_txid}:2:500000:p2wpkh:@{oracle0_wif_path}",
             "--change",
             fresh_change["tb1q"],
             "--rate",
@@ -559,7 +573,7 @@ def check_phase_b_mbtc_musd_peg(bins: Dict[str, Path], verifier_mod: Any) -> Dem
             "--amount",
             "200000000",
             "--utxo",
-            f"{fake_txid}:3:500000:p2wpkh:{peg_issuer['wif']}",
+            f"{fake_txid}:3:500000:p2wpkh:@{peg_issuer_wif_path}",
             "--change",
             peg_issuer["tb1q"],
             "--rate",
@@ -573,7 +587,7 @@ def check_phase_b_mbtc_musd_peg(bins: Dict[str, Path], verifier_mod: Any) -> Dem
             "--amount",
             "15000000000000",
             "--utxo",
-            f"{fake_txid}:4:500000:p2wpkh:{peg_issuer['wif']}",
+            f"{fake_txid}:4:500000:p2wpkh:@{peg_issuer_wif_path}",
             "--change",
             peg_issuer["tb1q"],
             "--rate",
@@ -587,7 +601,7 @@ def check_phase_b_mbtc_musd_peg(bins: Dict[str, Path], verifier_mod: Any) -> Dem
             "--amount",
             "2400000000000",
             "--utxo",
-            f"{fake_txid}:5:500000:p2wpkh:{redeemer['wif']}",
+            f"{fake_txid}:5:500000:p2wpkh:@{redeemer_wif_path}",
             "--change",
             redeemer["tb1q"],
             "--rate",
@@ -660,6 +674,12 @@ def check_mcpr1_por_usd_issuance(bins: Dict[str, Path], verifier_mod: Any) -> De
     with tempfile.TemporaryDirectory(prefix="mc-signet-mcpr1-") as td:
         tmp = Path(td)
         att_path = tmp / "por_attestation.json"
+        issuer_wif_path = tmp / "issuer.wif"
+        auditor_wif_path = tmp / "auditor.wif"
+        issuer_wif_path.write_text(issuer["wif"] + "\n", encoding="utf-8")
+        auditor_wif_path.write_text(auditor["wif"] + "\n", encoding="utf-8")
+        os.chmod(issuer_wif_path, 0o600)
+        os.chmod(auditor_wif_path, 0o600)
 
         create_tx = _run_json([
             str(issuer_bin),
@@ -676,7 +696,7 @@ def check_mcpr1_por_usd_issuance(bins: Dict[str, Path], verifier_mod: Any) -> De
             "MCPR1 Signet USD",
             "--divisible",
             "--utxo",
-            f"{fake_txid}:0:50000:p2wpkh:{issuer['wif']}",
+            f"{fake_txid}:0:50000:p2wpkh:@{issuer_wif_path}",
             "--change",
             issuer["tb1q"],
             "--rate",
@@ -696,10 +716,10 @@ def check_mcpr1_por_usd_issuance(bins: Dict[str, Path], verifier_mod: Any) -> De
             "10000000000000",
             "--offchain-reserves",
             "10050000000000",
-            "--issuer-wif",
-            issuer["wif"],
-            "--auditor-wif",
-            auditor["wif"],
+            "--issuer-wif-file",
+            str(issuer_wif_path),
+            "--auditor-wif-file",
+            str(auditor_wif_path),
             "--report-sha256",
             report_sha,
             "--timestamp",
@@ -740,7 +760,7 @@ def check_mcpr1_por_usd_issuance(bins: Dict[str, Path], verifier_mod: Any) -> De
             "--now",
             str(now_ts),
             "--utxo",
-            f"{fake_txid}:1:50000:p2wpkh:{issuer['wif']}",
+            f"{fake_txid}:1:50000:p2wpkh:@{issuer_wif_path}",
             "--change",
             issuer["tb1q"],
             "--rate",
@@ -757,7 +777,7 @@ def check_mcpr1_por_usd_issuance(bins: Dict[str, Path], verifier_mod: Any) -> De
             "--memo",
             "MCPR1 epoch 1 Signet mint",
             "--utxo",
-            f"{fake_txid}:2:50000:p2wpkh:{issuer['wif']}",
+            f"{fake_txid}:2:50000:p2wpkh:@{issuer_wif_path}",
             "--change",
             issuer["tb1q"],
             "--rate",
@@ -774,7 +794,7 @@ def check_mcpr1_por_usd_issuance(bins: Dict[str, Path], verifier_mod: Any) -> De
             "--to",
             bob["tb1q"],
             "--utxo",
-            f"{fake_txid}:3:50000:p2wpkh:{issuer['wif']}",
+            f"{fake_txid}:3:50000:p2wpkh:@{issuer_wif_path}",
             "--change",
             issuer["tb1q"],
             "--rate",
@@ -790,7 +810,9 @@ def check_mcpr1_por_usd_issuance(bins: Dict[str, Path], verifier_mod: Any) -> De
         )["decoded_payload"]
         assert create_dec["name"] == "mUSD"
         assert anchor_dec["type"] == "Proof-of-Reserve Anchor (MCPR1)"
-        assert anchor_dec["mcpr1"]["solvency_verified"] is True
+        assert anchor_dec["mcpr1"]["self_reported_solvent"] is True
+        assert anchor_dec["mcpr1"]["solvency_verified"] is False
+        assert anchor_dec["mcpr1"]["l1_anchor_verified"] is False
         assert anchor_dec["mcpr1"]["reserve_ratio_bps"] == 10050
         assert send_tx["signed"] is True and mint_tx["signed"] is True
 
@@ -1019,6 +1041,8 @@ def broadcast_signet_musd_lifecycle(
     post_fn: Optional[Callable[[str, str], str]] = None,
 ) -> Dict[str, Any]:
     """Build, chain, and broadcast a 4-tx Signet mUSD + MCPR1 Proof-of-Reserve lifecycle."""
+    if not isinstance(property_id_hint, int) or isinstance(property_id_hint, bool) or property_id_hint < 3:
+        raise ValueError("--property-id must be an explicit Signet property ID >= 3")
     txid0, vout0, sats0, kind0, wif = parse_signet_utxo_spec(utxo_spec, wif_override=wif_override)
     if sats0 < 12_000:
         raise ValueError(f"--utxo needs at least 12,000 Signet sats for 4 chained transactions (got {sats0})")
@@ -1034,23 +1058,6 @@ def broadcast_signet_musd_lifecycle(
     recip = recipient_address or default_recipient
     validate_signet_only_address(recip, "--recipient")
 
-    # Derive the sender's tb1q P2WPKH address directly from the Signet WIF, and fail closed
-    # if an explicit --sender-address does not match the WIF's P2WPKH script!
-    derived = _run_json(
-        [str(tx_bin), "derive-address", "--wif", wif, "--network", "testnet"],
-        secrets=(wif,),
-    )
-    derived_tb1q = str(derived["p2wpkh"]).strip()
-    if sender_address:
-        validate_signet_only_address(sender_address, "--sender-address")
-        if sender_address.strip().lower() != derived_tb1q.lower():
-            raise ValueError(
-                f"--sender-address {sender_address!r} does not match UTXO WIF P2WPKH address {derived_tb1q!r}"
-            )
-        change_addr = sender_address.strip()
-    else:
-        change_addr = derived_tb1q
-
     def _default_post(url: str, raw_tx_hex: str) -> str:
         req = urllib.request.Request(
             url,
@@ -1063,53 +1070,75 @@ def broadcast_signet_musd_lifecycle(
 
     poster = post_fn or _default_post
 
-    # Step 1: Type 54 Create Managed "mUSD" (<= 83-byte OP_RETURN for standard Signet relay)
-    step1 = _run_json(
-        [
-            str(issuer_bin),
-            "issue-managed",
-            "--name",
-            "mUSD",
-            "--category",
-            "USD",
-            "--subcategory",
-            "PoR",
-            "--url",
-            "signet.mastercoin.org",
-            "--data",
-            "MCPR1 Signet USD",
-            "--divisible",
-            "--utxo",
-            f"{txid0}:{vout0}:{sats0}:{kind0}:{wif}",
-            "--change",
-            change_addr,
-            "--rate",
-            str(fee_rate_sat_vb),
-        ],
-        secrets=(wif,),
-    )
-    tx1_parsed = parse_raw_tx_verbose(step1["raw_tx_hex"])
-    # Change output is the non-OP_RETURN output (> 0 sats)
-    non_opret = [o for o in tx1_parsed["vout"] if not o["scriptPubKey"]["hex"].startswith("6a")]
-    if len(non_opret) != 1:
-        raise RuntimeError("unexpected output count on step 1 issue-managed tx")
-    change_spk_hex = non_opret[0]["scriptPubKey"]["hex"]
-    c1_txid, c1_vout, c1_sats = tx1_parsed["txid"], int(non_opret[0]["n"]), int(non_opret[0]["value_sats"])
+    with tempfile.TemporaryDirectory(prefix="mc-signet-bcast-wif-") as wif_td:
+        os.chmod(wif_td, 0o700)
+        sender_wif_path = Path(wif_td) / "sender.wif"
+        auditor_wif_path = Path(wif_td) / "auditor.wif"
+        sender_wif_path.write_text(wif + "\n", encoding="utf-8")
+        auditor_wif_path.write_text(auditor["wif"] + "\n", encoding="utf-8")
+        os.chmod(sender_wif_path, 0o600)
+        os.chmod(auditor_wif_path, 0o600)
 
-    # Extract sender x-only pubkey from input 0 witness [sig, compressed_pubkey33]
-    wit0 = tx1_parsed["vin"][0]["txinwitness"]
-    if len(wit0) != 2 or len(wit0[1]) != 66:
-        raise RuntimeError("could not extract sender compressed pubkey from P2WPKH witness")
-    issuer_xonly = wit0[1][2:]
+        # Derive the sender's tb1q P2WPKH address directly from the 0600 Signet WIF file
+        # (zero WIF exposure in child argv), and fail closed on mismatched --sender-address!
+        derived = _run_json(
+            [str(tx_bin), "derive-address", "--wif-file", str(sender_wif_path), "--network", "testnet"],
+            secrets=(wif,),
+        )
+        derived_tb1q = str(derived["p2wpkh"]).strip()
+        if sender_address:
+            validate_signet_only_address(sender_address, "--sender-address")
+            if sender_address.strip().lower() != derived_tb1q.lower():
+                raise ValueError(
+                    f"--sender-address {sender_address!r} does not match UTXO WIF P2WPKH address {derived_tb1q!r}"
+                )
+            change_addr = sender_address.strip()
+        else:
+            change_addr = derived_tb1q
 
-    now_ts = int(time.time())
-    report_sha = hashlib.sha256(f"signet-musd-por-{c1_txid}".encode("utf-8")).hexdigest()
+        # Step 1: Type 54 Create Managed "mUSD" (<= 83-byte OP_RETURN for standard Signet relay)
+        step1 = _run_json(
+            [
+                str(issuer_bin),
+                "issue-managed",
+                "--name",
+                "mUSD",
+                "--category",
+                "USD",
+                "--subcategory",
+                "PoR",
+                "--url",
+                "signet.mastercoin.org",
+                "--data",
+                "MCPR1 Signet USD",
+                "--divisible",
+                "--utxo",
+                f"{txid0}:{vout0}:{sats0}:{kind0}:@{sender_wif_path}",
+                "--change",
+                change_addr,
+                "--rate",
+                str(fee_rate_sat_vb),
+            ],
+            secrets=(wif,),
+        )
+        tx1_parsed = parse_raw_tx_verbose(step1["raw_tx_hex"])
+        # Change output is the non-OP_RETURN output (> 0 sats)
+        non_opret = [o for o in tx1_parsed["vout"] if not o["scriptPubKey"]["hex"].startswith("6a")]
+        if len(non_opret) != 1:
+            raise RuntimeError("unexpected output count on step 1 issue-managed tx")
+        change_spk_hex = non_opret[0]["scriptPubKey"]["hex"]
+        c1_txid, c1_vout, c1_sats = tx1_parsed["txid"], int(non_opret[0]["n"]), int(non_opret[0]["value_sats"])
 
-    # Step 2: Type 200 MCPR1 Dual-Signed Proof-of-Reserve Anchor ($100,500 reserves >= $100,000 liabilities)
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".wif", delete=True) as wf:
-        os.chmod(wf.name, 0o600)
-        wf.write(wif + "\n")
-        wf.flush()
+        # Extract sender x-only pubkey from input 0 witness [sig, compressed_pubkey33]
+        wit0 = tx1_parsed["vin"][0]["txinwitness"]
+        if len(wit0) != 2 or len(wit0[1]) != 66:
+            raise RuntimeError("could not extract sender compressed pubkey from P2WPKH witness")
+        issuer_xonly = wit0[1][2:]
+
+        now_ts = int(time.time())
+        report_sha = hashlib.sha256(f"signet-musd-por-{c1_txid}".encode("utf-8")).hexdigest()
+
+        # Step 2: Type 200 MCPR1 Dual-Signed Proof-of-Reserve Anchor ($100,500 reserves >= $100,000 liabilities)
         step2 = _run_json(
             [
                 str(issuer_bin),
@@ -1129,9 +1158,9 @@ def broadcast_signet_musd_lifecycle(
                 "--offchain-reserves",
                 "10050000000000",
                 "--issuer-wif-file",
-                wf.name,
-                "--auditor-wif",
-                auditor["wif"],
+                str(sender_wif_path),
+                "--auditor-wif-file",
+                str(auditor_wif_path),
                 "--report-sha256",
                 report_sha,
                 "--timestamp",
@@ -1141,7 +1170,7 @@ def broadcast_signet_musd_lifecycle(
                 "--now",
                 str(now_ts),
                 "--utxo",
-                f"{c1_txid}:{c1_vout}:{c1_sats}:p2wpkh:{wif}",
+                f"{c1_txid}:{c1_vout}:{c1_sats}:p2wpkh:@{sender_wif_path}",
                 "--change",
                 change_addr,
                 "--rate",
@@ -1149,50 +1178,50 @@ def broadcast_signet_musd_lifecycle(
             ],
             secrets=(wif, auditor["wif"]),
         )
-    c2_txid, c2_vout, c2_sats = find_change_output(step2["raw_tx_hex"], change_spk_hex)
+        c2_txid, c2_vout, c2_sats = find_change_output(step2["raw_tx_hex"], change_spk_hex)
 
-    # Step 3: Type 55 Grant 100,000.00000000 mUSD
-    step3 = _run_json(
-        [
-            str(issuer_bin),
-            "mint",
-            "--property",
-            str(property_id_hint),
-            "--amount",
-            "10000000000000",
-            "--memo",
-            "MCPR1 Epoch 1 Signet Reserve Mint",
-            "--utxo",
-            f"{c2_txid}:{c2_vout}:{c2_sats}:p2wpkh:{wif}",
-            "--change",
-            change_addr,
-            "--rate",
-            str(fee_rate_sat_vb),
-        ],
-        secrets=(wif,),
-    )
-    c3_txid, c3_vout, c3_sats = find_change_output(step3["raw_tx_hex"], change_spk_hex)
+        # Step 3: Type 55 Grant 100,000.00000000 mUSD
+        step3 = _run_json(
+            [
+                str(issuer_bin),
+                "mint",
+                "--property",
+                str(property_id_hint),
+                "--amount",
+                "10000000000000",
+                "--memo",
+                "MCPR1 Epoch 1 Signet Reserve Mint",
+                "--utxo",
+                f"{c2_txid}:{c2_vout}:{c2_sats}:p2wpkh:@{sender_wif_path}",
+                "--change",
+                change_addr,
+                "--rate",
+                str(fee_rate_sat_vb),
+            ],
+            secrets=(wif,),
+        )
+        c3_txid, c3_vout, c3_sats = find_change_output(step3["raw_tx_hex"], change_spk_hex)
 
-    # Step 4: Type 0 SimpleSend 250.00000000 mUSD to recipient
-    step4 = _run_json(
-        [
-            str(tx_bin),
-            "build-send",
-            "--property",
-            str(property_id_hint),
-            "--amount",
-            "25000000000",
-            "--to",
-            recip,
-            "--utxo",
-            f"{c3_txid}:{c3_vout}:{c3_sats}:p2wpkh:{wif}",
-            "--change",
-            change_addr,
-            "--rate",
-            str(fee_rate_sat_vb),
-        ],
-        secrets=(wif,),
-    )
+        # Step 4: Type 0 SimpleSend 250.00000000 mUSD to recipient
+        step4 = _run_json(
+            [
+                str(tx_bin),
+                "build-send",
+                "--property",
+                str(property_id_hint),
+                "--amount",
+                "25000000000",
+                "--to",
+                recip,
+                "--utxo",
+                f"{c3_txid}:{c3_vout}:{c3_sats}:p2wpkh:@{sender_wif_path}",
+                "--change",
+                change_addr,
+                "--rate",
+                str(fee_rate_sat_vb),
+            ],
+            secrets=(wif,),
+        )
 
     steps = [
         ("Create Managed Property: Mastercoin USD (mUSD)", step1),
@@ -1254,7 +1283,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     parser.add_argument("--sender-address", help="Optional Signet tb1q... sender address (auto-derived if omitted)")
     parser.add_argument("--recipient", help="Optional Signet recipient address for --broadcast-signet")
-    parser.add_argument("--property-id", type=int, default=3, help="Expected Signet property ID for --broadcast-signet")
+    parser.add_argument(
+        "--property-id",
+        type=int,
+        default=None,
+        help="Expected next Signet property ID (>= 3) for --broadcast-signet (required; #3 is already live)",
+    )
     parser.add_argument("--fee-rate", type=int, default=2, help="Fee rate in sat/vB for --broadcast-signet")
     parser.add_argument(
         "--signet-tx-endpoint",
@@ -1273,6 +1307,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.broadcast_signet:
             if not args.utxo:
                 raise ValueError("--utxo is required with --broadcast-signet")
+            if args.property_id is None or args.property_id < 3:
+                raise ValueError(
+                    "--property-id <next_id> (>= 3) is required with --broadcast-signet (property #3 is already live on Signet)"
+                )
             wif_override: Optional[str] = None
             if args.wif_file:
                 wif_override = Path(args.wif_file).read_text(encoding="utf-8").strip()
