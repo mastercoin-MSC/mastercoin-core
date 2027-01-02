@@ -3,6 +3,36 @@
 **Experimental, Signet only, not audited, no real funds.** Never enter seed
 words or private keys. This page never signs or broadcasts.
 
+## Installation flow (clickable demo)
+
+One local server drives the real `mastercoin-home-demo` CLI so a person can
+create an installation record, issue a warranty, transfer it to a new owner,
+and verify the result on one page ([installation.html](./installation.html)).
+
+```sh
+# Build the CLI binary first (from the repo root):
+cargo build --release --manifest-path rust/Cargo.toml --bin mastercoin-home-demo
+# Start the demo (binds 127.0.0.1 only; state lives outside the repo):
+python3 contrib/mastercoin/tools/home_services_demo_server.py \
+  --bin rust/target/release/mastercoin-home-demo
+# Open http://127.0.0.1:8734/ in a browser.
+```
+
+On Windows use `rust/target/release/mastercoin-home-demo.exe` as `--bin`.
+Options: `--port N` (default 8734), `--data-dir DIR` (default
+`<system temp>/mastercoin-home-demo-data`). Demo keys are generated with
+the CLI `keygen` command inside that data directory and are never sent to
+the browser. Records are labelled **not anchored** until a confirmed Signet
+txid matching the page's DCAN anchor payload is entered and checked against
+`https://signet-api.mastercoin.org/tx/<txid>`; nothing is ever broadcast.
+
+Tests: `python3 contrib/mastercoin/tools/test_home_services_demo_server.py`
+(create → issue warranty → transfer → verify against the real CLI, plus
+unknown-record, out-of-order, bad-origin, path-traversal and tampered-
+attestation negatives). It drives the request handler directly, so it runs
+even where sockets cannot be bound; serving over a live socket is then
+NOT TESTED in that environment.
+
 A user picks a file, gets a salted commitment, an operator anchors that
 commitment in a Signet `OP_RETURN`, and anyone can later verify the file
 against that txid.

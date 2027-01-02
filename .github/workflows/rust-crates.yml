@@ -6,11 +6,17 @@ on:
     paths:
       - 'rust/**'
       - 'contrib/mastercoin/poc-rs/**'
+      - 'contrib/mastercoin/tools/home_services_demo_server.py'
+      - 'contrib/mastercoin/tools/test_home_services_demo_server.py'
+      - 'contrib/mastercoin/tools/doc_vault_anchor.py'
       - '.github/workflows/rust-crates.yml'
   pull_request:
     paths:
       - 'rust/**'
       - 'contrib/mastercoin/poc-rs/**'
+      - 'contrib/mastercoin/tools/home_services_demo_server.py'
+      - 'contrib/mastercoin/tools/test_home_services_demo_server.py'
+      - 'contrib/mastercoin/tools/doc_vault_anchor.py'
       - 'web/mastercoin-wallet/**'
       - '.github/workflows/rust-crates.yml'
   workflow_dispatch:
@@ -40,6 +46,11 @@ jobs:
         run: node --test web/mastercoin-wallet/test/signet_send_test.mjs
       - name: Build release binaries
         run: cargo build --release --locked --manifest-path rust/Cargo.toml
+      - name: Home-services demo server tests (Python, live CLI)
+        shell: bash
+        run: |
+          if [ -f rust/target/release/mastercoin-home-demo.exe ]; then BIN=rust/target/release/mastercoin-home-demo.exe; else BIN=rust/target/release/mastercoin-home-demo; fi
+          HOME_DEMO_BIN="$BIN" python3 contrib/mastercoin/tools/test_home_services_demo_server.py
 
   rust-workspace-macos:
     name: Workspace (macos-latest)
