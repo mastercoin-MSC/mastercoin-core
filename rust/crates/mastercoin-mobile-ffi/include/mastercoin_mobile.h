@@ -63,6 +63,11 @@ char* mastercoin_mobile_mcpm2_scan(const char* params_json);
 char* mastercoin_mobile_mcpm2_verify_tvk(const char* params_json);
 char* mastercoin_mobile_batcher_auto_split_plan(const char* params_json);
 
+char* mastercoin_mobile_swap_supported_pairs(void);
+char* mastercoin_mobile_swap_plan(const char* params_json);
+char* mastercoin_mobile_swap_safety_check(const char* params_json);
+char* mastercoin_mobile_swap_maker_url_check(const char* params_json);
+
 #ifdef __cplusplus
 }
 #endif
