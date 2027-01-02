@@ -46,6 +46,26 @@ jobs:
           MASTERCOIN_REQUIRE_CT_DISASM: "1"
         run: python3 -m unittest discover -s contrib/mastercoin/tools/tests -t . -p 'test_*.py' -v
 
+      - name: Python contrib/mastercoin standalone test suites
+        run: |
+          for test_file in \
+            contrib/mastercoin/3pl-hub-kit/tests/test_3pl_hub_kit.py \
+            contrib/mastercoin/discovery-indexer/test_discovery_indexer.py \
+            contrib/mastercoin/freebay/test_freebay_node.py \
+            contrib/mastercoin/merchant-bridge/test_merchant_bridge.py \
+            contrib/mastercoin/property-mls/tests/test_property_mls.py \
+            contrib/mastercoin/qsb/test_qsb_cloud_gpu.py \
+            contrib/mastercoin/qsb/test_qsb_grinder_and_fleet.py \
+            contrib/mastercoin/qsb/test_qsb_signet_grind.py \
+            contrib/mastercoin/signet-maker/test_signet_maker.py \
+            contrib/mastercoin/tools/test_doc_vault_anchor.py \
+            contrib/mastercoin/tools/test_home_services_demo_server.py \
+            contrib/mastercoin/tools/test_pq_covenant_bench.py \
+            contrib/mastercoin/tools/test_verify_milestones.py; do
+            echo "=== Running ${test_file} ==="
+            python3 -m unittest -v "${test_file}"
+          done
+
       - name: Rust prover/verifier sanity benchmarks
         run: |
           ./contrib/mastercoin/poc-rs/target/release/mastercoin-shielded bench-v2 19
