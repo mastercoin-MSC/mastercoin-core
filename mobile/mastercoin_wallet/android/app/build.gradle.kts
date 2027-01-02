@@ -4,6 +4,19 @@ plugins {
     id("dev.flutter.flutter-gradle-plugin")
 }
 
+// Optional production release signing from the environment. Local dev and CI
+// keep working with the debug key when any value is unset or the keystore is absent.
+val releaseKeystorePath: String? = System.getenv("MASTERCOIN_ANDROID_KEYSTORE")
+val releaseKeystorePassword: String? = System.getenv("MASTERCOIN_ANDROID_KEYSTORE_PASSWORD")
+val releaseKeyAlias: String? = System.getenv("MASTERCOIN_ANDROID_KEY_ALIAS")
+val releaseKeyPassword: String? = System.getenv("MASTERCOIN_ANDROID_KEY_PASSWORD")
+val hasReleaseSigning: Boolean =
+    !releaseKeystorePath.isNullOrBlank() &&
+        !releaseKeystorePassword.isNullOrBlank() &&
+        !releaseKeyAlias.isNullOrBlank() &&
+        !releaseKeyPassword.isNullOrBlank() &&
+        file(releaseKeystorePath).exists()
+
 android {
     namespace = "org.mastercoin.mastercoin_wallet"
     compileSdk = flutter.compileSdkVersion
@@ -29,11 +42,29 @@ android {
         versionName = flutter.versionName
     }
 
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(releaseKeystorePath!!)
+                storePassword = releaseKeystorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = if (hasReleaseSigning) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
+            isMinifyEnabled = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
         }
     }
 }

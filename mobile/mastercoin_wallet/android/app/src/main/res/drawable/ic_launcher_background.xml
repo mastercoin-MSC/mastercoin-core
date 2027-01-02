@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Mastercoin Sapphire Blue gradient: #016FA2 (primaryBlue) to #084987 (deepBlue). -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <gradient
+        android:type="linear"
+        android:angle="270"
+        android:startColor="#016FA2"
+        android:centerColor="#055F9C"
+        android:endColor="#084987" />
+</shape>

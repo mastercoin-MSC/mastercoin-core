@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="send"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_send_short_label"
+        android:shortcutLongLabel="@string/shortcut_send_long_label"
+        android:shortcutDisabledMessage="@string/shortcut_send_disabled_message">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:data="mastercoin://action/send"
+            android:targetPackage="org.mastercoin.mastercoin_wallet"
+            android:targetClass="org.mastercoin.mastercoin_wallet.MainActivity" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="receive_shielded"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_receive_short_label"
+        android:shortcutLongLabel="@string/shortcut_receive_long_label"
+        android:shortcutDisabledMessage="@string/shortcut_receive_disabled_message">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:data="mastercoin://action/receive"
+            android:targetPackage="org.mastercoin.mastercoin_wallet"
+            android:targetClass="org.mastercoin.mastercoin_wallet.MainActivity" />
+    </shortcut>
+</shortcuts>
