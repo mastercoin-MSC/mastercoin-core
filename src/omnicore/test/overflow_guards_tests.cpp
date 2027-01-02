@@ -26,8 +26,9 @@
 
 #include <omnicore/activation.h>
 #include <omnicore/createpayload.h>
-#include <omnicore/dex.h>
 #include <omnicore/dbspinfo.h>
+#include <omnicore/dbtxlist.h>
+#include <omnicore/dex.h>
 #include <omnicore/omnicore.h>
 #include <omnicore/rules.h>
 #include <omnicore/sp.h>
@@ -186,21 +187,17 @@ BOOST_AUTO_TEST_CASE(tradeoffer_oversized_amounts_valid_before_activation)
     BOOST_REQUIRE(update_tally_map(sender, OMNI_PROPERTY_MSC, 1000, BALANCE));
     BOOST_REQUIRE(!IsFeatureActivated(FEATURE_AMOUNTBOUNDS, TEST_BLOCK));
 
-    // A DEx sell offer with amount_desired above INT64_MAX is valid
-    // today, and the amount wraps negative into the stored offer:
+    // A DEx sell offer with amount_desired above INT64_MAX wraps negative
+    // into int64_t and is now rejected unconditionally in DEx_offerCreate
+    // (amountDesired <= 0) to prevent ConvertTo256 assert(number >= 0) DoS
+    // on payment (Attack Card #7). Mainnet history replay is required before
+    // merging this change.
     std::vector<unsigned char> payload = CreatePayload_DExSell(
         OMNI_PROPERTY_MSC, 100, OVER_MAX_AMOUNT, 10, 1, CMPTransaction::NEW);
     CMPTransaction tx = MakeTx(sender, payload, TEST_BLOCK);
-    BOOST_CHECK_EQUAL(tx.interpretPacket(), 0);
-
-    BOOST_CHECK(DEx_offerExists(sender, OMNI_PROPERTY_MSC));
-    CMPOffer* offer = DEx_getOffer(sender, OMNI_PROPERTY_MSC);
-    BOOST_REQUIRE(offer != nullptr);
-    BOOST_CHECK_EQUAL(offer->getBTCDesiredOriginal(), static_cast<int64_t>(OVER_MAX_AMOUNT));
-    BOOST_CHECK(offer->getBTCDesiredOriginal() < 0);
-    BOOST_CHECK_EQUAL(offer->getMinFee(), 1);
-
-    BOOST_CHECK_EQUAL(DEx_offerDestroy(sender, OMNI_PROPERTY_MSC), 0);
+    BOOST_CHECK_EQUAL(tx.interpretPacket(), (DEX_ERROR_SELLOFFER - 101));
+    BOOST_CHECK(!DEx_offerExists(sender, OMNI_PROPERTY_MSC));
+    BOOST_CHECK_EQUAL(GetTokenBalance(sender, OMNI_PROPERTY_MSC, BALANCE), 1000);
 }
 
 BOOST_AUTO_TEST_CASE(tradeoffer_oversized_amounts_rejected_after_activation)
@@ -249,16 +246,14 @@ BOOST_AUTO_TEST_CASE(tradeoffer_v0_oversized_amounts)
     BOOST_REQUIRE(update_tally_map(sender, OMNI_PROPERTY_MSC, 1000, BALANCE));
 
     // Before activation, a V0 offer creation with an oversized
-    // amount_desired is valid, and wraps like the V1 path:
+    // amount_desired wraps negative and is rejected in DEx_offerCreate:
     {
         std::vector<unsigned char> payload = CreatePayload_DExSellV0(
             OMNI_PROPERTY_MSC, 100, OVER_MAX_AMOUNT, 10, 1);
         CMPTransaction tx = MakeTx(sender, payload, TEST_BLOCK);
-        BOOST_CHECK_EQUAL(tx.interpretPacket(), 0);
-        CMPOffer* offer = DEx_getOffer(sender, OMNI_PROPERTY_MSC);
-        BOOST_REQUIRE(offer != nullptr);
-        BOOST_CHECK(offer->getBTCDesiredOriginal() < 0);
-        BOOST_CHECK_EQUAL(DEx_offerDestroy(sender, OMNI_PROPERTY_MSC), 0);
+        BOOST_CHECK_EQUAL(tx.interpretPacket(), (DEX_ERROR_SELLOFFER - 101));
+        BOOST_CHECK(!DEx_offerExists(sender, OMNI_PROPERTY_MSC));
+        BOOST_CHECK_EQUAL(GetTokenBalance(sender, OMNI_PROPERTY_MSC, BALANCE), 1000);
     }
 
     // After activation, the same V0 offer creation is rejected:
@@ -420,6 +415,55 @@ BOOST_AUTO_TEST_CASE(sendtomany_multi_entry_exact_max_valid)
     BOOST_CHECK_EQUAL(GetTokenBalance(sender, OMNI_PROPERTY_MSC, BALANCE), 0);
     BOOST_CHECK_EQUAL(GetTokenBalance(receiverA, OMNI_PROPERTY_MSC, BALANCE), static_cast<int64_t>(MAX_AMOUNT - 1));
     BOOST_CHECK_EQUAL(GetTokenBalance(receiverB, OMNI_PROPERTY_MSC, BALANCE), 1);
+}
+
+BOOST_AUTO_TEST_CASE(dex_payment_negative_desired_and_overpayment_bounds)
+{
+    const std::string seller = "1DExPayBoundsSeller11111111111111";
+    const std::string buyer = "1DExPayBoundsBuyer111111111111111";
+    const std::string key = STR_ACCEPT_ADDR_PROP_ADDR_COMBO(seller, buyer, OMNI_PROPERTY_MSC);
+    BOOST_REQUIRE(IsFeatureActivated(FEATURE_DEXMATH, TEST_BLOCK));
+
+    // Negative BTC_desired_original (e.g., from a pre-fix offer/snapshot) must
+    // return DEX_ERROR_PAYMENT -2 instead of aborting in ConvertTo256:
+    for (int64_t badDesired : {int64_t{0}, int64_t{-1}, std::numeric_limits<int64_t>::min()}) {
+        my_accepts.erase(key);
+        CMPAccept badAccept(100000000, TEST_BLOCK, 10, OMNI_PROPERTY_MSC, 100000000, badDesired, uint256());
+        my_accepts.insert(std::make_pair(key, badAccept));
+        BOOST_CHECK_EQUAL(DEx_payment(uint256(), 0, seller, buyer, 1000, TEST_BLOCK), (DEX_ERROR_PAYMENT - 2));
+        my_accepts.erase(key);
+    }
+
+    // Overpaying 1000 BTC for 1 MSC priced at 1 sat must clamp cleanly to the
+    // accept's remaining amount instead of aborting in ConvertTo64:
+    struct ScopedTxList {
+        bool created = false;
+        ScopedTxList()
+        {
+            if (pDbTransactionList == nullptr) {
+                pDbTransactionList = new CMPTxList(gArgs.GetDataDirNet() / "MP_txlist_dex_bounds", true);
+                created = true;
+            }
+        }
+        ~ScopedTxList()
+        {
+            if (created) {
+                delete pDbTransactionList;
+                pDbTransactionList = nullptr;
+            }
+        }
+    } scopedTxList;
+
+    BOOST_REQUIRE(update_tally_map(seller, OMNI_PROPERTY_MSC, 100000000, ACCEPT_RESERVE));
+    CMPAccept accept(100000000, TEST_BLOCK, 10, OMNI_PROPERTY_MSC, 100000000, 1, uint256());
+    my_accepts.insert(std::make_pair(key, accept));
+
+    uint64_t nAmended = 0;
+    BOOST_CHECK_EQUAL(DEx_payment(uint256(), 0, seller, buyer, 100000000000LL, TEST_BLOCK, &nAmended), 0);
+    BOOST_CHECK_EQUAL(nAmended, 100000000ULL);
+    BOOST_CHECK_EQUAL(GetTokenBalance(seller, OMNI_PROPERTY_MSC, ACCEPT_RESERVE), 0);
+    BOOST_CHECK_EQUAL(GetTokenBalance(buyer, OMNI_PROPERTY_MSC, BALANCE), 100000000);
+    BOOST_CHECK(!DEx_acceptExists(seller, OMNI_PROPERTY_MSC, buyer));
 }
 
 BOOST_AUTO_TEST_SUITE_END()
