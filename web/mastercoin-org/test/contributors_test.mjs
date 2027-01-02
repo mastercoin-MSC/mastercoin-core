@@ -252,6 +252,7 @@ test("security, PGP keys, docs hub, fonts, OG cards, 404, status, and sitemap ar
     "integrate.html",
     "contributors.html",
     "contributors/awards/2027-001-alexis/index.html",
+    "contributors/awards/2027-002-alexis/index.html",
     "updates/index.html",
     "updates/001-entering-2027.html",
     "updates/002-phases-0-2-complete.html",
@@ -348,6 +349,185 @@ test("recorded award links to the Mastercoin Record viewer and confirmed Bitcoin
   assert.match(awards, /anchored in Bitcoin block 982,651/);
   const viewerJs = fs.readFileSync(path.join(PUBLIC_DIR, "contributors/awards/award-viewer.js"), "utf8");
   assert.doesNotMatch(viewerJs, /\.innerHTML\s*=|https?:\/\//);
+});
+
+test("chained award 2027-002-alexis links to 2027-001 via exact SHA-256 and passes strict CSP and viewer checks", async () => {
+  const { createHash, webcrypto } = await import("node:crypto");
+  const vm = await import("node:vm");
+
+  const awards = section("recorded-awards");
+  const dir1 = "contributors/awards/2027-001-alexis/";
+  const dir2 = "contributors/awards/2027-002-alexis/";
+
+  const raw1 = fs.readFileSync(path.join(PUBLIC_DIR, dir1, "alexis-award-record.json"));
+  const raw2 = fs.readFileSync(path.join(PUBLIC_DIR, dir2, "alexis-award-record.json"));
+  const sha1 = createHash("sha256").update(raw1).digest("hex");
+  const sha2 = createHash("sha256").update(raw2).digest("hex");
+
+  const rec2 = JSON.parse(raw2.toString("utf8"));
+  assert.equal(rec2.schema, "mastercoin.records/recognition/v1");
+  assert.equal(rec2.record_type, "contributor-recognition");
+  assert.equal(rec2.state, "recorded");
+  assert.equal(rec2.issued, "2027-01-02");
+  assert.equal(rec2.signature, null);
+  assert.equal(rec2.prev, sha1, "2027-002 prev must equal sha256(2027-001) bit-for-bit");
+  assert.equal(rec2.recipient.github, "hypothesis-next");
+  assert.equal(rec2.award, null);
+  assert.equal(rec2.delivery, null);
+  assert.ok(!raw2.toString("utf8").endsWith("\n"), "canonical JSON must have no trailing newline");
+
+  const sortRec = (val) => {
+    if (Array.isArray(val)) return val.map(sortRec);
+    if (val && typeof val === "object") {
+      return Object.fromEntries(Object.keys(val).sort().map((k) => [k, sortRec(val[k])]));
+    }
+    return val;
+  };
+  assert.equal(
+    raw2.toString("utf8"),
+    JSON.stringify(sortRec(rec2)),
+    "2027-002 JSON must be exact canonical sorted-keys compact JSON"
+  );
+
+  // Check contributors.html placard, 2027-002 index.html, ux.js, and sitemap.xml
+  assert.match(awards, /id="award-2027-002-alexis"/);
+  assert.match(awards, /id="award-2027-001-alexis"/);
+  assert.ok(awards.includes('href="' + dir2 + '"'), "contributors.html missing 2027-002 viewer link");
+  assert.ok(awards.includes('href="' + dir2 + 'alexis-award-record.json"'), "contributors.html missing 2027-002 JSON link");
+  assert.ok(awards.includes(sha2), "contributors.html missing exact 2027-002 SHA-256");
+
+  const html2 = fs.readFileSync(path.join(PUBLIC_DIR, dir2, "index.html"), "utf8");
+  assert.match(html2, /http-equiv="Content-Security-Policy"/i);
+  assert.doesNotMatch(html2, /unsafe-inline|<style\b|\sstyle\s*=|\son[a-z]+\s*=/i);
+  assert.ok(html2.includes('data-record="alexis-award-record.json"'));
+  assert.ok(html2.includes('data-prev-record="../2027-001-alexis/alexis-award-record.json"'));
+  assert.ok(html2.includes('data-ots=""'));
+  assert.ok(html2.includes('data-expected-sha="' + sha2 + '"'), "2027-002 index.html data-expected-sha mismatch");
+  assert.ok(html2.includes('id="verify-sha-val">' + sha2 + "<"), "2027-002 index.html #verify-sha-val mismatch");
+  assert.ok(html2.includes('id="verify-prev-val">' + sha1 + "<"), "2027-002 index.html #verify-prev-val mismatch");
+  assert.ok(html2.includes('id="verify-prev-status"'));
+  assert.ok(html2.includes('id="verify-prev-detail"'));
+
+  const uxJs = fs.readFileSync(path.join(PUBLIC_DIR, "ux.js"), "utf8");
+  assert.ok(uxJs.includes("Recognition 2027-002 — Alexis"), "ux.js missing Recognition 2027-002 Cmd+K entry");
+  assert.ok(uxJs.includes("/contributors/awards/2027-002-alexis/"), "ux.js missing 2027-002 href");
+  assert.doesNotMatch(uxJs, /\.innerHTML\s*=/);
+
+  const viewerJs = fs.readFileSync(path.join(PUBLIC_DIR, "contributors/awards/award-viewer.js"), "utf8");
+  assert.doesNotMatch(viewerJs, /\.innerHTML\s*=|https?:\/\//);
+
+  // Behavioral verification of award-viewer.js in an isolated VM with real Web Crypto
+  async function runViewerScenario({ attrs, files }) {
+    const nodes = new Map();
+    const makeNode = (id, nodeAttrs = {}) => ({
+      id,
+      textContent: "",
+      className: "",
+      getAttribute: (k) => (k in nodeAttrs ? nodeAttrs[k] : null),
+      addEventListener: () => {},
+    });
+    nodes.set("verify-panel", makeNode("verify-panel", attrs));
+    for (const id of [
+      "verify-sha-status",
+      "verify-sha-val",
+      "verify-prev-status",
+      "verify-prev-val",
+      "verify-prev-detail",
+      "verify-ots-status",
+      "verify-ots-detail",
+      "verify-merkle-root",
+      "raw-json-pre",
+      "btn-verify-record",
+    ]) {
+      nodes.set(id, makeNode(id));
+    }
+
+    const sandbox = {
+      window: { crypto: webcrypto, TextDecoder },
+      document: {
+        readyState: "complete",
+        getElementById: (id) => nodes.get(id) || null,
+        addEventListener: () => {},
+      },
+      fetch: async (url) => {
+        if (!(url in files)) return { ok: false, status: 404, arrayBuffer: async () => new ArrayBuffer(0) };
+        const buf = files[url];
+        return {
+          ok: true,
+          status: 200,
+          arrayBuffer: async () => buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength),
+        };
+      },
+      Uint8Array,
+      TextDecoder,
+      Number,
+      Math,
+      Error,
+      String,
+      JSON,
+    };
+    vm.runInNewContext(viewerJs, sandbox);
+    for (let i = 0; i < 40; i++) await new Promise((r) => setTimeout(r, 5));
+    return nodes;
+  }
+
+  // (a) Valid 2027-002 chained record with pending OTS stamp
+  const okChain = await runViewerScenario({
+    attrs: {
+      "data-record": "alexis-award-record.json",
+      "data-prev-record": "../2027-001-alexis/alexis-award-record.json",
+      "data-ots": "",
+      "data-expected-sha": sha2,
+    },
+    files: {
+      "alexis-award-record.json": raw2,
+      "../2027-001-alexis/alexis-award-record.json": raw1,
+    },
+  });
+  assert.equal(okChain.get("verify-sha-status").textContent, "✓ Verified match");
+  assert.equal(okChain.get("verify-sha-val").textContent, sha2);
+  assert.equal(okChain.get("verify-prev-status").textContent, "✓ Chain link verified");
+  assert.equal(okChain.get("verify-prev-val").textContent, sha1);
+  assert.equal(okChain.get("verify-ots-status").textContent, "Pending OTS stamp");
+  assert.match(okChain.get("verify-ots-status").className, /verify-pill-pending/);
+
+  // (b) Tampered previous record must fail chain verification cleanly
+  const badChain = await runViewerScenario({
+    attrs: {
+      "data-record": "alexis-award-record.json",
+      "data-prev-record": "../2027-001-alexis/alexis-award-record.json",
+      "data-ots": "",
+      "data-expected-sha": sha2,
+    },
+    files: {
+      "alexis-award-record.json": raw2,
+      "../2027-001-alexis/alexis-award-record.json": Buffer.from('{"tampered":true}', "utf8"),
+    },
+  });
+  assert.equal(badChain.get("verify-prev-status").textContent, "✕ Prev hash mismatch");
+  assert.match(badChain.get("verify-prev-status").className, /verify-pill-err/);
+
+  // (c) 2027-001 genesis record + confirmed Bitcoin #982,651 OTS remains 100% intact
+  const ots1 = fs.readFileSync(path.join(PUBLIC_DIR, dir1, "alexis-award-record.json.ots"));
+  const okGenesis = await runViewerScenario({
+    attrs: {
+      "data-record": "alexis-award-record.json",
+      "data-ots": "alexis-award-record.json.ots",
+      "data-expected-sha": sha1,
+      "data-expected-height": "982651",
+      "data-expected-merkle": "95e24ef4ff2889bff016d2159ea58c6437e92ca96a910a16f3791ce3395efecb",
+    },
+    files: {
+      "alexis-award-record.json": raw1,
+      "alexis-award-record.json.ots": ots1,
+    },
+  });
+  assert.equal(okGenesis.get("verify-sha-status").textContent, "✓ Verified match");
+  assert.equal(okGenesis.get("verify-ots-status").textContent, "✓ Confirmed in BTC #982,651");
+  assert.equal(
+    okGenesis.get("verify-merkle-root").textContent,
+    "95e24ef4ff2889bff016d2159ea58c6437e92ca96a910a16f3791ce3395efecb"
+  );
 });
 
 test("wow-upgrade assets, telemetry, local SHA verifier, same-tab doors, and drift baseline are wired", () => {

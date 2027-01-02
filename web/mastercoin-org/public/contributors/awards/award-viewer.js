@@ -1,6 +1,6 @@
 /* Client-side Mastercoin Record & OpenTimestamps v1 verifier.
  * Strict CSP safe: zero inline styles, zero innerHTML, zero external requests.
- * Fetches only the local canonical JSON record and detached .ots proof on 'self'.
+ * Fetches only the local canonical JSON record, optional prev record, and detached .ots proof on 'self'.
  */
 (function () {
   "use strict";
@@ -169,23 +169,31 @@
   async function runVerification() {
     var panel = document.getElementById("verify-panel");
     if (!panel) return;
-    var recordUrl = panel.getAttribute("data-record");
-    var otsUrl = panel.getAttribute("data-ots");
+    var recordUrl = (panel.getAttribute("data-record") || "").trim();
+    var prevRecordUrl = (panel.getAttribute("data-prev-record") || "").trim();
+    var otsUrl = (panel.getAttribute("data-ots") || "").trim();
     var expectedSha = (panel.getAttribute("data-expected-sha") || "").toLowerCase();
     var expectedHeight = Number(panel.getAttribute("data-expected-height") || "0");
     var expectedMerkle = (panel.getAttribute("data-expected-merkle") || "").toLowerCase();
 
     if (!window.crypto || !window.crypto.subtle) {
       setPill("verify-sha-status", false, "Web Crypto unavailable");
-      setPill("verify-ots-status", false, "Web Crypto unavailable");
+      if (prevRecordUrl) setPill("verify-prev-status", false, "Web Crypto unavailable");
+      setPill("verify-ots-status", otsUrl ? false : null, otsUrl ? "Web Crypto unavailable" : "Pending OTS stamp");
       return;
     }
 
     setPill("verify-sha-status", null, "Hashing locally…");
-    setPill("verify-ots-status", null, "Walking OTS tree…");
+    if (prevRecordUrl) setPill("verify-prev-status", null, "Verifying chain link…");
+    if (otsUrl) {
+      setPill("verify-ots-status", null, "Walking OTS tree…");
+    } else {
+      setPill("verify-ots-status", null, "Pending OTS stamp");
+    }
 
     var recBuf;
     var computedSha;
+    var parsedRecord = null;
     try {
       var recResp = await fetch(recordUrl, { cache: "no-store" });
       if (!recResp.ok) throw new Error("HTTP " + recResp.status);
@@ -197,19 +205,62 @@
       } else {
         setPill("verify-sha-status", false, "✕ SHA-256 mismatch");
       }
+      var recText = decodeUtf8(recBuf);
+      try {
+        parsedRecord = JSON.parse(recText);
+      } catch (e) {
+        parsedRecord = null;
+      }
       var rawPre = document.getElementById("raw-json-pre");
       if (rawPre) {
-        try {
-          var parsed = JSON.parse(decodeUtf8(recBuf));
-          rawPre.textContent = JSON.stringify(parsed, null, 2);
-        } catch (e) {
-          rawPre.textContent = decodeUtf8(recBuf);
-        }
+        rawPre.textContent = parsedRecord ? JSON.stringify(parsedRecord, null, 2) : recText;
       }
     } catch (err) {
       setPill("verify-sha-status", false, "✕ Load error");
       setText("verify-sha-val", String(err.message || err));
-      setPill("verify-ots-status", false, "Skipped");
+      if (prevRecordUrl) setPill("verify-prev-status", false, "Skipped");
+      if (otsUrl) setPill("verify-ots-status", false, "Skipped");
+      return;
+    }
+
+    if (prevRecordUrl) {
+      try {
+        var claimedPrev = parsedRecord && typeof parsedRecord.prev === "string"
+          ? parsedRecord.prev.trim().toLowerCase()
+          : "";
+        if (!/^[0-9a-f]{64}$/.test(claimedPrev)) {
+          setPill("verify-prev-status", false, "✕ Prev hash mismatch");
+          setText("verify-prev-val", claimedPrev || "null");
+          setText("verify-prev-detail", "Current record does not carry a valid 64-hex SHA-256 prev hash.");
+        } else {
+          var prevResp = await fetch(prevRecordUrl, { cache: "no-store" });
+          if (!prevResp.ok) throw new Error("HTTP " + prevResp.status);
+          var prevBuf = new Uint8Array(await prevResp.arrayBuffer());
+          var prevSha = toHex(await sha256Bytes(prevBuf));
+          setText("verify-prev-val", prevSha);
+          if (prevSha === claimedPrev) {
+            setPill("verify-prev-status", true, "✓ Chain link verified");
+            setText(
+              "verify-prev-detail",
+              "Fetched previous record (" + prevBuf.length.toLocaleString("en-US") +
+              " bytes) and computed SHA-256 locally. Exact match with this record's prev field."
+            );
+          } else {
+            setPill("verify-prev-status", false, "✕ Prev hash mismatch");
+            setText(
+              "verify-prev-detail",
+              "Computed SHA-256 of previous record (" + prevSha + ") does not match this record's prev (" + claimedPrev + ")."
+            );
+          }
+        }
+      } catch (err) {
+        setPill("verify-prev-status", false, "✕ Chain load error");
+        setText("verify-prev-detail", String(err.message || err));
+      }
+    }
+
+    if (!otsUrl) {
+      setPill("verify-ots-status", null, "Pending OTS stamp");
       return;
     }
 
