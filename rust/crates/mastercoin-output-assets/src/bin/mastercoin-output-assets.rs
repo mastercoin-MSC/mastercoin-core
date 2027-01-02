@@ -52,7 +52,7 @@ Subcommands:
   build-mint        --rpc-url <host:port> [--rpc-cookie-file <p> | --rpc-user <u> --rpc-pass <p>]
                     --state <claims.wal> --lock-outpoint <txid:vout>
                     --property-id <u32> --amount-atomic <u64> --owner-address <bcrt1q...>
-                    --funding-utxo <txid:vout:sats> --change-address <addr>
+                    --funding-utxo <owner_txid:vout:sats> --change-address <addr>
                     [--carrier-sats <u64>] [--fee-sats <u64>]
                     [--min-confirmations <u32>] [--max-scan-blocks <u32>]
 
@@ -428,6 +428,7 @@ fn run(args: &[String]) -> Result<(), String> {
             println!("lock_address={}", prep.descriptor.lock_address.encode());
             println!("lock_block_height={}", prep.lock_block_height);
             println!("lock_block_hash={}", hex::encode(&prep.lock_block_hash));
+            println!("auth_block_height={}", prep.auth_block_height);
             println!("carrier_sats={carrier_sats}");
             println!("commitment={}", hex::encode(&prep.commitment));
             println!("unsigned_tx_hex={}", hex::encode(&prep.unsigned_tx.serialize()));

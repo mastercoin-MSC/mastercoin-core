@@ -13,6 +13,8 @@
 //!   `merkle_root_checked` against CVE-2012-2459) for merkle-verified block
 //!   reads without requiring `-txindex`.
 
+use std::collections::BTreeMap;
+
 use mastercoin_shielded::exit_l1::{
     display_hex, parse_block, ConfirmedChainView, RpcChainView,
 };
@@ -26,11 +28,17 @@ use crate::claim_store::MintClaimStore;
 use crate::json::{parse_btc_number_to_sats, parse_omni_amount_atomic, unwrap_rpc_result, JsonValue};
 use crate::{
     build_unsigned_mint_tx, build_unsigned_transfer_tx, derive_lock_descriptor,
-    extract_p2wpkh_hash, is_valid_mint_for_lock, parse_hash32_hex, tx_display_txid_bytes,
-    validate_lock_tx, validate_mint_tx, validate_transfer_tx, AssetNetwork, AssetProof,
-    LockDescriptor, OutputAssetError, ProofStep, StepType, DEFAULT_LOCK_CONFIRMATIONS,
+    extract_p2wpkh_hash, parse_hash32_hex, tx_display_txid_bytes, validate_lock_tx,
+    validate_mint_tx, validate_transfer_tx, AssetNetwork, AssetProof, LockDescriptor,
+    OutputAssetError, ProofStep, StepType, ValidatedMint, DEFAULT_LOCK_CONFIRMATIONS,
     DEFAULT_MAX_MINT_SCAN_BLOCKS, HARD_MAX_MINT_SCAN_BLOCKS, PROOF_VERSION,
 };
+
+/// Maximum Stage-B active-chain authorization-prevout block lookups permitted
+/// during one duplicate-mint scan (fail-closed DoS bound).
+pub const MAX_MINT_AUTH_LOOKUPS: u32 = 64;
+/// Bitcoin consensus coinbase maturity depth (blocks).
+pub const COINBASE_MATURITY_BLOCKS: u32 = 100;
 
 /// Verification policy bounds.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -104,6 +112,8 @@ pub struct LiveUtxo {
     pub value_sats: u64,
     pub script_pubkey: Vec<u8>,
     pub coinbase: bool,
+    pub confirmations: u64,
+    pub bestblock: [u8; 32],
 }
 
 /// Read-only chain and Omni state interface implemented by [`NodeRpcBackend`]
@@ -479,6 +489,16 @@ impl ChainBackend for NodeRpcBackend {
             .get("coinbase")
             .and_then(|v| v.as_bool())
             .ok_or_else(|| OutputAssetError::Rpc("gettxout missing coinbase flag".to_string()))?;
+        let confirmations = obj
+            .get("confirmations")
+            .ok_or_else(|| OutputAssetError::Rpc("gettxout missing confirmations".to_string()))?
+            .as_u64()
+            .map_err(OutputAssetError::Rpc)?;
+        let bestblock_hex = obj
+            .get("bestblock")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| OutputAssetError::Rpc("gettxout missing bestblock".to_string()))?;
+        let bestblock = parse_hash32_hex(bestblock_hex)?;
         let val_tok = obj
             .get("value")
             .and_then(|v| v.as_number_token())
@@ -496,6 +516,8 @@ impl ChainBackend for NodeRpcBackend {
             value_sats,
             script_pubkey,
             coinbase,
+            confirmations,
+            bestblock,
         }))
     }
 }
@@ -734,7 +756,19 @@ pub fn verify_proof(
         ));
     }
 
+    let mut block_cache: BTreeMap<u32, ActiveBlock> = BTreeMap::new();
+    block_cache.insert(lock_block.height, lock_block.clone());
+    block_cache.insert(mint_block.height, mint_block.clone());
+
     let vmint = validate_mint_tx(raw_mint_tx, &descriptor, proof.lock_outpoint, proof.amount)?;
+    verify_mint_auth_prevout_on_chain(
+        backend,
+        start_tip_height,
+        &vmint,
+        mint_pos,
+        &descriptor,
+        &mut block_cache,
+    )?;
     if vmint.carrier_outpoint != mint_step.carrier_outpoint
         || vmint.carrier_value_sats != mint_step.carrier_value_sats
         || vmint.carrier_script_pubkey != mint_step.carrier_script_pubkey
@@ -746,15 +780,10 @@ pub fn verify_proof(
     }
 
     // Stateless duplicate-mint scan from lock_block through mint_block:
-    // the canonical mint is the FIRST valid mint on the active chain.
+    // the canonical mint is the FIRST valid, owner-authorized mint on the active chain.
+    let mut auth_lookups: u32 = 0;
     for h in proof.lock_block_height..=mint_step.block_height {
-        let blk = if h == lock_block.height {
-            lock_block.clone()
-        } else if h == mint_block.height {
-            mint_block.clone()
-        } else {
-            backend.active_block_at_height(h, start_tip_height)?
-        };
+        let blk = fetch_cached_active_block(backend, h, start_tip_height, &mut block_cache)?;
         for (idx, candidate_tx) in blk.txs.iter().enumerate() {
             if idx == 0 {
                 continue;
@@ -766,8 +795,17 @@ pub fn verify_proof(
             if pos >= mint_pos {
                 break;
             }
-            if is_valid_mint_for_lock(candidate_tx, &descriptor, proof.lock_outpoint, proof.amount)
-            {
+            if is_valid_mint_for_lock_on_chain(
+                backend,
+                start_tip_height,
+                candidate_tx,
+                pos,
+                &descriptor,
+                proof.lock_outpoint,
+                proof.amount,
+                &mut block_cache,
+                &mut auth_lookups,
+            )? {
                 return Err(OutputAssetError::DuplicateLockClaim {
                     earlier_txid: candidate_tx.txid_hex(),
                     earlier_height: h,
@@ -896,20 +934,167 @@ pub fn verify_proof(
     })
 }
 
+fn fetch_cached_active_block(
+    backend: &dyn ChainBackend,
+    height: u32,
+    pinned_tip_height: u32,
+    cache: &mut BTreeMap<u32, ActiveBlock>,
+) -> Result<ActiveBlock, OutputAssetError> {
+    if let Some(blk) = cache.get(&height) {
+        return Ok(blk.clone());
+    }
+    let blk = backend.active_block_at_height(height, pinned_tip_height)?;
+    cache.insert(height, blk.clone());
+    Ok(blk)
+}
+
+/// Independently verify from merkle-checked active-chain block data that a
+/// mint transaction's authorizing `input 0` (`vmint.auth_outpoint`) exists in
+/// the active block at `vmint.auth_block_height`, precedes `mint_pos` in strict
+/// chain order (respecting 100-block coinbase maturity if coinbase), pays
+/// `descriptor.initial_owner_script_pubkey`, and has exact value
+/// `vmint.auth_value_sats`.
+fn verify_mint_auth_prevout_on_chain(
+    backend: &dyn ChainBackend,
+    pinned_tip_height: u32,
+    vmint: &ValidatedMint,
+    mint_pos: (u32, usize),
+    descriptor: &LockDescriptor,
+    block_cache: &mut BTreeMap<u32, ActiveBlock>,
+) -> Result<(), OutputAssetError> {
+    let (mint_height, _) = mint_pos;
+    if vmint.auth_block_height == 0
+        || vmint.auth_block_height > mint_height
+        || vmint.auth_block_height > pinned_tip_height
+    {
+        return Err(OutputAssetError::InvalidMintAuthorization(format!(
+            "mint auth_block_height {} out of valid active-chain range 1..={mint_height}",
+            vmint.auth_block_height
+        )));
+    }
+    let auth_block = match fetch_cached_active_block(
+        backend,
+        vmint.auth_block_height,
+        pinned_tip_height,
+        block_cache,
+    ) {
+        Ok(b) => b,
+        Err(OutputAssetError::Rpc(msg)) => return Err(OutputAssetError::Rpc(msg)),
+        Err(other) => {
+            return Err(OutputAssetError::InvalidMintAuthorization(format!(
+                "mint authorization block {} unavailable on active chain: {other}",
+                vmint.auth_block_height
+            )));
+        }
+    };
+
+    let Some((prev_idx, prev_tx)) = auth_block
+        .txs
+        .iter()
+        .enumerate()
+        .find(|(_, tx)| tx_display_txid_bytes(tx) == vmint.auth_outpoint.txid)
+    else {
+        return Err(OutputAssetError::InvalidMintAuthorization(format!(
+            "mint authorization input {} not found in active block at height {}",
+            vmint.auth_outpoint.to_canonical_string(),
+            vmint.auth_block_height
+        )));
+    };
+
+    let auth_pos = (vmint.auth_block_height, prev_idx);
+    if auth_pos >= mint_pos {
+        return Err(OutputAssetError::InvalidMintAuthorization(format!(
+            "mint authorization input at {auth_pos:?} does not strictly precede mint at {mint_pos:?}"
+        )));
+    }
+    if prev_idx == 0
+        && mint_height.saturating_sub(vmint.auth_block_height) < COINBASE_MATURITY_BLOCKS
+    {
+        return Err(OutputAssetError::InvalidMintAuthorization(format!(
+            "immature coinbase output at height {} cannot authorize mint at height {mint_height}",
+            vmint.auth_block_height
+        )));
+    }
+
+    let Some(prev_out) = prev_tx.outputs.get(vmint.auth_outpoint.vout as usize) else {
+        return Err(OutputAssetError::InvalidMintAuthorization(format!(
+            "mint authorization vout {} out of bounds (len {})",
+            vmint.auth_outpoint.vout,
+            prev_tx.outputs.len()
+        )));
+    };
+    if prev_out.script_pubkey != descriptor.initial_owner_script_pubkey {
+        return Err(OutputAssetError::InvalidMintAuthorization(
+            "mint authorization input prevout scriptPubKey does not match initial owner"
+                .to_string(),
+        ));
+    }
+    if prev_out.value != vmint.auth_value_sats {
+        return Err(OutputAssetError::InvalidMintAuthorization(format!(
+            "mint authorization input prevout value {} sat != committed {} sat",
+            prev_out.value, vmint.auth_value_sats
+        )));
+    }
+    Ok(())
+}
+
+/// Active-chain duplicate-mint scan predicate using the exact same two-stage
+/// owner-authorized mint rule as direct verification (`validate_mint_tx` +
+/// `verify_mint_auth_prevout_on_chain`). Fails closed on any RPC error or if
+/// Stage-B lookups exceed [`MAX_MINT_AUTH_LOOKUPS`].
+#[allow(clippy::too_many_arguments)]
+fn is_valid_mint_for_lock_on_chain(
+    backend: &dyn ChainBackend,
+    pinned_tip_height: u32,
+    tx: &Transaction,
+    mint_pos: (u32, usize),
+    descriptor: &LockDescriptor,
+    lock_outpoint: CanonicalOutpoint,
+    amount: u64,
+    block_cache: &mut BTreeMap<u32, ActiveBlock>,
+    auth_lookups: &mut u32,
+) -> Result<bool, OutputAssetError> {
+    let vmint = match validate_mint_tx(tx, descriptor, lock_outpoint, amount) {
+        Ok(v) => v,
+        Err(_) => return Ok(false),
+    };
+    *auth_lookups = auth_lookups.saturating_add(1);
+    if *auth_lookups > MAX_MINT_AUTH_LOOKUPS {
+        return Err(OutputAssetError::MintScanBoundExceeded {
+            span_blocks: *auth_lookups,
+            max_blocks: MAX_MINT_AUTH_LOOKUPS,
+        });
+    }
+    match verify_mint_auth_prevout_on_chain(
+        backend,
+        pinned_tip_height,
+        &vmint,
+        mint_pos,
+        descriptor,
+        block_cache,
+    ) {
+        Ok(()) => Ok(true),
+        Err(OutputAssetError::Rpc(msg)) => Err(OutputAssetError::Rpc(msg)),
+        Err(_) => Ok(false),
+    }
+}
+
 /// Prepared unsigned mint transaction returned by [`prepare_mint`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreparedMint {
     pub descriptor: LockDescriptor,
     pub lock_block_height: u32,
     pub lock_block_hash: [u8; 32],
+    pub auth_block_height: u32,
     pub unsigned_tx: Transaction,
     pub commitment: [u8; 32],
 }
 
-/// Verify a confirmed L1 lock, scan the active chain to ensure no mint already
-/// exists for it, reserve the lock in the durable local [`MintClaimStore`]
-/// before any mint transaction is emitted or broadcast, and return the unsigned
-/// mint transaction.
+/// Verify a confirmed L1 lock, scan the active chain to ensure no valid
+/// owner-authorized mint already exists for it, confirm `funding_outpoint` is a
+/// confirmed active-chain P2WPKH output belonging to `initial_owner_spk`,
+/// reserve the lock in the durable local [`MintClaimStore`] before any mint
+/// transaction is emitted or broadcast, and return the unsigned mint transaction.
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_mint(
     backend: &dyn ChainBackend,
@@ -958,18 +1143,29 @@ pub fn prepare_mint(
         });
     }
 
-    // Refuse if any valid mint for this lock is already confirmed on the active chain.
+    let mut block_cache: BTreeMap<u32, ActiveBlock> = BTreeMap::new();
+    block_cache.insert(lock_block.height, lock_block.clone());
+    let mut auth_lookups: u32 = 0;
+
+    // Refuse if any valid owner-authorized mint for this lock is already
+    // confirmed on the active chain (ignoring unauthorized griefing mints).
     for h in lock_block.height..=start_tip_height {
-        let blk = if h == lock_block.height {
-            lock_block.clone()
-        } else {
-            backend.active_block_at_height(h, start_tip_height)?
-        };
+        let blk = fetch_cached_active_block(backend, h, start_tip_height, &mut block_cache)?;
         for (idx, tx) in blk.txs.iter().enumerate() {
             if idx == 0 || (h == lock_block.height && idx <= lock_tx_index) {
                 continue;
             }
-            if is_valid_mint_for_lock(tx, &descriptor, lock_outpoint, amount) {
+            if is_valid_mint_for_lock_on_chain(
+                backend,
+                start_tip_height,
+                tx,
+                (h, idx),
+                &descriptor,
+                lock_outpoint,
+                amount,
+                &mut block_cache,
+                &mut auth_lookups,
+            )? {
                 return Err(OutputAssetError::DuplicateLockClaim {
                     earlier_txid: tx.txid_hex(),
                     earlier_height: h,
@@ -978,25 +1174,84 @@ pub fn prepare_mint(
         }
     }
 
-    // Confirm the funding UTXO is live and matches `funding_value_sats`.
+    // Confirm the funding UTXO is live, confirmed on the pinned active chain,
+    // controlled by `descriptor.initial_owner_script_pubkey`, and matches
+    // `funding_value_sats` BEFORE touching the local claim WAL.
     let Some(live_fund) = backend.live_utxo(funding_outpoint)? else {
         return Err(OutputAssetError::InvalidMintShape(format!(
             "funding UTXO {} is spent or unknown",
             funding_outpoint.to_canonical_string()
         )));
     };
+    if live_fund.script_pubkey != descriptor.initial_owner_script_pubkey {
+        return Err(OutputAssetError::InvalidMintAuthorization(
+            "mint funding UTXO must belong to the lock's initial owner P2WPKH address".to_string(),
+        ));
+    }
     if live_fund.value_sats != funding_value_sats {
         return Err(OutputAssetError::InvalidMintShape(format!(
             "funding UTXO value {} sat != expected {} sat",
             live_fund.value_sats, funding_value_sats
         )));
     }
+    if live_fund.confirmations == 0 {
+        return Err(OutputAssetError::InvalidMintAuthorization(
+            "mint authorization funding UTXO must have >= 1 confirmation".to_string(),
+        ));
+    }
+    if live_fund.coinbase && live_fund.confirmations < COINBASE_MATURITY_BLOCKS as u64 {
+        return Err(OutputAssetError::InvalidMintAuthorization(format!(
+            "coinbase authorization funding UTXO has only {} confirmations (need {COINBASE_MATURITY_BLOCKS})",
+            live_fund.confirmations
+        )));
+    }
+    if live_fund.bestblock != start_tip_hash {
+        return Err(OutputAssetError::TipChanged {
+            start_height: start_tip_height,
+            end_height: start_tip_height,
+        });
+    }
+    let confs_u32 = u32::try_from(live_fund.confirmations).map_err(|_| {
+        OutputAssetError::InvalidMintAuthorization(
+            "funding UTXO confirmations overflow u32".to_string(),
+        )
+    })?;
+    let auth_block_height = start_tip_height
+        .checked_add(1)
+        .and_then(|v| v.checked_sub(confs_u32))
+        .filter(|&h| h >= 1)
+        .ok_or_else(|| {
+            OutputAssetError::InvalidMintAuthorization(format!(
+                "invalid derived auth_block_height from tip {start_tip_height} and confirmations {confs_u32}"
+            ))
+        })?;
+
+    // Cross-check the authorization prevout inside the merkle-verified raw block.
+    let auth_probe = ValidatedMint {
+        txid: [0u8; 32],
+        carrier_outpoint: CanonicalOutpoint::new([0u8; 32], 0),
+        carrier_value_sats,
+        carrier_script_pubkey: descriptor.initial_owner_script_pubkey.clone(),
+        commitment: [0u8; 32],
+        auth_outpoint: funding_outpoint,
+        auth_block_height,
+        auth_value_sats: funding_value_sats,
+    };
+    verify_mint_auth_prevout_on_chain(
+        backend,
+        start_tip_height,
+        &auth_probe,
+        (start_tip_height.saturating_add(1), 0),
+        &descriptor,
+        &mut block_cache,
+    )?;
 
     let (unsigned_tx, commitment) = build_unsigned_mint_tx(
         &descriptor,
         lock_outpoint,
         amount,
         funding_outpoint,
+        auth_block_height,
         funding_value_sats,
         carrier_value_sats,
         fee_sats,
@@ -1018,6 +1273,7 @@ pub fn prepare_mint(
         descriptor,
         lock_block_height: lock_block.height,
         lock_block_hash: lock_block.block_hash,
+        auth_block_height,
         unsigned_tx,
         commitment,
     })
@@ -1176,7 +1432,7 @@ mod tests {
         blocks: BTreeMap<u32, ActiveBlock>,
         properties: BTreeMap<u32, OmniPropertyInfo>,
         omni_txs: BTreeMap<String, VerifiedOmniLockRpc>,
-        utxos: BTreeMap<CanonicalOutpoint, LiveUtxo>,
+        utxos: BTreeMap<CanonicalOutpoint, (u32, LiveUtxo)>,
         mutate_tip_on_second_read: bool,
         tip_reads: Cell<u32>,
     }
@@ -1233,6 +1489,50 @@ mod tests {
             *self.blocks.keys().next_back().unwrap()
         }
 
+        fn refresh_utxo_tips(&mut self) {
+            let tip_h = self.tip_height();
+            let tip_hash = self.blocks[&tip_h].block_hash;
+            for (created_h, u) in self.utxos.values_mut() {
+                u.confirmations = (tip_h - *created_h + 1) as u64;
+                u.bestblock = tip_hash;
+            }
+        }
+
+        /// Mine a synthetic funding transaction with the requested `(script_pubkey, value_sats)`
+        /// outputs into a new active block, returning `(block_height, created_outpoints)`.
+        fn mine_funding_outputs(
+            &mut self,
+            tag: u8,
+            outputs_spec: &[(Vec<u8>, u64)],
+        ) -> (u32, Vec<CanonicalOutpoint>) {
+            let tx = Transaction {
+                version: 2,
+                inputs: vec![TxIn {
+                    previous_output: OutPoint {
+                        txid: [tag; 32],
+                        vout: 0,
+                    },
+                    script_sig: vec![tag],
+                    sequence: DEFAULT_SEQUENCE,
+                    witness: Vec::new(),
+                }],
+                outputs: outputs_spec
+                    .iter()
+                    .map(|(spk, val)| TxOut {
+                        value: *val,
+                        script_pubkey: spk.clone(),
+                    })
+                    .collect(),
+                lock_time: 0,
+            };
+            let txid = tx_display_txid_bytes(&tx);
+            let outpoints: Vec<CanonicalOutpoint> = (0..outputs_spec.len())
+                .map(|v| CanonicalOutpoint::new(txid, v as u32))
+                .collect();
+            let (h, _) = self.mine_block(vec![tx]);
+            (h, outpoints)
+        }
+
         fn mine_block(&mut self, user_txs: Vec<Transaction>) -> (u32, [u8; 32]) {
             let h = self.tip_height() + 1;
             let mut txs = vec![coinbase_tx(h)];
@@ -1246,11 +1546,16 @@ mod tests {
                     if !crate::is_op_return(&out.script_pubkey) {
                         self.utxos.insert(
                             CanonicalOutpoint::new(txid, vout as u32),
-                            LiveUtxo {
-                                value_sats: out.value,
-                                script_pubkey: out.script_pubkey.clone(),
-                                coinbase: false,
-                            },
+                            (
+                                h,
+                                LiveUtxo {
+                                    value_sats: out.value,
+                                    script_pubkey: out.script_pubkey.clone(),
+                                    coinbase: false,
+                                    confirmations: 1,
+                                    bestblock: [0u8; 32],
+                                },
+                            ),
                         );
                     }
                 }
@@ -1270,12 +1575,13 @@ mod tests {
                     txs,
                 },
             );
-            // Bump Omni tx confirmations on every new block.
+            // Bump Omni tx and UTXO confirmations on every new block.
             for entry in self.omni_txs.values_mut() {
                 if entry.block_height <= h {
                     entry.confirmations = (h - entry.block_height + 1) as u64;
                 }
             }
+            self.refresh_utxo_tips();
             (h, bhash)
         }
 
@@ -1284,6 +1590,39 @@ mod tests {
             self.omni_txs.retain(|_, v| v.block_height <= keep_height);
             for entry in self.omni_txs.values_mut() {
                 entry.confirmations = (keep_height - entry.block_height + 1) as u64;
+            }
+            // Rebuild UTXO map from retained active blocks `1..=keep_height`.
+            self.utxos.clear();
+            let heights: Vec<u32> = self.blocks.keys().copied().filter(|&h| h >= 1).collect();
+            for h in heights {
+                let txs = self.blocks[&h].txs.clone();
+                for tx in txs.iter().skip(1) {
+                    for inp in &tx.inputs {
+                        let spent = crate::wire_to_canonical_outpoint(&inp.previous_output);
+                        self.utxos.remove(&spent);
+                    }
+                    let txid = tx_display_txid_bytes(tx);
+                    for (vout, out) in tx.outputs.iter().enumerate() {
+                        if !crate::is_op_return(&out.script_pubkey) {
+                            self.utxos.insert(
+                                CanonicalOutpoint::new(txid, vout as u32),
+                                (
+                                    h,
+                                    LiveUtxo {
+                                        value_sats: out.value,
+                                        script_pubkey: out.script_pubkey.clone(),
+                                        coinbase: false,
+                                        confirmations: 1,
+                                        bestblock: [0u8; 32],
+                                    },
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+            if keep_height >= 1 {
+                self.refresh_utxo_tips();
             }
         }
     }
@@ -1379,7 +1718,7 @@ mod tests {
             &self,
             outpoint: CanonicalOutpoint,
         ) -> Result<Option<LiveUtxo>, OutputAssetError> {
-            Ok(self.utxos.get(&outpoint).cloned())
+            Ok(self.utxos.get(&outpoint).map(|(_, u)| u.clone()))
         }
     }
 
@@ -1413,24 +1752,26 @@ mod tests {
         let bob_spk = p2wpkh_script_pubkey(&hash160(&bob_sk.compressed_pubkey()));
         let carol_spk = p2wpkh_script_pubkey(&hash160(&carol_sk.compressed_pubkey()));
 
-        // Seed funding UTXOs for sender.
-        for i in 0..5u8 {
-            let op = CanonicalOutpoint::new([0x90 + i; 32], 0);
-            chain.utxos.insert(
-                op,
-                LiveUtxo {
-                    value_sats: 100_000,
-                    script_pubkey: sender_addr.script_pubkey(),
-                    coinbase: false,
-                },
-            );
-        }
+        // Mine real confirmed funding UTXOs on chain for sender and initial owner Alice.
+        let (fund_h, fund_ops) = chain.mine_funding_outputs(
+            0x90,
+            &[
+                (sender_addr.script_pubkey(), 100_000),
+                (alice_spk.clone(), 100_000),
+                (alice_spk.clone(), 100_000),
+                (sender_addr.script_pubkey(), 100_000),
+            ],
+        );
+        let sender_lock_fund = fund_ops[0];
+        let alice_mint_fund_1 = fund_ops[1];
+        let alice_mint_fund_2 = fund_ops[2];
+        let sender_wrong_xfer_fund = fund_ops[3];
 
         let desc = derive_lock_descriptor(AssetNetwork::Regtest, &gen, 1, &alice_spk).unwrap();
         let built_lock = build_unsigned_lock_tx(
             &desc,
             500_000_000,
-            CanonicalOutpoint::new([0x90; 32], 0),
+            sender_lock_fund,
             100_000,
             SpendingKind::P2wpkh,
             sender_addr.clone(),
@@ -1471,7 +1812,7 @@ mod tests {
                 1,
                 500_000_000,
                 &alice_spk,
-                CanonicalOutpoint::new([0x91; 32], 0),
+                alice_mint_fund_1,
                 100_000,
                 DEFAULT_INITIAL_CARRIER_SATS,
                 1_000,
@@ -1493,7 +1834,7 @@ mod tests {
                 1,
                 500_000_000,
                 &alice_spk,
-                CanonicalOutpoint::new([0x91; 32], 0),
+                alice_mint_fund_1,
                 100_000,
                 DEFAULT_INITIAL_CARRIER_SATS,
                 1_000,
@@ -1518,7 +1859,7 @@ mod tests {
                     1,
                     bad_amt,
                     &alice_spk,
-                    CanonicalOutpoint::new([0x91; 32], 0),
+                    alice_mint_fund_1,
                     100_000,
                     DEFAULT_INITIAL_CARRIER_SATS,
                     1_000,
@@ -1536,7 +1877,7 @@ mod tests {
                 2,
                 500_000_000,
                 &alice_spk,
-                CanonicalOutpoint::new([0x91; 32], 0),
+                alice_mint_fund_1,
                 100_000,
                 DEFAULT_INITIAL_CARRIER_SATS,
                 1_000,
@@ -1551,6 +1892,26 @@ mod tests {
             Err(OutputAssetError::NonFungibleProperty(77))
         ));
 
+        // Non-owner funding UTXO rejected in `prepare_mint` WITHOUT claiming WAL:
+        assert!(matches!(
+            prepare_mint(
+                &chain,
+                &store,
+                lock_op,
+                1,
+                500_000_000,
+                &alice_spk,
+                sender_wrong_xfer_fund,
+                100_000,
+                DEFAULT_INITIAL_CARRIER_SATS,
+                1_000,
+                &sender_addr.script_pubkey(),
+                VerifyPolicy::default(),
+            ),
+            Err(OutputAssetError::InvalidMintAuthorization(_))
+        ));
+        assert!(!store.is_claimed(AssetNetwork::Regtest, &gen, lock_op).unwrap());
+
         // Valid mint #1 preparation succeeds and claims WAL:
         let prep = prepare_mint(
             &chain,
@@ -1559,7 +1920,7 @@ mod tests {
             1,
             500_000_000,
             &alice_spk,
-            CanonicalOutpoint::new([0x91; 32], 0),
+            alice_mint_fund_1,
             100_000,
             DEFAULT_INITIAL_CARRIER_SATS,
             1_000,
@@ -1567,6 +1928,7 @@ mod tests {
             VerifyPolicy::default(),
         )
         .unwrap();
+        assert_eq!(prep.auth_block_height, fund_h);
 
         // Second claim via local store rejected before creating another mint:
         assert!(matches!(
@@ -1577,7 +1939,7 @@ mod tests {
                 1,
                 500_000_000,
                 &alice_spk,
-                CanonicalOutpoint::new([0x92; 32], 0),
+                alice_mint_fund_2,
                 100_000,
                 40_000,
                 1_000,
@@ -1588,7 +1950,7 @@ mod tests {
         ));
 
         let mut mint1_tx = prep.unsigned_tx;
-        sign_p2wpkh_input(&mut mint1_tx, 0, 100_000, &sender_sk).unwrap();
+        sign_p2wpkh_input(&mut mint1_tx, 0, 100_000, &alice_sk).unwrap();
         let (mint1_h, _) = chain.mine_block(vec![mint1_tx.clone()]);
         let alice_proof = finalize_mint(
             &chain,
@@ -1603,20 +1965,22 @@ mod tests {
         .unwrap();
         verify_proof(&chain, &alice_proof, VerifyPolicy::default()).unwrap();
 
-        // Mine a SECOND syntactically valid mint for the SAME lock in a later block:
-        // independent stateless verifier MUST reject mint2 AND keep mint1 valid!
+        // Mine a SECOND syntactically & cryptographically valid owner-authorized mint for
+        // the SAME lock in a later block: independent stateless verifier MUST reject mint2
+        // AND keep mint1 valid!
         let (mut mint2_tx, mint2_commit) = build_unsigned_mint_tx(
             &desc,
             lock_op,
             500_000_000,
-            CanonicalOutpoint::new([0x92; 32], 0),
+            alice_mint_fund_2,
+            fund_h,
             100_000,
             45_000,
             1_000,
             &sender_addr.script_pubkey(),
         )
         .unwrap();
-        sign_p2wpkh_input(&mut mint2_tx, 0, 100_000, &sender_sk).unwrap();
+        sign_p2wpkh_input(&mut mint2_tx, 0, 100_000, &alice_sk).unwrap();
         let mint2_txid = tx_display_txid_bytes(&mint2_tx);
         let (mint2_h, mint2_bhash) = chain.mine_block(vec![mint2_tx]);
         let dup_proof = AssetProof {
@@ -1701,10 +2065,7 @@ mod tests {
         let mut wrong_utxo_tx = Transaction {
             version: 2,
             inputs: vec![TxIn {
-                previous_output: crate::canonical_to_wire_outpoint(CanonicalOutpoint::new(
-                    [0x93; 32],
-                    0,
-                )),
+                previous_output: crate::canonical_to_wire_outpoint(sender_wrong_xfer_fund),
                 script_sig: Vec::new(),
                 sequence: DEFAULT_SEQUENCE,
                 witness: Vec::new(),
@@ -1828,16 +2189,16 @@ mod tests {
             Address::p2wpkh_from_pubkey(&sender_sk.compressed_pubkey(), Network::Regtest);
         let alice_spk = p2wpkh_script_pubkey(&hash160(&alice_sk.compressed_pubkey()));
 
-        for i in 0..4u8 {
-            chain.utxos.insert(
-                CanonicalOutpoint::new([0xa0 + i; 32], 0),
-                LiveUtxo {
-                    value_sats: 100_000,
-                    script_pubkey: sender_addr.script_pubkey(),
-                    coinbase: false,
-                },
-            );
-        }
+        let (fund_h, fund_ops) = chain.mine_funding_outputs(
+            0xa0,
+            &[
+                (sender_addr.script_pubkey(), 100_000),
+                (alice_spk.clone(), 100_000),
+                (alice_spk.clone(), 100_000),
+                (sender_addr.script_pubkey(), 100_000),
+                (alice_spk.clone(), 100_000),
+            ],
+        );
 
         // 1. `omni_send` output ordering: `[change (0), OP_RETURN (1), lock (2)]` on indivisible property #3.
         let desc =
@@ -1849,10 +2210,7 @@ mod tests {
         let mut omni_send_lock = Transaction {
             version: 2,
             inputs: vec![TxIn {
-                previous_output: crate::canonical_to_wire_outpoint(CanonicalOutpoint::new(
-                    [0xa0; 32],
-                    0,
-                )),
+                previous_output: crate::canonical_to_wire_outpoint(fund_ops[0]),
                 script_sig: Vec::new(),
                 sequence: DEFAULT_SEQUENCE,
                 witness: Vec::new(),
@@ -1895,33 +2253,35 @@ mod tests {
             chain.mine_block(Vec::new());
         }
 
-        // Mine TWO valid mints in the SAME block: first must pass, second must fail!
+        // Mine TWO valid owner-authorized mints in the SAME block: first must pass, second must fail!
         let (mut m1, c1) = build_unsigned_mint_tx(
             &desc,
             lock_op,
             750,
-            CanonicalOutpoint::new([0xa1; 32], 0),
+            fund_ops[1],
+            fund_h,
             100_000,
             50_000,
             1_000,
             &sender_addr.script_pubkey(),
         )
         .unwrap();
-        sign_p2wpkh_input(&mut m1, 0, 100_000, &sender_sk).unwrap();
+        sign_p2wpkh_input(&mut m1, 0, 100_000, &alice_sk).unwrap();
         let m1_txid = tx_display_txid_bytes(&m1);
 
         let (mut m2, c2) = build_unsigned_mint_tx(
             &desc,
             lock_op,
             750,
-            CanonicalOutpoint::new([0xa2; 32], 0),
+            fund_ops[2],
+            fund_h,
             100_000,
             40_000,
             1_000,
             &sender_addr.script_pubkey(),
         )
         .unwrap();
-        sign_p2wpkh_input(&mut m2, 0, 100_000, &sender_sk).unwrap();
+        sign_p2wpkh_input(&mut m2, 0, 100_000, &alice_sk).unwrap();
         let m2_txid = tx_display_txid_bytes(&m2);
 
         let (same_h, same_bhash) = chain.mine_block(vec![m1, m2]);
@@ -1974,7 +2334,7 @@ mod tests {
         let built_foreign_lock = build_unsigned_lock_tx(
             &foreign_desc,
             750,
-            CanonicalOutpoint::new([0xa3; 32], 0),
+            fund_ops[3],
             100_000,
             SpendingKind::P2wpkh,
             sender_addr.clone(),
@@ -2004,26 +2364,19 @@ mod tests {
         for _ in 0..6 {
             chain.mine_block(Vec::new());
         }
-        chain.utxos.insert(
-            CanonicalOutpoint::new([0xb0; 32], 0),
-            LiveUtxo {
-                value_sats: 100_000,
-                script_pubkey: sender_addr.script_pubkey(),
-                coinbase: false,
-            },
-        );
         let (mut fm_tx, fm_commit) = build_unsigned_mint_tx(
             &foreign_desc,
             fl_op,
             750,
-            CanonicalOutpoint::new([0xb0; 32], 0),
+            fund_ops[4],
+            fund_h,
             100_000,
             50_000,
             1_000,
             &sender_addr.script_pubkey(),
         )
         .unwrap();
-        sign_p2wpkh_input(&mut fm_tx, 0, 100_000, &sender_sk).unwrap();
+        sign_p2wpkh_input(&mut fm_tx, 0, 100_000, &alice_sk).unwrap();
         let fm_txid = tx_display_txid_bytes(&fm_tx);
         let (fm_h, fm_bhash) = chain.mine_block(vec![fm_tx]);
 
@@ -2057,5 +2410,254 @@ mod tests {
         spoofed_regtest_header.network = AssetNetwork::Regtest;
         spoofed_regtest_header.genesis_hash = regtest_gen;
         assert!(verify_proof(&chain, &spoofed_regtest_header, VerifyPolicy::default()).is_err());
+    }
+
+    #[test]
+    fn earlier_griefing_mints_rejected_and_later_owner_mint_becomes_canonical() {
+        let gen = [0x73u8; 32];
+        let mut chain = MockChain::new(AssetNetwork::Regtest, gen);
+
+        let sender_sk = SecretKey::from_bytes([0x31; 32], Network::Regtest).unwrap();
+        let alice_sk = SecretKey::from_bytes([0x32; 32], Network::Regtest).unwrap();
+        let bob_sk = SecretKey::from_bytes([0x33; 32], Network::Regtest).unwrap();
+        let eve_sk = SecretKey::from_bytes([0x34; 32], Network::Regtest).unwrap();
+
+        let sender_addr =
+            Address::p2wpkh_from_pubkey(&sender_sk.compressed_pubkey(), Network::Regtest);
+        let alice_spk = p2wpkh_script_pubkey(&hash160(&alice_sk.compressed_pubkey()));
+        let bob_spk = p2wpkh_script_pubkey(&hash160(&bob_sk.compressed_pubkey()));
+        let eve_spk = p2wpkh_script_pubkey(&hash160(&eve_sk.compressed_pubkey()));
+
+        let (fund_h, fund_ops) = chain.mine_funding_outputs(
+            0xc1,
+            &[
+                (sender_addr.script_pubkey(), 100_000), // 0: lock sender
+                (eve_spk.clone(), 100_000),             // 1: griefer 546-sat dust front-run
+                (eve_spk.clone(), 100_000),             // 2: griefer 50,000-sat front-run
+                (alice_spk.clone(), 100_000),           // 3: bad SIGHASH_ANYONECANPAY attempt
+                (alice_spk.clone(), 100_000),           // 4: spoofed on-chain auth value attempt
+                (alice_spk.clone(), 100_000),           // 5: Alice's real canonical mint
+            ],
+        );
+
+        let desc = derive_lock_descriptor(AssetNetwork::Regtest, &gen, 1, &alice_spk).unwrap();
+        let built_lock = build_unsigned_lock_tx(
+            &desc,
+            300_000_000,
+            fund_ops[0],
+            100_000,
+            SpendingKind::P2wpkh,
+            sender_addr.clone(),
+            2,
+        )
+        .unwrap();
+        let mut lock_tx = built_lock.tx;
+        sign_p2wpkh_input(&mut lock_tx, 0, 100_000, &sender_sk).unwrap();
+        let lock_vout = (lock_tx.outputs.len() - 1) as u32;
+        let lock_txid = tx_display_txid_bytes(&lock_tx);
+        let lock_op = CanonicalOutpoint::new(lock_txid, lock_vout);
+        let (lock_h, lock_bhash) = chain.mine_block(vec![lock_tx]);
+        chain.omni_txs.insert(
+            hex::encode(&lock_txid),
+            VerifiedOmniLockRpc {
+                txid_hex: hex::encode(&lock_txid),
+                sending_address: sender_addr.encode(),
+                reference_address: desc.lock_address.encode(),
+                property_id: 1,
+                divisible: true,
+                amount_atomic: 300_000_000,
+                confirmations: 1,
+                block_height: lock_h,
+                block_hash: lock_bhash,
+            },
+        );
+        for _ in 0..5 {
+            chain.mine_block(Vec::new());
+        }
+
+        // Mine FOUR earlier griefing / non-conforming mints BEFORE Alice's valid mint:
+        // (a) Eve's self-consistently committed 546-sat dust carrier paying `alice_spk`:
+        let (mut grief_546, grief_546_commit) = build_unsigned_mint_tx(
+            &desc,
+            lock_op,
+            300_000_000,
+            fund_ops[1],
+            fund_h,
+            100_000,
+            crate::DUST_LIMIT_SATS,
+            1_000,
+            &eve_spk,
+        )
+        .unwrap();
+        sign_p2wpkh_input(&mut grief_546, 0, 100_000, &eve_sk).unwrap();
+
+        // (b) Eve's self-consistently committed 50,000-sat carrier paying `alice_spk`:
+        let (mut grief_50k, grief_50k_commit) = build_unsigned_mint_tx(
+            &desc,
+            lock_op,
+            300_000_000,
+            fund_ops[2],
+            fund_h,
+            100_000,
+            DEFAULT_INITIAL_CARRIER_SATS,
+            1_000,
+            &eve_spk,
+        )
+        .unwrap();
+        sign_p2wpkh_input(&mut grief_50k, 0, 100_000, &eve_sk).unwrap();
+
+        // (c) Mint signed by Alice's key but with SIGHASH_ALL | SIGHASH_ANYONECANPAY (0x81):
+        let (mut bad_sighash_mint, bad_sighash_commit) = build_unsigned_mint_tx(
+            &desc,
+            lock_op,
+            300_000_000,
+            fund_ops[3],
+            fund_h,
+            100_000,
+            DEFAULT_INITIAL_CARRIER_SATS,
+            1_000,
+            &alice_spk,
+        )
+        .unwrap();
+        sign_p2wpkh_input(&mut bad_sighash_mint, 0, 100_000, &alice_sk).unwrap();
+        let last_b = bad_sighash_mint.inputs[0].witness[0].len() - 1;
+        bad_sighash_mint.inputs[0].witness[0][last_b] = 0x81;
+
+        // (d) Mint signed by Alice's key with a spoofed `auth_value_sats` (90,000 != on-chain 100,000):
+        let (mut spoofed_val_mint, spoofed_val_commit) = build_unsigned_mint_tx(
+            &desc,
+            lock_op,
+            300_000_000,
+            fund_ops[4],
+            fund_h,
+            90_000,
+            DEFAULT_INITIAL_CARRIER_SATS,
+            1_000,
+            &alice_spk,
+        )
+        .unwrap();
+        sign_p2wpkh_input(&mut spoofed_val_mint, 0, 90_000, &alice_sk).unwrap();
+
+        let (grief_h, grief_bhash) = chain.mine_block(vec![
+            grief_546.clone(),
+            grief_50k.clone(),
+            bad_sighash_mint.clone(),
+            spoofed_val_mint.clone(),
+        ]);
+
+        // Direct `finalize_mint` and stateless `verify_proof` MUST reject all 4 griefing mints!
+        for (bad_tx, bad_sats, bad_c) in [
+            (&grief_546, crate::DUST_LIMIT_SATS, grief_546_commit),
+            (&grief_50k, DEFAULT_INITIAL_CARRIER_SATS, grief_50k_commit),
+            (&bad_sighash_mint, DEFAULT_INITIAL_CARRIER_SATS, bad_sighash_commit),
+            (&spoofed_val_mint, DEFAULT_INITIAL_CARRIER_SATS, spoofed_val_commit),
+        ] {
+            assert!(matches!(
+                finalize_mint(
+                    &chain,
+                    lock_op,
+                    1,
+                    300_000_000,
+                    &alice_spk,
+                    bad_tx,
+                    grief_h,
+                    VerifyPolicy::default(),
+                ),
+                Err(OutputAssetError::InvalidMintAuthorization(_))
+            ));
+            let bad_txid = tx_display_txid_bytes(bad_tx);
+            let bad_proof = AssetProof {
+                version: PROOF_VERSION,
+                network: AssetNetwork::Regtest,
+                genesis_hash: gen,
+                lock_outpoint: lock_op,
+                lock_block_height: lock_h,
+                lock_block_hash: lock_bhash,
+                property_id: 1,
+                amount: 300_000_000,
+                initial_owner_script_pubkey: alice_spk.clone(),
+                steps: vec![ProofStep {
+                    step_type: StepType::Mint,
+                    txid: bad_txid,
+                    block_height: grief_h,
+                    block_hash: grief_bhash,
+                    carrier_outpoint: CanonicalOutpoint::new(bad_txid, 0),
+                    carrier_value_sats: bad_sats,
+                    carrier_script_pubkey: alice_spk.clone(),
+                    commitment: bad_c,
+                }],
+            };
+            assert!(matches!(
+                verify_proof(&chain, &bad_proof, VerifyPolicy::default()),
+                Err(OutputAssetError::InvalidMintAuthorization(_))
+            ));
+        }
+
+        // Now Alice prepares, signs, mines, and finalizes her valid mint in a LATER block:
+        // none of the earlier griefing mints prevent `prepare_mint` or `verify_proof`!
+        let wal_path = temp_wal("grief-recovery");
+        let store = MintClaimStore::open_or_create(&wal_path).unwrap();
+        let prep = prepare_mint(
+            &chain,
+            &store,
+            lock_op,
+            1,
+            300_000_000,
+            &alice_spk,
+            fund_ops[5],
+            100_000,
+            DEFAULT_INITIAL_CARRIER_SATS,
+            1_000,
+            &alice_spk,
+            VerifyPolicy::default(),
+        )
+        .unwrap();
+        let mut alice_mint_tx = prep.unsigned_tx;
+        sign_p2wpkh_input(&mut alice_mint_tx, 0, 100_000, &alice_sk).unwrap();
+        let (alice_mint_h, _) = chain.mine_block(vec![alice_mint_tx.clone()]);
+
+        let alice_proof = finalize_mint(
+            &chain,
+            lock_op,
+            1,
+            300_000_000,
+            &alice_spk,
+            &alice_mint_tx,
+            alice_mint_h,
+            VerifyPolicy::default(),
+        )
+        .unwrap();
+        let verified_mint = verify_proof(&chain, &alice_proof, VerifyPolicy::default()).unwrap();
+        assert_eq!(
+            verified_mint.current_carrier_value_sats,
+            DEFAULT_INITIAL_CARRIER_SATS
+        );
+
+        // Normal transfer Alice -> Bob from Alice's canonical mint succeeds and verifies cleanly:
+        let (mut xfer_tx, _, _) =
+            prepare_transfer(&chain, &alice_proof, &bob_spk, 500, VerifyPolicy::default()).unwrap();
+        sign_p2wpkh_input(&mut xfer_tx, 0, DEFAULT_INITIAL_CARRIER_SATS, &alice_sk).unwrap();
+        let (xfer_h, _) = chain.mine_block(vec![xfer_tx.clone()]);
+        let bob_proof = finalize_transfer(
+            &chain,
+            &alice_proof,
+            &xfer_tx,
+            xfer_h,
+            VerifyPolicy::default(),
+        )
+        .unwrap();
+        let verified_bob = verify_proof(&chain, &bob_proof, VerifyPolicy::default()).unwrap();
+        assert_eq!(verified_bob.step_count, 2);
+        assert_eq!(verified_bob.current_carrier_value_sats, 49_500);
+
+        // Reorg check on authorization prevout: if block `fund_h` is replaced so Alice's
+        // authorization input no longer exists at `fund_h`, stateless verification fails closed!
+        chain.blocks.get_mut(&fund_h).unwrap().txs.truncate(1);
+        assert!(matches!(
+            verify_proof(&chain, &bob_proof, VerifyPolicy::default()),
+            Err(OutputAssetError::InvalidMintAuthorization(_))
+        ));
+
+        let _ = std::fs::remove_file(&wal_path);
     }
 }

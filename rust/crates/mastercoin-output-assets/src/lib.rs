@@ -13,30 +13,36 @@
 //!    initial_owner_p2wpkh_script_pubkey)`. Both Omni Core and Mastercoin Core
 //!    credit and retain the locked balance at that P2SH address forever.
 //!
-//! 2. **Mint (transparent P2WPKH carrier + `MCOA` commitment):**
-//!    Once the lock reaches `min_confirmations` (default 6, never 0), a
-//!    separate Bitcoin transaction creates output 0 as a P2WPKH carrier UTXO
-//!    for the initial owner and output 1 as a 37-byte `OP_RETURN` payload
-//!    `"MCOA" || 0x01 || commitment_hash` (`39`-byte scriptPubKey, ignored by
-//!    both Omni Core and Mastercoin Core), plus an optional output 2 for BTC
-//!    change.
+//! 2. **Mint (owner-authorized transparent P2WPKH carrier + `MCOA` commitment):**
+//!    Once the lock reaches `min_confirmations` (default 6, never 0), the
+//!    initial owner committed in the lock address authorizes a Bitcoin mint
+//!    transaction by spending one of their confirmed P2WPKH UTXOs in `input 0`
+//!    with a BIP-143 `SIGHASH_ALL` signature (`0x01`), creating `output 0` as
+//!    the P2WPKH carrier UTXO for that initial owner and `output 1` as a
+//!    49-byte `OP_RETURN` payload
+//!    `"MCOA" || 0x01 || commitment_hash || auth_block_height || auth_value_sats`
+//!    (`51`-byte `scriptPubKey` `<= 83`, ignored by both Omni Core and
+//!    Mastercoin Core), plus an optional `output 2` for BTC change.
 //!
 //! 3. **Transfer (1-in-2-out P2WPKH spend + chained `MCOA` commitment):**
 //!    Spending the current carrier UTXO (`input 0`, `SIGHASH_ALL` P2WPKH
-//!    witness) into one new P2WPKH carrier (`output 0`) and a new `MCOA`
-//!    commitment (`output 1`) transfers the full locked token balance to the
-//!    new carrier's key. No splits or merges are permitted in this prototype.
+//!    witness) into one new P2WPKH carrier (`output 0`) and a new 37-byte
+//!    `MCOA` commitment (`output 1`, `39`-byte `scriptPubKey`) transfers the
+//!    full locked token balance to the new carrier's key. No splits or merges
+//!    are permitted in this prototype.
 //!
 //! 4. **Stateless read-only verification:**
 //!    Any verifier with its own Bitcoin/Omni node takes `(network, genesis)`
 //!    from that node, pins the active chain tip before and after verification,
 //!    recomputes the lock address, checks Omni state and merkle-checked raw
-//!    blocks, scans `lock_block..=mint_block` (bounded by
-//!    [`DEFAULT_MAX_MINT_SCAN_BLOCKS`]) to enforce the canonical first-valid-mint
-//!    rule without any local database, cryptographically verifies every
-//!    transfer's BIP-143 `SIGHASH_ALL` P2WPKH witness signature, and checks
-//!    `gettxout(..., include_mempool=true)` to confirm the final carrier UTXO
-//!    is currently unspent.
+//!    blocks, verifies the initial owner's `SIGHASH_ALL` mint signature and
+//!    merkle-checked on-chain authorization prevout, scans
+//!    `lock_block..=mint_block` (bounded by [`DEFAULT_MAX_MINT_SCAN_BLOCKS`])
+//!    with the exact same owner-authorized mint validity rule so unauthorized
+//!    or griefing mints can never become canonical or block the owner,
+//!    cryptographically verifies every transfer's BIP-143 `SIGHASH_ALL` P2WPKH
+//!    witness signature, and checks `gettxout(..., include_mempool=true)` to
+//!    confirm the final carrier UTXO is currently unspent.
 
 pub mod claim_store;
 pub mod json;
@@ -72,10 +78,16 @@ use mastercoin_wire::tx::{
 pub const MCOA_MARKER: [u8; 4] = *b"MCOA";
 /// Commitment and `OP_RETURN` wire version (`1`).
 pub const MCOA_VERSION: u8 = 1;
-/// Exact `OP_RETURN` data push size: `4 ("MCOA") + 1 (version) + 32 (SHA-256)` = 37 bytes.
+/// Exact transfer `OP_RETURN` data push size: `4 ("MCOA") + 1 (version) + 32 (SHA-256)` = 37 bytes.
 pub const MCOA_PAYLOAD_LEN: usize = 37;
-/// Exact `OP_RETURN` scriptPubKey size: `OP_RETURN (1) + PUSHBYTES_37 (1) + 37` = 39 bytes (`<= 83`).
+/// Exact transfer `OP_RETURN` scriptPubKey size: `OP_RETURN (1) + PUSHBYTES_37 (1) + 37` = 39 bytes (`<= 83`).
 pub const MCOA_SCRIPT_LEN: usize = 39;
+/// Exact mint `OP_RETURN` data push size:
+/// `4 ("MCOA") + 1 (version) + 32 (SHA-256) + 4 (auth_block_height) + 8 (auth_value_sats)` = 49 bytes.
+pub const MCOA_MINT_PAYLOAD_LEN: usize = 49;
+/// Exact mint `OP_RETURN` scriptPubKey size:
+/// `OP_RETURN (1) + PUSHBYTES_49 (1) + 49` = 51 bytes (`<= 83`).
+pub const MCOA_MINT_SCRIPT_LEN: usize = 51;
 
 /// Domain tag for the deterministic unspendable P2SH lock redeem script hash.
 pub const LOCK_DOMAIN_TAG: &[u8] = b"Mastercoin/one-way/v1/lock";
@@ -269,6 +281,7 @@ pub enum OutputAssetError {
     InvalidOmniTransaction(String),
     InvalidLockShape(String),
     InvalidMintShape(String),
+    InvalidMintAuthorization(String),
     InvalidTransferShape(String),
     CommitmentMismatch(String),
     WrongPreviousCarrier { expected: String, got: String },
@@ -327,6 +340,9 @@ impl fmt::Display for OutputAssetError {
             Self::InvalidOmniTransaction(msg) => write!(f, "invalid Omni lock transaction: {msg}"),
             Self::InvalidLockShape(msg) => write!(f, "invalid lock transaction shape: {msg}"),
             Self::InvalidMintShape(msg) => write!(f, "invalid mint transaction shape: {msg}"),
+            Self::InvalidMintAuthorization(msg) => {
+                write!(f, "invalid mint owner authorization: {msg}")
+            }
             Self::InvalidTransferShape(msg) => {
                 write!(f, "invalid transfer transaction shape: {msg}")
             }
@@ -525,7 +541,10 @@ pub fn derive_lock_descriptor(
 }
 
 /// Compute the canonical domain-separated, length-prefixed SHA-256 commitment
-/// for a **mint** step (`StepType::Mint`).
+/// for an owner-authorized **mint** step (`StepType::Mint`), binding the exact
+/// lock outpoint, carrier value, carrier `scriptPubKey`, and the initial owner's
+/// authorizing input outpoint, active-chain block height, and satoshi value.
+#[allow(clippy::too_many_arguments)]
 pub fn compute_mint_commitment(
     network: AssetNetwork,
     genesis_hash: &[u8; 32],
@@ -535,6 +554,9 @@ pub fn compute_mint_commitment(
     carrier_vout: u32,
     carrier_value_sats: u64,
     carrier_script_pubkey: &[u8],
+    auth_outpoint: CanonicalOutpoint,
+    auth_block_height: u32,
+    auth_value_sats: u64,
 ) -> Result<[u8; 32], OutputAssetError> {
     if property_id == 0 {
         return Err(OutputAssetError::InvalidPropertyId(0));
@@ -544,9 +566,19 @@ pub fn compute_mint_commitment(
             "amount {amount} out of range 1..={MAX_OMNI_AMOUNT}"
         )));
     }
+    if auth_block_height == 0 {
+        return Err(OutputAssetError::InvalidMintAuthorization(
+            "mint auth_block_height must be >= 1".to_string(),
+        ));
+    }
+    if auth_value_sats == 0 || auth_value_sats > MAX_MONEY_SATS {
+        return Err(OutputAssetError::InvalidMintAuthorization(format!(
+            "mint auth_value_sats {auth_value_sats} out of range 1..={MAX_MONEY_SATS}"
+        )));
+    }
     let _ = extract_p2wpkh_hash(carrier_script_pubkey)?;
 
-    let mut preimage = Vec::with_capacity(200);
+    let mut preimage = Vec::with_capacity(264);
     preimage.extend_from_slice(COMMITMENT_DOMAIN_TAG);
     write_lp_bytes(&mut preimage, &[MCOA_VERSION]);
     write_lp_bytes(&mut preimage, &[StepType::Mint as u8]);
@@ -559,6 +591,10 @@ pub fn compute_mint_commitment(
     write_lp_bytes(&mut preimage, &carrier_vout.to_be_bytes());
     write_lp_bytes(&mut preimage, &carrier_value_sats.to_be_bytes());
     write_lp_bytes(&mut preimage, carrier_script_pubkey);
+    write_lp_bytes(&mut preimage, &auth_outpoint.txid);
+    write_lp_bytes(&mut preimage, &auth_outpoint.vout.to_be_bytes());
+    write_lp_bytes(&mut preimage, &auth_block_height.to_be_bytes());
+    write_lp_bytes(&mut preimage, &auth_value_sats.to_be_bytes());
 
     Ok(sha256(&preimage))
 }
@@ -609,7 +645,83 @@ pub fn compute_transfer_commitment(
     Ok(sha256(&preimage))
 }
 
-/// Build the 39-byte zero-value `OP_RETURN` scriptPubKey carrying
+/// Build the 51-byte zero-value **mint** `OP_RETURN` scriptPubKey carrying
+/// `"MCOA" (4B) || version (1B) || commitment (32B) || auth_block_height (4B BE) || auth_value_sats (8B BE)`.
+pub fn mcoa_mint_opreturn_script(
+    commitment: &[u8; 32],
+    auth_block_height: u32,
+    auth_value_sats: u64,
+) -> Vec<u8> {
+    let mut payload = [0u8; MCOA_MINT_PAYLOAD_LEN];
+    payload[0..4].copy_from_slice(&MCOA_MARKER);
+    payload[4] = MCOA_VERSION;
+    payload[5..37].copy_from_slice(commitment);
+    payload[37..41].copy_from_slice(&auth_block_height.to_be_bytes());
+    payload[41..49].copy_from_slice(&auth_value_sats.to_be_bytes());
+    let spk = op_return_script(&payload, true).expect("49-byte MCOA mint payload fits 83-byte relay cap");
+    debug_assert_eq!(spk.len(), MCOA_MINT_SCRIPT_LEN);
+    debug_assert!(spk.len() <= MAX_OP_RETURN_RELAY);
+    spk
+}
+
+/// Strictly parse a canonical single-push `MCOA` v1 **mint** `OP_RETURN`
+/// scriptPubKey, returning `(commitment, auth_block_height, auth_value_sats)`.
+/// Fails closed if owner authorization metadata is missing, version is unknown,
+/// or length/bounds are non-canonical.
+pub fn parse_mcoa_mint_opreturn_script(
+    script_pubkey: &[u8],
+) -> Result<([u8; 32], u32, u64), OutputAssetError> {
+    let Some(data) = parse_op_return_data(script_pubkey) else {
+        return Err(OutputAssetError::CommitmentMismatch(
+            "output 1 is not a single-push OP_RETURN script".to_string(),
+        ));
+    };
+    if data.len() < 4 || data[0..4] != MCOA_MARKER {
+        return Err(OutputAssetError::CommitmentMismatch(
+            "OP_RETURN does not carry MCOA marker".to_string(),
+        ));
+    }
+    if data.len() < 5 {
+        return Err(OutputAssetError::CommitmentMismatch(
+            "truncated MCOA OP_RETURN header".to_string(),
+        ));
+    }
+    let ver = data[4];
+    if ver != MCOA_VERSION {
+        return Err(OutputAssetError::UnsupportedVersion(ver));
+    }
+    if data.len() == MCOA_PAYLOAD_LEN {
+        return Err(OutputAssetError::InvalidMintAuthorization(
+            "mint MCOA OP_RETURN is missing owner authorization metadata".to_string(),
+        ));
+    }
+    if data.len() != MCOA_MINT_PAYLOAD_LEN || script_pubkey.len() != MCOA_MINT_SCRIPT_LEN {
+        return Err(OutputAssetError::CommitmentMismatch(format!(
+            "non-canonical MCOA mint OP_RETURN length (data={}, script={})",
+            data.len(),
+            script_pubkey.len()
+        )));
+    }
+    let mut commitment = [0u8; 32];
+    commitment.copy_from_slice(&data[5..37]);
+    let auth_block_height = u32::from_be_bytes([data[37], data[38], data[39], data[40]]);
+    let auth_value_sats = u64::from_be_bytes([
+        data[41], data[42], data[43], data[44], data[45], data[46], data[47], data[48],
+    ]);
+    if auth_block_height == 0 {
+        return Err(OutputAssetError::InvalidMintAuthorization(
+            "mint auth_block_height in OP_RETURN cannot be 0".to_string(),
+        ));
+    }
+    if auth_value_sats == 0 || auth_value_sats > MAX_MONEY_SATS {
+        return Err(OutputAssetError::InvalidMintAuthorization(format!(
+            "mint auth_value_sats {auth_value_sats} in OP_RETURN out of valid range"
+        )));
+    }
+    Ok((commitment, auth_block_height, auth_value_sats))
+}
+
+/// Build the 39-byte zero-value **transfer** `OP_RETURN` scriptPubKey carrying
 /// `"MCOA" (4B) || version (1B) || commitment (32B)`.
 pub fn mcoa_opreturn_script(commitment: &[u8; 32]) -> Vec<u8> {
     let mut payload = [0u8; MCOA_PAYLOAD_LEN];
@@ -954,7 +1066,12 @@ fn ensure_unique_non_coinbase_inputs(inputs: &[TxIn]) -> Result<(), String> {
     Ok(())
 }
 
-/// Verified fields extracted from a valid mint transaction.
+/// Verified fields extracted from a signed, owner-authorized mint transaction.
+///
+/// Note: full on-chain verification ALSO verifies through [`crate::rpc_verify`]
+/// that `auth_outpoint` exists in the merkle-checked active-chain block at
+/// `auth_block_height` prior to the mint transaction, pays
+/// `descriptor.initial_owner_script_pubkey`, and has exact value `auth_value_sats`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ValidatedMint {
     pub txid: [u8; 32],
@@ -962,15 +1079,17 @@ pub struct ValidatedMint {
     pub carrier_value_sats: u64,
     pub carrier_script_pubkey: Vec<u8>,
     pub commitment: [u8; 32],
+    pub auth_outpoint: CanonicalOutpoint,
+    pub auth_block_height: u32,
+    pub auth_value_sats: u64,
 }
 
-/// Strictly validate a mint transaction for `(descriptor, lock_outpoint, amount)`:
-/// - `1..=MAX_MINT_INPUTS` non-coinbase unique inputs;
-/// - strict mint outputs:
-///   - `output 0`: P2WPKH carrier paying `descriptor.initial_owner_script_pubkey` (`>= 546` sats),
-///   - `output 1`: zero-value `MCOA` v1 commitment `OP_RETURN` matching [`compute_mint_commitment`],
-///   - optional `output 2`: non-dust standard spendable BTC change (never `OP_RETURN`).
-pub fn validate_mint_tx(
+/// Validate the structural shape and `MCOA` commitment of a mint transaction
+/// (before or after signing). Does NOT check `input 0`'s witness signature and
+/// MUST NOT be used on its own to accept a mint; callers validating a mint MUST
+/// call [`validate_mint_tx`] (plus active-chain prevout verification in
+/// [`crate::rpc_verify`]).
+fn validate_unsigned_mint_tx(
     tx: &Transaction,
     descriptor: &LockDescriptor,
     lock_outpoint: CanonicalOutpoint,
@@ -1013,7 +1132,8 @@ pub fn validate_mint_tx(
             "mint output 1 commitment OP_RETURN must have 0 satoshi value".to_string(),
         ));
     }
-    let observed_commitment = parse_mcoa_opreturn_script(&commit_out.script_pubkey)?;
+    let (observed_commitment, auth_block_height, auth_value_sats) =
+        parse_mcoa_mint_opreturn_script(&commit_out.script_pubkey)?;
 
     if tx.outputs.len() == 3 {
         let change_out = &tx.outputs[2];
@@ -1033,6 +1153,7 @@ pub fn validate_mint_tx(
         }
     }
 
+    let auth_outpoint = wire_to_canonical_outpoint(&tx.inputs[0].previous_output);
     let expected_commitment = compute_mint_commitment(
         descriptor.network,
         &descriptor.genesis_hash,
@@ -1042,6 +1163,9 @@ pub fn validate_mint_tx(
         0,
         carrier.value,
         &carrier.script_pubkey,
+        auth_outpoint,
+        auth_block_height,
+        auth_value_sats,
     )?;
     if observed_commitment != expected_commitment {
         return Err(OutputAssetError::CommitmentMismatch(format!(
@@ -1058,18 +1182,106 @@ pub fn validate_mint_tx(
         carrier_value_sats: carrier.value,
         carrier_script_pubkey: carrier.script_pubkey.clone(),
         commitment: expected_commitment,
+        auth_outpoint,
+        auth_block_height,
+        auth_value_sats,
     })
 }
 
-/// Predicate used during the stateless duplicate-mint chain scan: returns `true`
-/// iff `tx` is a valid mint claiming `(descriptor, lock_outpoint, amount)`.
-pub fn is_valid_mint_for_lock(
+/// Cryptographically verify a BIP-143 `SIGHASH_ALL` (`0x01`) P2WPKH witness on
+/// `tx.inputs[input_index]` against `expected_pubkey_hash` and `prevout_value_sats`.
+fn verify_p2wpkh_sighash_all_witness(
+    tx: &Transaction,
+    input_index: usize,
+    expected_pubkey_hash: &[u8; 20],
+    prevout_value_sats: u64,
+    context_label: &str,
+) -> Result<(), String> {
+    let inp = tx
+        .inputs
+        .get(input_index)
+        .ok_or_else(|| format!("{context_label} input {input_index} missing"))?;
+    if inp.witness.len() != 2 {
+        return Err(format!(
+            "P2WPKH witness must have exactly 2 items, got {}",
+            inp.witness.len()
+        ));
+    }
+    let sig_with_hashtype = &inp.witness[0];
+    let pubkey_bytes = &inp.witness[1];
+    if pubkey_bytes.len() != 33 {
+        return Err(format!(
+            "P2WPKH witness pubkey must be 33-byte compressed SEC1, got {} bytes",
+            pubkey_bytes.len()
+        ));
+    }
+    let mut pk33 = [0u8; 33];
+    pk33.copy_from_slice(pubkey_bytes);
+    validate_compressed_pubkey(&pk33)?;
+    if hash160(&pk33) != *expected_pubkey_hash {
+        return Err(format!(
+            "witness public key HASH160 does not match expected {context_label} P2WPKH scriptPubKey"
+        ));
+    }
+
+    if sig_with_hashtype.len() < 9 || sig_with_hashtype.len() > 73 {
+        return Err(format!(
+            "invalid witness signature length {}",
+            sig_with_hashtype.len()
+        ));
+    }
+    let (&hashtype, der) = sig_with_hashtype
+        .split_last()
+        .expect("checked sig_with_hashtype.len() >= 9");
+    if hashtype as u32 != SIGHASH_ALL {
+        return Err(format!(
+            "{context_label} signature must use SIGHASH_ALL (0x01), got 0x{hashtype:02x}"
+        ));
+    }
+    let sighash =
+        try_bip143_p2wpkh_sighash(tx, input_index, expected_pubkey_hash, prevout_value_sats)?;
+    let sig_ok = verify_ecdsa_der(&pk33, &sighash, der)?;
+    if !sig_ok {
+        return Err(format!(
+            "ECDSA signature verification failed against {context_label}"
+        ));
+    }
+    Ok(())
+}
+
+/// Strictly validate a signed, owner-authorized mint transaction for
+/// `(descriptor, lock_outpoint, amount)`:
+/// - `1..=MAX_MINT_INPUTS` non-coinbase unique inputs;
+/// - `input 0` spends a P2WPKH UTXO controlled by `descriptor.initial_owner_pubkey_hash`
+///   with empty `scriptSig` and a valid 2-item BIP-143 `SIGHASH_ALL` (`0x01`)
+///   ECDSA witness over `auth_value_sats`, binding all inputs and all outputs
+///   (including the exact `carrier_value_sats` and the `MCOA` mint commitment
+///   for this exact `lock_outpoint`);
+/// - strict mint outputs:
+///   - `output 0`: P2WPKH carrier paying `descriptor.initial_owner_script_pubkey` (`>= 546` sats),
+///   - `output 1`: zero-value 51-byte `MCOA` v1 mint `OP_RETURN` matching [`compute_mint_commitment`],
+///   - optional `output 2`: non-dust standard spendable BTC change (never `OP_RETURN`).
+pub fn validate_mint_tx(
     tx: &Transaction,
     descriptor: &LockDescriptor,
     lock_outpoint: CanonicalOutpoint,
     amount: u64,
-) -> bool {
-    validate_mint_tx(tx, descriptor, lock_outpoint, amount).is_ok()
+) -> Result<ValidatedMint, OutputAssetError> {
+    let vmint = validate_unsigned_mint_tx(tx, descriptor, lock_outpoint, amount)?;
+    if !tx.inputs[0].script_sig.is_empty() {
+        return Err(OutputAssetError::InvalidMintAuthorization(
+            "mint input 0 P2WPKH authorization spend must have empty scriptSig".to_string(),
+        ));
+    }
+    verify_p2wpkh_sighash_all_witness(
+        tx,
+        0,
+        &descriptor.initial_owner_pubkey_hash,
+        vmint.auth_value_sats,
+        "initial owner",
+    )
+    .map_err(OutputAssetError::InvalidMintAuthorization)?;
+    Ok(vmint)
 }
 
 /// Verified fields extracted from a valid transfer transaction.
@@ -1179,53 +1391,14 @@ pub fn validate_transfer_tx(
     }
 
     // Cryptographically verify P2WPKH witness ownership (`SIGHASH_ALL` required).
-    if inp.witness.len() != 2 {
-        return Err(OutputAssetError::InvalidWitnessSignature(format!(
-            "P2WPKH witness must have exactly 2 items, got {}",
-            inp.witness.len()
-        )));
-    }
-    let sig_with_hashtype = &inp.witness[0];
-    let pubkey_bytes = &inp.witness[1];
-    if pubkey_bytes.len() != 33 {
-        return Err(OutputAssetError::InvalidWitnessSignature(format!(
-            "P2WPKH witness pubkey must be 33-byte compressed SEC1, got {} bytes",
-            pubkey_bytes.len()
-        )));
-    }
-    let mut pk33 = [0u8; 33];
-    pk33.copy_from_slice(pubkey_bytes);
-    validate_compressed_pubkey(&pk33).map_err(OutputAssetError::InvalidWitnessSignature)?;
-    if hash160(&pk33) != prev_pkh {
-        return Err(OutputAssetError::InvalidWitnessSignature(
-            "witness public key HASH160 does not match previous carrier P2WPKH scriptPubKey"
-                .to_string(),
-        ));
-    }
-
-    if sig_with_hashtype.len() < 9 || sig_with_hashtype.len() > 73 {
-        return Err(OutputAssetError::InvalidWitnessSignature(format!(
-            "invalid witness signature length {}",
-            sig_with_hashtype.len()
-        )));
-    }
-    let (&hashtype, der) = sig_with_hashtype
-        .split_last()
-        .expect("checked sig_with_hashtype.len() >= 9");
-    if hashtype as u32 != SIGHASH_ALL {
-        return Err(OutputAssetError::InvalidWitnessSignature(format!(
-            "transfer signature must use SIGHASH_ALL (0x01), got 0x{hashtype:02x}"
-        )));
-    }
-    let sighash = try_bip143_p2wpkh_sighash(tx, 0, &prev_pkh, prev_carrier_value_sats)
-        .map_err(OutputAssetError::InvalidWitnessSignature)?;
-    let sig_ok = verify_ecdsa_der(&pk33, &sighash, der)
-        .map_err(OutputAssetError::InvalidWitnessSignature)?;
-    if !sig_ok {
-        return Err(OutputAssetError::InvalidWitnessSignature(
-            "ECDSA signature verification failed against previous carrier".to_string(),
-        ));
-    }
+    verify_p2wpkh_sighash_all_witness(
+        tx,
+        0,
+        &prev_pkh,
+        prev_carrier_value_sats,
+        "previous carrier",
+    )
+    .map_err(OutputAssetError::InvalidWitnessSignature)?;
 
     let txid = tx_display_txid_bytes(tx);
     Ok(ValidatedTransfer {
@@ -1273,19 +1446,28 @@ pub fn build_unsigned_lock_tx(
     build_simple_send(&req).map_err(OutputAssetError::Wire)
 }
 
-/// Construct an unsigned strict mint transaction (`output 0` = P2WPKH carrier,
-/// `output 1` = `MCOA` v1 commitment, optional `output 2` = BTC change).
+/// Construct an unsigned strict owner-authorized mint transaction (`input 0` =
+/// initial owner's confirmed P2WPKH UTXO at `funding_block_height`, `output 0` =
+/// P2WPKH carrier, `output 1` = 51-byte `MCOA` v1 mint `OP_RETURN`, optional
+/// `output 2` = BTC change).
 /// Returns `(unsigned_tx, commitment)`.
+#[allow(clippy::too_many_arguments)]
 pub fn build_unsigned_mint_tx(
     descriptor: &LockDescriptor,
     lock_outpoint: CanonicalOutpoint,
     amount: u64,
     funding_outpoint: CanonicalOutpoint,
+    funding_block_height: u32,
     funding_value_sats: u64,
     carrier_value_sats: u64,
     fee_sats: u64,
     change_script_pubkey: &[u8],
 ) -> Result<(Transaction, [u8; 32]), OutputAssetError> {
+    if funding_block_height == 0 {
+        return Err(OutputAssetError::InvalidMintAuthorization(
+            "funding_block_height must be >= 1".to_string(),
+        ));
+    }
     if carrier_value_sats < DUST_LIMIT_SATS {
         return Err(OutputAssetError::InvalidMintShape(format!(
             "carrier_value_sats {carrier_value_sats} < dust ({DUST_LIMIT_SATS})"
@@ -1319,6 +1501,9 @@ pub fn build_unsigned_mint_tx(
         0,
         carrier_value_sats,
         &descriptor.initial_owner_script_pubkey,
+        funding_outpoint,
+        funding_block_height,
+        funding_value_sats,
     )?;
 
     let mut outputs = vec![
@@ -1328,7 +1513,11 @@ pub fn build_unsigned_mint_tx(
         },
         TxOut {
             value: 0,
-            script_pubkey: mcoa_opreturn_script(&commitment),
+            script_pubkey: mcoa_mint_opreturn_script(
+                &commitment,
+                funding_block_height,
+                funding_value_sats,
+            ),
         },
     ];
     let remainder = funding_value_sats - needed;
@@ -1351,8 +1540,8 @@ pub fn build_unsigned_mint_tx(
         lock_time: 0,
     };
 
-    // Self-check our unsigned mint transaction shape before returning.
-    let _ = validate_mint_tx(&tx, descriptor, lock_outpoint, amount)?;
+    // Self-check our unsigned mint transaction shape & commitment before returning.
+    let _ = validate_unsigned_mint_tx(&tx, descriptor, lock_outpoint, amount)?;
     Ok((tx, commitment))
 }
 
@@ -1996,15 +2185,18 @@ mod tests {
             lock_op,
             250_000_000,
             CanonicalOutpoint::new([0x02; 32], 1),
+            105,
             80_000,
             DEFAULT_INITIAL_CARRIER_SATS,
             1_000,
             &sender_addr.script_pubkey(),
         )
         .unwrap();
-        sign_p2wpkh_input(&mut mint_tx, 0, 80_000, &sender_sk).unwrap();
+        sign_p2wpkh_input(&mut mint_tx, 0, 80_000, &alice_sk).unwrap();
         let vmint = validate_mint_tx(&mint_tx, &desc, lock_op, 250_000_000).unwrap();
         assert_eq!(vmint.commitment, mint_commit);
+        assert_eq!(vmint.auth_block_height, 105);
+        assert_eq!(vmint.auth_value_sats, 80_000);
 
         let (mut xfer_tx, xfer_sats, xfer_commit) = build_unsigned_transfer_tx(
             AssetNetwork::Regtest,
@@ -2143,6 +2335,125 @@ mod tests {
         assert!(matches!(
             AssetProof::decode(&oversized),
             Err(OutputAssetError::ProofTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn mint_owner_authorization_rejects_griefing_replay_missing_and_non_sighash_all() {
+        let gen = sample_genesis();
+        let griefer_sk = SecretKey::from_bytes([0x19; 32], Network::Regtest).unwrap();
+        let alice_sk = SecretKey::from_bytes([0x29; 32], Network::Regtest).unwrap();
+        let alice_spk = p2wpkh_script_pubkey(&hash160(&alice_sk.compressed_pubkey()));
+        let griefer_spk = p2wpkh_script_pubkey(&hash160(&griefer_sk.compressed_pubkey()));
+
+        let desc = derive_lock_descriptor(AssetNetwork::Regtest, &gen, 1, &alice_spk).unwrap();
+        let lock_a = CanonicalOutpoint::new([0x41; 32], 2);
+        let lock_b = CanonicalOutpoint::new([0x42; 32], 2);
+        let auth_op = CanonicalOutpoint::new([0x51; 32], 0);
+
+        // 1. Missing witness (unsigned mint) MUST fail closed.
+        let (unsigned_mint, _) = build_unsigned_mint_tx(
+            &desc,
+            lock_a,
+            100_000_000,
+            auth_op,
+            110,
+            80_000,
+            DEFAULT_INITIAL_CARRIER_SATS,
+            1_000,
+            &alice_spk,
+        )
+        .unwrap();
+        assert!(matches!(
+            validate_mint_tx(&unsigned_mint, &desc, lock_a, 100_000_000),
+            Err(OutputAssetError::InvalidMintAuthorization(_))
+        ));
+
+        // 2. Legacy 37-byte MCOA OP_RETURN missing 12-byte owner authorization metadata MUST fail closed.
+        let mut missing_meta_tx = unsigned_mint.clone();
+        missing_meta_tx.outputs[1].script_pubkey = mcoa_opreturn_script(&[0x77; 32]);
+        sign_p2wpkh_input(&mut missing_meta_tx, 0, 80_000, &alice_sk).unwrap();
+        assert!(matches!(
+            validate_mint_tx(&missing_meta_tx, &desc, lock_a, 100_000_000),
+            Err(OutputAssetError::InvalidMintAuthorization(_))
+        ));
+
+        // 3. Third-party griefer signing a self-consistently committed 546-sat dust carrier
+        // (and a 50,000-sat carrier) paying the true owner `alice_spk` MUST be rejected.
+        for grief_sats in [DUST_LIMIT_SATS, DEFAULT_INITIAL_CARRIER_SATS] {
+            let (mut grief_tx, _) = build_unsigned_mint_tx(
+                &desc,
+                lock_a,
+                100_000_000,
+                CanonicalOutpoint::new([0x61; 32], 0),
+                110,
+                80_000,
+                grief_sats,
+                1_000,
+                &griefer_spk,
+            )
+            .unwrap();
+            sign_p2wpkh_input(&mut grief_tx, 0, 80_000, &griefer_sk).unwrap();
+            assert!(matches!(
+                validate_mint_tx(&grief_tx, &desc, lock_a, 100_000_000),
+                Err(OutputAssetError::InvalidMintAuthorization(_))
+            ));
+        }
+
+        // 4. Valid owner-signed mint passes:
+        let mut valid_mint = unsigned_mint.clone();
+        sign_p2wpkh_input(&mut valid_mint, 0, 80_000, &alice_sk).unwrap();
+        validate_mint_tx(&valid_mint, &desc, lock_a, 100_000_000).unwrap();
+
+        // 5. Replayed owner witness from `lock_a` onto `lock_b` (same owner key, same auth input)
+        // MUST fail because `lock_outpoint` is bound inside the MCOA commitment signed by SIGHASH_ALL.
+        let (mut replay_tx, _) = build_unsigned_mint_tx(
+            &desc,
+            lock_b,
+            100_000_000,
+            auth_op,
+            110,
+            80_000,
+            DEFAULT_INITIAL_CARRIER_SATS,
+            1_000,
+            &alice_spk,
+        )
+        .unwrap();
+        replay_tx.inputs[0].witness = valid_mint.inputs[0].witness.clone();
+        assert!(matches!(
+            validate_mint_tx(&replay_tx, &desc, lock_b, 100_000_000),
+            Err(OutputAssetError::InvalidMintAuthorization(_))
+        ));
+
+        // 6. Every non-SIGHASH_ALL mode (`SIGHASH_NONE`, `SIGHASH_SINGLE`, `ANYONECANPAY`) MUST fail.
+        for bad_hashtype in [0x00u8, 0x02, 0x03, 0x81, 0x82, 0x83] {
+            let mut bad_sh = valid_mint.clone();
+            let last = bad_sh.inputs[0].witness[0].len() - 1;
+            bad_sh.inputs[0].witness[0][last] = bad_hashtype;
+            assert!(matches!(
+                validate_mint_tx(&bad_sh, &desc, lock_a, 100_000_000),
+                Err(OutputAssetError::InvalidMintAuthorization(_))
+            ));
+        }
+
+        // 7. Third-party mutating carrier value from 50,000 down to 546 sats after owner signing
+        // (even after recomputing the MCOA commitment OP_RETURN) invalidates the SIGHASH_ALL witness.
+        let (mut downgraded_carrier_tx, _) = build_unsigned_mint_tx(
+            &desc,
+            lock_a,
+            100_000_000,
+            auth_op,
+            110,
+            80_000,
+            DUST_LIMIT_SATS,
+            1_000,
+            &alice_spk,
+        )
+        .unwrap();
+        downgraded_carrier_tx.inputs[0].witness = valid_mint.inputs[0].witness.clone();
+        assert!(matches!(
+            validate_mint_tx(&downgraded_carrier_tx, &desc, lock_a, 100_000_000),
+            Err(OutputAssetError::InvalidMintAuthorization(_))
         ));
     }
 }

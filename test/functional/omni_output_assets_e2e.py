@@ -44,6 +44,12 @@ to confirm merkle-checked raw-block inclusion via `RpcChainView` + `parse_block`
   6. Reuse after spend: previous owner's proof fails `verify` immediately (even
      once spent only in the mempool, and after confirmation), and a spent carrier
      cannot be transferred again.
+  7. First-mint griefing & owner-authorization enforcement: non-owner funding
+     UTXO refused before WAL claim; earlier mined third-party 546-sat dust and
+     50,000-sat griefing mints, non-`SIGHASH_ALL` (`ALL|ANYONECANPAY`) mints,
+     and missing-metadata legacy `MCOA` mints are all rejected by `finalize-mint`
+     and fresh stateless `verify`, after which the initial owner's valid mint
+     for the same lock becomes canonical, verifies cleanly, and transfers normally.
 
 If `MASTERCOIN_OUTPUT_ASSETS` is missing when `CI` is set, this test FAILS
 instead of skipping so CI coverage can never silently disappear.
@@ -106,6 +112,10 @@ def py_compute_mint_commitment(
     amount_atomic: int,
     carrier_sats: int,
     carrier_spk: bytes,
+    auth_txid_hex: str,
+    auth_vout: int,
+    auth_block_height: int,
+    auth_value_sats: int,
 ) -> bytes:
     pre = (
         b"Mastercoin/one-way/v1/commitment"
@@ -120,8 +130,25 @@ def py_compute_mint_commitment(
         + lp_bytes(struct.pack(">I", 0))
         + lp_bytes(struct.pack(">Q", carrier_sats))
         + lp_bytes(carrier_spk)
+        + lp_bytes(bytes.fromhex(auth_txid_hex))
+        + lp_bytes(struct.pack(">I", auth_vout))
+        + lp_bytes(struct.pack(">I", auth_block_height))
+        + lp_bytes(struct.pack(">Q", auth_value_sats))
     )
     return hashlib.sha256(pre).digest()
+
+
+def py_mcoa_mint_payload_hex(
+    commitment: bytes,
+    auth_block_height: int,
+    auth_value_sats: int,
+) -> str:
+    return (
+        MCOA_MARKER
+        + b"\x01"
+        + commitment
+        + struct.pack(">IQ", auth_block_height, auth_value_sats)
+    ).hex()
 
 
 def py_compute_transfer_commitment(
@@ -325,6 +352,10 @@ class OmniOutputAssetsE2ETest(BitcoinTestFramework):
         info = self.nodes[0].getaddressinfo(addr)
         return bytes.fromhex(info["scriptPubKey"])
 
+    def tx_height(self, txid: str) -> int:
+        bhash = self.nodes[0].gettransaction(txid)["blockhash"]
+        return self.nodes[0].getblock(bhash)["height"]
+
     def run_test(self):
         self.cli_bin = self._resolve_cli_binary()
         node = self.nodes[0]
@@ -368,17 +399,18 @@ class OmniOutputAssetsE2ETest(BitcoinTestFramework):
         assert_equal(node.omni_getproperty(nft_id)["non-fungibletoken"], True)
 
         # Pre-allocate isolated BTC funding UTXOs so wallet coin selection stays clean.
+        # Mint-funding UTXOs belong to the committed initial owner (`alice_addr`).
         sender_lock1_utxo = self.alloc_isolated_utxo(sender_addr, 250_000)
-        mint1_fund_utxo = self.alloc_isolated_utxo(change_addr, 200_000)
-        dup_mint_fund_utxo = self.alloc_isolated_utxo(change_addr, 200_000)
-        mint2_fund_utxo = self.alloc_isolated_utxo(change_addr, 200_000)
-        bad_amt_hi_utxo = self.alloc_isolated_utxo(change_addr, 200_000)
-        bad_amt_lo_utxo = self.alloc_isolated_utxo(change_addr, 200_000)
-        bad_prop_utxo = self.alloc_isolated_utxo(change_addr, 200_000)
+        mint1_fund_utxo = self.alloc_isolated_utxo(alice_addr, 200_000)
+        dup_mint_fund_utxo = self.alloc_isolated_utxo(alice_addr, 200_000)
+        mint2_fund_utxo = self.alloc_isolated_utxo(alice_addr, 200_000)
+        bad_amt_hi_utxo = self.alloc_isolated_utxo(alice_addr, 200_000)
+        bad_amt_lo_utxo = self.alloc_isolated_utxo(alice_addr, 200_000)
+        bad_prop_utxo = self.alloc_isolated_utxo(alice_addr, 200_000)
         wrong_xfer_utxo = self.alloc_isolated_utxo(alice_addr, 60_000)
         extra_in_utxo_a = self.alloc_isolated_utxo(alice_addr, 60_000)
         extra_in_utxo_b = self.alloc_isolated_utxo(alice_addr, 60_000)
-        foreign_mint_utxo = self.alloc_isolated_utxo(change_addr, 200_000)
+        foreign_mint_utxo = self.alloc_isolated_utxo(alice_addr, 200_000)
 
         # =====================================================================
         # 1. POSITIVE FLOW: Lock -> 6 confs -> Mint -> Alice -> Bob -> Carol
@@ -776,7 +808,8 @@ class OmniOutputAssetsE2ETest(BitcoinTestFramework):
         )
         assert "duplicate lock claim" in err_dup_onchain_precheck, err_dup_onchain_precheck
 
-        # Mine a second syntactically+cryptographically valid mint on chain for lock1:
+        # Mine a second syntactically+cryptographically valid owner-authorized mint on chain for lock1:
+        dup_auth_height = self.tx_height(dup_mint_fund_utxo[0])
         dup_commit = py_compute_mint_commitment(
             "regtest",
             genesis_hex,
@@ -786,12 +819,20 @@ class OmniOutputAssetsE2ETest(BitcoinTestFramework):
             LOCK1_AMOUNT,
             45_000,
             alice_spk,
+            dup_mint_fund_utxo[0],
+            dup_mint_fund_utxo[1],
+            dup_auth_height,
+            dup_mint_fund_utxo[2],
         )
         dup_raw = node.createrawtransaction(
             [{"txid": dup_mint_fund_utxo[0], "vout": dup_mint_fund_utxo[1]}],
             [
                 {alice_addr: Decimal("0.00045000")},
-                {"data": (MCOA_MARKER + b"\x01" + dup_commit).hex()},
+                {
+                    "data": py_mcoa_mint_payload_hex(
+                        dup_commit, dup_auth_height, dup_mint_fund_utxo[2]
+                    )
+                },
                 {change_addr: Decimal("0.00154000")},
             ],
         )
@@ -901,6 +942,7 @@ class OmniOutputAssetsE2ETest(BitcoinTestFramework):
                 expect_ok=False,
             )
             # Crafted on-chain mint + candidate proof ALSO rejected by stateless `verify`:
+            bad_auth_height = self.tx_height(utxo[0])
             bad_c = py_compute_mint_commitment(
                 "regtest",
                 genesis_hex,
@@ -910,12 +952,16 @@ class OmniOutputAssetsE2ETest(BitcoinTestFramework):
                 claimed_amt,
                 40_000,
                 alice_spk,
+                utxo[0],
+                utxo[1],
+                bad_auth_height,
+                utxo[2],
             )
             bad_raw = node.createrawtransaction(
                 [{"txid": utxo[0], "vout": utxo[1]}],
                 [
                     {alice_addr: Decimal("0.00040000")},
-                    {"data": (MCOA_MARKER + b"\x01" + bad_c).hex()},
+                    {"data": py_mcoa_mint_payload_hex(bad_c, bad_auth_height, utxo[2])},
                     {change_addr: Decimal("0.00159000")},
                 ],
             )
@@ -1123,6 +1169,7 @@ class OmniOutputAssetsE2ETest(BitcoinTestFramework):
             for o in fl_dec["vout"]
             if o["scriptPubKey"].get("address") == foreign_p2sh_addr
         )
+        fm_auth_height = self.tx_height(foreign_mint_utxo[0])
         foreign_commit = py_compute_mint_commitment(
             "test",
             TESTNET_GENESIS_HEX,
@@ -1132,12 +1179,20 @@ class OmniOutputAssetsE2ETest(BitcoinTestFramework):
             50_000_000,
             42_000,
             alice_spk,
+            foreign_mint_utxo[0],
+            foreign_mint_utxo[1],
+            fm_auth_height,
+            foreign_mint_utxo[2],
         )
         fm_raw = node.createrawtransaction(
             [{"txid": foreign_mint_utxo[0], "vout": foreign_mint_utxo[1]}],
             [
                 {alice_addr: Decimal("0.00042000")},
-                {"data": (MCOA_MARKER + b"\x01" + foreign_commit).hex()},
+                {
+                    "data": py_mcoa_mint_payload_hex(
+                        foreign_commit, fm_auth_height, foreign_mint_utxo[2]
+                    )
+                },
                 {change_addr: Decimal("0.00157000")},
             ],
         )
@@ -1205,13 +1260,12 @@ class OmniOutputAssetsE2ETest(BitcoinTestFramework):
         # =====================================================================
         self.log.info("Negative 2: unconfirmed lock, reorged transfer, and reorged lock")
         reorg_sender = node.getnewaddress(address_type="bech32")
+        reorg_owner = node.getnewaddress(address_type="bech32")
         node.omni_send(crowdsale_buyer, reorg_sender, 1, "1.00000000")
         self.mine_blocks(1)
         reorg_lock_utxo = self.alloc_isolated_utxo(reorg_sender, 250_000)
-        reorg_mint_utxo = self.alloc_isolated_utxo(change_addr, 200_000)
-        post_reorg_mint_utxo = self.alloc_isolated_utxo(change_addr, 200_000)
-
-        reorg_owner = node.getnewaddress(address_type="bech32")
+        reorg_mint_utxo = self.alloc_isolated_utxo(reorg_owner, 200_000)
+        post_reorg_mint_utxo = self.alloc_isolated_utxo(reorg_owner, 200_000)
         reorg_built_lock, _ = self.run_cli(
             "build-lock",
             "--property-id",
@@ -1404,6 +1458,332 @@ class OmniOutputAssetsE2ETest(BitcoinTestFramework):
             change_addr,
             expect_ok=False,
         )
+
+        # =====================================================================
+        # NEGATIVE CASE 7: First-mint griefing & owner-authorization enforcement
+        # =====================================================================
+        self.log.info(
+            "Negative 7: earlier mined 546-sat and unauthorized griefing mints rejected; "
+            "owner's later valid mint becomes canonical and transfers normally"
+        )
+        grief_lock_sender_utxo = self.alloc_isolated_utxo(sender_addr, 250_000)
+        eve_grief_546_utxo = self.alloc_isolated_utxo(eve_addr, 100_000)
+        eve_grief_50k_utxo = self.alloc_isolated_utxo(eve_addr, 100_000)
+        bob_acp_utxo = self.alloc_isolated_utxo(bob_addr, 100_000)
+        bob_legacy_utxo = self.alloc_isolated_utxo(bob_addr, 100_000)
+        bob_valid_mint_utxo = self.alloc_isolated_utxo(bob_addr, 200_000)
+
+        GRIEF_LOCK_AMOUNT = 125_000_000  # 1.25000000 MSC locked for initial owner `bob_addr`
+        grief_built_lock, _ = self.run_cli(
+            "build-lock",
+            "--property-id",
+            "1",
+            "--amount-atomic",
+            str(GRIEF_LOCK_AMOUNT),
+            "--owner-address",
+            bob_addr,
+            "--sender-utxo",
+            f"{grief_lock_sender_utxo[0]}:{grief_lock_sender_utxo[1]}:{grief_lock_sender_utxo[2]}:p2wpkh",
+            "--change-address",
+            sender_addr,
+        )
+        bob_lock_addr = grief_built_lock["lock_address"]
+        grief_lock_vout = int(grief_built_lock["lock_vout"])
+        grief_lock_txid, _ = self.sign_and_send(grief_built_lock["unsigned_tx_hex"])
+        grief_lock_op = f"{grief_lock_txid}:{grief_lock_vout}"
+        grief_lock_blocks = self.mine_blocks(6)
+        grief_lock_bhash = grief_lock_blocks[0]
+        grief_lock_height = node.getblock(grief_lock_bhash)["height"]
+        self.assert_locked_balance(bob_lock_addr, 1, "1.25000000")
+
+        grief_wal = os.path.join(self.options.tmpdir, "grief_claims.wal")
+        # 7a. `build-mint` refuses a non-owner funding UTXO (`eve_addr`) WITHOUT claiming the WAL:
+        _, err_non_owner_cli = self.run_cli(
+            "build-mint",
+            "--state",
+            grief_wal,
+            "--lock-outpoint",
+            grief_lock_op,
+            "--property-id",
+            "1",
+            "--amount-atomic",
+            str(GRIEF_LOCK_AMOUNT),
+            "--owner-address",
+            bob_addr,
+            "--funding-utxo",
+            f"{eve_grief_546_utxo[0]}:{eve_grief_546_utxo[1]}:{eve_grief_546_utxo[2]}",
+            "--change-address",
+            eve_addr,
+            "--carrier-sats",
+            "546",
+            expect_ok=False,
+        )
+        assert "invalid mint owner authorization" in err_non_owner_cli, err_non_owner_cli
+
+        # 7b. Before Bob mints, mine FOUR griefing / non-conforming mints on the real regtest node:
+        # (1) Eve's self-consistently committed 546-sat minimal dust carrier paying `bob_addr`:
+        eve_546_auth_h = self.tx_height(eve_grief_546_utxo[0])
+        grief_546_commit = py_compute_mint_commitment(
+            "regtest",
+            genesis_hex,
+            grief_lock_txid,
+            grief_lock_vout,
+            1,
+            GRIEF_LOCK_AMOUNT,
+            546,
+            bob_spk,
+            eve_grief_546_utxo[0],
+            eve_grief_546_utxo[1],
+            eve_546_auth_h,
+            eve_grief_546_utxo[2],
+        )
+        grief_546_raw = node.createrawtransaction(
+            [{"txid": eve_grief_546_utxo[0], "vout": eve_grief_546_utxo[1]}],
+            [
+                {bob_addr: Decimal("0.00000546")},
+                {
+                    "data": py_mcoa_mint_payload_hex(
+                        grief_546_commit, eve_546_auth_h, eve_grief_546_utxo[2]
+                    )
+                },
+                {eve_addr: Decimal("0.00098454")},
+            ],
+        )
+        grief_546_txid, grief_546_signed = self.sign_and_send(grief_546_raw)
+
+        # (2) Eve's self-consistently committed 50,000-sat carrier paying `bob_addr` (still unauthorized):
+        eve_50k_auth_h = self.tx_height(eve_grief_50k_utxo[0])
+        grief_50k_commit = py_compute_mint_commitment(
+            "regtest",
+            genesis_hex,
+            grief_lock_txid,
+            grief_lock_vout,
+            1,
+            GRIEF_LOCK_AMOUNT,
+            50_000,
+            bob_spk,
+            eve_grief_50k_utxo[0],
+            eve_grief_50k_utxo[1],
+            eve_50k_auth_h,
+            eve_grief_50k_utxo[2],
+        )
+        grief_50k_raw = node.createrawtransaction(
+            [{"txid": eve_grief_50k_utxo[0], "vout": eve_grief_50k_utxo[1]}],
+            [
+                {bob_addr: Decimal("0.00050000")},
+                {
+                    "data": py_mcoa_mint_payload_hex(
+                        grief_50k_commit, eve_50k_auth_h, eve_grief_50k_utxo[2]
+                    )
+                },
+                {eve_addr: Decimal("0.00049000")},
+            ],
+        )
+        grief_50k_txid, grief_50k_signed = self.sign_and_send(grief_50k_raw)
+
+        # (3) Mint signed by Bob's own key, but with `ALL|ANYONECANPAY` (`0x81` != `SIGHASH_ALL`):
+        bob_acp_auth_h = self.tx_height(bob_acp_utxo[0])
+        acp_commit = py_compute_mint_commitment(
+            "regtest",
+            genesis_hex,
+            grief_lock_txid,
+            grief_lock_vout,
+            1,
+            GRIEF_LOCK_AMOUNT,
+            50_000,
+            bob_spk,
+            bob_acp_utxo[0],
+            bob_acp_utxo[1],
+            bob_acp_auth_h,
+            bob_acp_utxo[2],
+        )
+        acp_raw = node.createrawtransaction(
+            [{"txid": bob_acp_utxo[0], "vout": bob_acp_utxo[1]}],
+            [
+                {bob_addr: Decimal("0.00050000")},
+                {
+                    "data": py_mcoa_mint_payload_hex(
+                        acp_commit, bob_acp_auth_h, bob_acp_utxo[2]
+                    )
+                },
+                {change_addr: Decimal("0.00049000")},
+            ],
+        )
+        acp_signed_res = node.signrawtransactionwithwallet(
+            acp_raw, [], "ALL|ANYONECANPAY"
+        )
+        assert_equal(acp_signed_res["complete"], True)
+        acp_signed = acp_signed_res["hex"]
+        acp_txid = node.sendrawtransaction(acp_signed)
+
+        # (4) Mint signed by Bob's key with a legacy 37-byte MCOA OP_RETURN missing authorization data:
+        legacy_opret_raw = node.createrawtransaction(
+            [{"txid": bob_legacy_utxo[0], "vout": bob_legacy_utxo[1]}],
+            [
+                {bob_addr: Decimal("0.00050000")},
+                {"data": (MCOA_MARKER + b"\x01" + acp_commit).hex()},
+                {change_addr: Decimal("0.00049000")},
+            ],
+        )
+        legacy_txid, legacy_signed = self.sign_and_send(legacy_opret_raw)
+
+        grief_bhash = self.mine_blocks(1)[0]
+        grief_height = node.getblock(grief_bhash)["height"]
+        for g_txid in (grief_546_txid, grief_50k_txid, acp_txid, legacy_txid):
+            node.lockunspent(False, [{"txid": g_txid, "vout": 0}])
+
+        # 7c. Every earlier griefing / non-conforming mint MUST be rejected by both
+        # `finalize-mint` and a fresh stateless `verify` process:
+        for label, g_txid, g_signed, g_sats, g_commit in (
+            ("eve_546", grief_546_txid, grief_546_signed, 546, grief_546_commit),
+            ("eve_50k", grief_50k_txid, grief_50k_signed, 50_000, grief_50k_commit),
+            ("bob_acp", acp_txid, acp_signed, 50_000, acp_commit),
+            ("bob_legacy", legacy_txid, legacy_signed, 50_000, acp_commit),
+        ):
+            _, err_fin_grief = self.run_cli(
+                "finalize-mint",
+                "--lock-outpoint",
+                grief_lock_op,
+                "--property-id",
+                "1",
+                "--amount-atomic",
+                str(GRIEF_LOCK_AMOUNT),
+                "--owner-address",
+                bob_addr,
+                "--signed-tx-hex",
+                g_signed,
+                "--mint-block-height",
+                str(grief_height),
+                "--proof-out",
+                os.path.join(self.options.tmpdir, f"never_{label}.proof"),
+                expect_ok=False,
+            )
+            assert "invalid mint owner authorization" in err_fin_grief, err_fin_grief
+
+            g_proof_path = os.path.join(self.options.tmpdir, f"grief_{label}.proof")
+            with open(g_proof_path, "wb") as f:
+                f.write(
+                    py_encode_proof(
+                        version=1,
+                        network_tag="regtest",
+                        genesis_hex=genesis_hex,
+                        lock_txid_hex=grief_lock_txid,
+                        lock_vout=grief_lock_vout,
+                        lock_height=grief_lock_height,
+                        lock_bhash_hex=grief_lock_bhash,
+                        property_id=1,
+                        amount_atomic=GRIEF_LOCK_AMOUNT,
+                        initial_owner_spk=bob_spk,
+                        steps=[
+                            {
+                                "step_type": 1,
+                                "txid_hex": g_txid,
+                                "block_height": grief_height,
+                                "block_hash_hex": grief_bhash,
+                                "carrier_txid_hex": g_txid,
+                                "carrier_vout": 0,
+                                "carrier_sats": g_sats,
+                                "carrier_spk": bob_spk,
+                                "commitment": g_commit,
+                            }
+                        ],
+                    )
+                )
+            _, err_v_grief = self.run_cli(
+                "verify", "--proof", g_proof_path, expect_ok=False
+            )
+            assert "invalid mint owner authorization" in err_v_grief, err_v_grief
+
+        # 7d. Now Bob (the committed initial owner) builds, signs, mines, and finalizes
+        # his valid mint in a LATER block — accepted as canonical and verified statelessly!
+        bob_valid_mint, _ = self.run_cli(
+            "build-mint",
+            "--state",
+            grief_wal,
+            "--lock-outpoint",
+            grief_lock_op,
+            "--property-id",
+            "1",
+            "--amount-atomic",
+            str(GRIEF_LOCK_AMOUNT),
+            "--owner-address",
+            bob_addr,
+            "--funding-utxo",
+            f"{bob_valid_mint_utxo[0]}:{bob_valid_mint_utxo[1]}:{bob_valid_mint_utxo[2]}",
+            "--change-address",
+            change_addr,
+            "--carrier-sats",
+            "50000",
+            "--fee-sats",
+            "1000",
+        )
+        bob_canon_txid, bob_canon_signed = self.sign_and_send(
+            bob_valid_mint["unsigned_tx_hex"]
+        )
+        bob_canon_bhash = self.mine_blocks(1)[0]
+        bob_canon_height = node.getblock(bob_canon_bhash)["height"]
+        node.lockunspent(False, [{"txid": bob_canon_txid, "vout": 0}])
+
+        bob_canon_proof = os.path.join(self.options.tmpdir, "bob_post_grief.proof")
+        self.run_cli(
+            "finalize-mint",
+            "--lock-outpoint",
+            grief_lock_op,
+            "--property-id",
+            "1",
+            "--amount-atomic",
+            str(GRIEF_LOCK_AMOUNT),
+            "--owner-address",
+            bob_addr,
+            "--signed-tx-hex",
+            bob_canon_signed,
+            "--mint-block-height",
+            str(bob_canon_height),
+            "--proof-out",
+            bob_canon_proof,
+        )
+        v_bob_canon, _ = self.run_cli("verify", "--proof", bob_canon_proof)
+        assert_equal(v_bob_canon["verified"], "true")
+        assert_equal(v_bob_canon["steps"], "1")
+        assert_equal(v_bob_canon["current_owner_address"], bob_addr)
+        assert_equal(v_bob_canon["current_carrier_sats"], "50000")
+
+        # 7e. Normal transfer from Bob's canonical mint to Carol succeeds and verifies!
+        bob_to_carol_xfer, _ = self.run_cli(
+            "build-transfer",
+            "--proof",
+            bob_canon_proof,
+            "--to-address",
+            carol_addr,
+            "--fee-sats",
+            "500",
+        )
+        b2c_txid, b2c_signed = self.sign_and_send(bob_to_carol_xfer["unsigned_tx_hex"])
+        b2c_bhash = self.mine_blocks(1)[0]
+        b2c_height = node.getblock(b2c_bhash)["height"]
+        node.lockunspent(False, [{"txid": b2c_txid, "vout": 0}])
+
+        carol_post_grief_proof = os.path.join(
+            self.options.tmpdir, "carol_post_grief.proof"
+        )
+        self.run_cli(
+            "finalize-transfer",
+            "--proof",
+            bob_canon_proof,
+            "--signed-tx-hex",
+            b2c_signed,
+            "--transfer-block-height",
+            str(b2c_height),
+            "--proof-out",
+            carol_post_grief_proof,
+        )
+        v_carol_pg, _ = self.run_cli("verify", "--proof", carol_post_grief_proof)
+        assert_equal(v_carol_pg["verified"], "true")
+        assert_equal(v_carol_pg["steps"], "2")
+        assert_equal(v_carol_pg["current_owner_address"], carol_addr)
+        assert_equal(v_carol_pg["current_carrier_sats"], "49500")
+        assert_equal(v_carol_pg["amount_atomic"], str(GRIEF_LOCK_AMOUNT))
+        self.assert_locked_balance(bob_lock_addr, 1, "1.25000000")
 
         # Meanwhile Carol's earlier unaffected asset still verifies cleanly!
         v_carol_final, _ = self.run_cli("verify", "--proof", carol_proof_path)
