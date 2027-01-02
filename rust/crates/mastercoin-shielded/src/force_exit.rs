@@ -121,6 +121,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use mastercoin_tx::verify_ecdsa_der;
+use mastercoin_wire::address::{Address, AddressKind};
+use mastercoin_wire::pq_hash::{
+    ct_eq_32, verify_hash_merkle_signature, zeroize_bytes, HashMerkleSignature,
+    MAX_HASH_MERKLE_HEIGHT, MIN_HASH_MERKLE_HEIGHT,
+};
+use mastercoin_wire::Network;
+
 use crate::merkle::{hash_node, verify_merkle_proof, MerkleProof, MERKLE_DEPTH};
 use crate::operator::checkpoint_signing_context;
 use crate::secp256k1::{mul_g_ct, AffinePoint, Scalar};
@@ -196,6 +204,17 @@ pub enum ForceExitError {
     /// spent on the path that needs its signature, so constructing
     /// one would permanently burn the vault's BTC (494-F3).
     InvalidPubkey,
+    /// Opt-in QSB post-quantum escape leaf parameters are invalid
+    /// (all-zero root or escape preimage hash, out-of-range tree
+    /// height, or reused hashlock factor / root).
+    InvalidQsbCommitment,
+    /// The 32-byte QSB escape preimage does not hash to the committed
+    /// `escape_preimage_hash`.
+    BadQsbEscapePreimage,
+    /// The revealed `qsb_root`, tree height, or paired `WOTS+-SHA256`
+    /// (`HashMerkle`) signature failed verification against the bound
+    /// escape digest.
+    BadQsbSignature,
 }
 
 impl std::fmt::Display for ForceExitError {
@@ -2046,6 +2065,584 @@ impl L1Harness {
     }
 }
 
+// --- Opt-in Hybrid QSB Post-Quantum Escape Leaf (#306, #751) ---
+//
+// Preserves `VaultDescriptor` byte-for-byte for existing vaults while
+// offering an opt-in P2WSH hybrid upgrade whose `OP_ELSE` unilateral
+// escape branch commits to:
+//   1. `cltv_height` (BIP-65 absolute block-height lock),
+//   2. `exit_preimage_hash` (`SHA256(exit_preimage)`),
+//   3. `escape_preimage_hash` (`SHA256(escape_preimage)`, independent
+//      256-bit pure-hash secret factor),
+//   4. `qsb_root_hash` (`SHA256(qsb_root)`, pinning the 32-byte
+//      `HashMerkleKeypair` / `WOTS+-SHA256` public root on-chain), and
+//   5. `holder_pubkey OP_CHECKSIG` (binding L1 outputs against
+//      classical mempool front-running; Ruling 5 holds on BOTH
+//      branches — no operator-only path exists).
+//
+// Honest security boundary (Bitcoin L1 without soft forks):
+// - L1 Script enforces all five items above inside 14 counted ops and
+//   <= 290 bytes (well under P2WSH's 201-op / 3,600-byte relay policy).
+// - Because Bitcoin Script without `OP_CAT`/`OP_CTV`/`OP_CSFS` cannot
+//   verify a 67-chain `WOTS+-SHA256` signature inside 201 ops, full
+//   post-quantum signature verification over the exit digest (binding
+//   network, vault outpoint, script hash, denomination, CLTV, sequence,
+//   nullifier, payout/anchor scripts & amounts, fee, and BIP-143
+//   sighash) is enforced by the paired verifier
+//   (`verify_qsb_escape_spend` / `verify_qsb_escape_l1_stack` /
+//   `exit_wallet::audit_signed_qsb_escape_exit_with_fee_rate`).
+// - In-flight mempool resistance against a live CRQC simultaneously
+//   breaking ECDSA and reading broadcast preimages requires either
+//   private miner submission or the standalone 201-op `mastercoin-pqsb`
+//   Distance Puzzle lock (issue #65).
+
+/// Domain separation tag for paired `WOTS+-SHA256` escape digests.
+pub const QSB_ESCAPE_DIGEST_DOMAIN: &[u8] = b"Mastercoin:QsbVaultEscape:v1";
+/// Bitcoin Core `SIGHASH_ALL` byte appended to the holder ECDSA sig.
+const QSB_SIGHASH_ALL: u8 = 0x01;
+/// Exact witness stack item count on the `OP_ELSE` QSB escape branch:
+/// `[sig, qsb_root, escape_preimage, exit_preimage, "", witness_script]`.
+pub const QSB_ESCAPE_WITNESS_STACK_LEN: usize = 6;
+/// Standard P2WSH witness-script byte ceiling (Bitcoin Core policy).
+pub const QSB_MAX_STANDARD_WITNESS_SCRIPT_SIZE: usize = 3_600;
+/// Standard P2WSH counted-op ceiling (Bitcoin Core policy).
+pub const QSB_MAX_STANDARD_WITNESS_SCRIPT_OPS: usize = 201;
+
+/// Pure-hash scheme pinned by a [`QsbEscapeLeaf`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum QsbEscapeScheme {
+    /// `mastercoin_wire::pq_hash::HashMerkleKeypair` (`WOTS+-SHA256`,
+    /// tree height `1..=10`, 32-byte public Merkle root).
+    HashMerkleWotsSha256 = 0x01,
+}
+
+/// Public commitment parameters for the opt-in QSB post-quantum escape
+/// leaf. Holds no secret material; all fields are private so every
+/// construction path validates non-zero commitments, tree-height bounds,
+/// and strict domain/factor separation against `exit_preimage_hash`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QsbEscapeLeaf {
+    scheme: QsbEscapeScheme,
+    qsb_root: [u8; 32],
+    qsb_root_hash: [u8; 32],
+    escape_preimage_hash: [u8; 32],
+    tree_height: u8,
+}
+
+impl QsbEscapeLeaf {
+    pub fn new(
+        qsb_root: [u8; 32],
+        tree_height: u8,
+        escape_preimage_hash: [u8; 32],
+    ) -> FxResult<Self> {
+        let leaf = Self {
+            scheme: QsbEscapeScheme::HashMerkleWotsSha256,
+            qsb_root,
+            qsb_root_hash: sha256(&qsb_root),
+            escape_preimage_hash,
+            tree_height,
+        };
+        leaf.validate_standalone()?;
+        Ok(leaf)
+    }
+
+    pub fn scheme(&self) -> QsbEscapeScheme {
+        self.scheme
+    }
+    pub fn qsb_root(&self) -> &[u8; 32] {
+        &self.qsb_root
+    }
+    /// `SHA256(qsb_root)`, committed on-chain in the `OP_ELSE` script.
+    pub fn qsb_root_hash(&self) -> &[u8; 32] {
+        &self.qsb_root_hash
+    }
+    /// `SHA256(escape_preimage)`, independent hashlock secret factor.
+    pub fn escape_preimage_hash(&self) -> &[u8; 32] {
+        &self.escape_preimage_hash
+    }
+    pub fn tree_height(&self) -> u8 {
+        self.tree_height
+    }
+
+    fn validate_standalone(&self) -> FxResult<()> {
+        if ct_eq_32(&self.qsb_root, &[0u8; 32])
+            || ct_eq_32(&self.escape_preimage_hash, &[0u8; 32])
+        {
+            return Err(ForceExitError::InvalidQsbCommitment);
+        }
+        if !(MIN_HASH_MERKLE_HEIGHT..=MAX_HASH_MERKLE_HEIGHT).contains(&self.tree_height) {
+            return Err(ForceExitError::InvalidQsbCommitment);
+        }
+        if !ct_eq_32(&sha256(&self.qsb_root), &self.qsb_root_hash) {
+            return Err(ForceExitError::InvalidQsbCommitment);
+        }
+        // Prevent reusing the public QSB root (or its hash) as the
+        // secret escape preimage hashlock.
+        if ct_eq_32(&self.escape_preimage_hash, &self.qsb_root)
+            || ct_eq_32(&self.escape_preimage_hash, &self.qsb_root_hash)
+        {
+            return Err(ForceExitError::InvalidQsbCommitment);
+        }
+        Ok(())
+    }
+
+    /// Validate leaf parameters and confirm strict separation from the
+    /// parent vault's `exit_preimage_hash`.
+    pub fn validate_for_vault(&self, vault: &VaultDescriptor) -> FxResult<()> {
+        self.validate_standalone()?;
+        let exit_hash = vault.exit_preimage_hash();
+        if ct_eq_32(exit_hash, &[0u8; 32])
+            || ct_eq_32(&self.escape_preimage_hash, exit_hash)
+            || ct_eq_32(exit_hash, &self.qsb_root)
+            || ct_eq_32(exit_hash, &self.qsb_root_hash)
+        {
+            return Err(ForceExitError::InvalidQsbCommitment);
+        }
+        Ok(())
+    }
+}
+
+/// Opt-in P2WSH shielded vault descriptor pairing the existing
+/// [`VaultDescriptor`] with a [`QsbEscapeLeaf`]. Leaves
+/// [`VaultDescriptor`] itself completely unchanged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HybridQsbVaultDescriptor {
+    vault: VaultDescriptor,
+    qsb_escape: QsbEscapeLeaf,
+}
+
+impl HybridQsbVaultDescriptor {
+    pub fn new(vault: VaultDescriptor, qsb_escape: QsbEscapeLeaf) -> FxResult<Self> {
+        vault.validate()?;
+        qsb_escape.validate_for_vault(&vault)?;
+        Ok(Self { vault, qsb_escape })
+    }
+
+    pub fn vault(&self) -> &VaultDescriptor {
+        &self.vault
+    }
+    pub fn qsb_escape(&self) -> &QsbEscapeLeaf {
+        &self.qsb_escape
+    }
+
+    pub fn validate(&self) -> FxResult<()> {
+        self.vault.validate()?;
+        self.qsb_escape.validate_for_vault(&self.vault)?;
+        Ok(())
+    }
+
+    /// Decrementing-CLTV re-binding with a mandatory fresh QSB escape
+    /// leaf (refuses reusing either the old `exit_preimage_hash` or
+    /// the old `escape_preimage_hash`).
+    pub fn rebind(
+        &self,
+        new_holder: [u8; 33],
+        new_exit_preimage_hash: [u8; 32],
+        new_qsb_escape: QsbEscapeLeaf,
+    ) -> FxResult<Self> {
+        self.validate()?;
+        if ct_eq_32(&new_exit_preimage_hash, self.vault.exit_preimage_hash())
+            || ct_eq_32(
+                new_qsb_escape.escape_preimage_hash(),
+                self.qsb_escape.escape_preimage_hash(),
+            )
+            || ct_eq_32(
+                new_qsb_escape.escape_preimage_hash(),
+                self.vault.exit_preimage_hash(),
+            )
+            || ct_eq_32(&new_exit_preimage_hash, self.qsb_escape.escape_preimage_hash())
+        {
+            return Err(ForceExitError::InvalidQsbCommitment);
+        }
+        let next_vault = self.vault.rebind(new_holder, new_exit_preimage_hash)?;
+        Self::new(next_vault, new_qsb_escape)
+    }
+
+    /// Canonical hybrid P2WSH witnessScript:
+    /// ```text
+    /// OP_IF <holder> CHECKSIGVERIFY 2 <op1><op2><op3> 3 CHECKMULTISIG
+    /// OP_ELSE
+    ///   <cltv> CHECKLOCKTIMEVERIFY DROP
+    ///   SHA256 <exit_preimage_hash> EQUALVERIFY
+    ///   SHA256 <escape_preimage_hash> EQUALVERIFY
+    ///   SHA256 <qsb_root_hash> EQUALVERIFY
+    ///   <holder> CHECKSIG
+    /// OP_ENDIF
+    /// ```
+    pub fn witness_script(&self) -> Vec<u8> {
+        let mut s = Vec::with_capacity(292);
+        s.push(0x63); // OP_IF
+        push_bytes(&mut s, self.vault.holder_pubkey());
+        s.push(0xad); // OP_CHECKSIGVERIFY
+        s.push(0x52); // OP_2
+        for k in self.vault.operator_pubkeys() {
+            push_bytes(&mut s, k);
+        }
+        s.push(0x53); // OP_3
+        s.push(0xae); // OP_CHECKMULTISIG
+        s.push(0x67); // OP_ELSE
+        push_script_num(&mut s, self.vault.cltv_height());
+        s.push(0xb1); // OP_CHECKLOCKTIMEVERIFY
+        s.push(0x75); // OP_DROP
+        s.push(0xa8); // OP_SHA256
+        push_bytes(&mut s, self.vault.exit_preimage_hash());
+        s.push(0x88); // OP_EQUALVERIFY
+        s.push(0xa8); // OP_SHA256
+        push_bytes(&mut s, self.qsb_escape.escape_preimage_hash());
+        s.push(0x88); // OP_EQUALVERIFY
+        s.push(0xa8); // OP_SHA256
+        push_bytes(&mut s, self.qsb_escape.qsb_root_hash());
+        s.push(0x88); // OP_EQUALVERIFY
+        push_bytes(&mut s, self.vault.holder_pubkey());
+        s.push(0xac); // OP_CHECKSIG
+        s.push(0x68); // OP_ENDIF
+        s
+    }
+
+    /// Deterministic 32-byte P2WSH witness-script hash (`SHA256(witness_script)`).
+    pub fn script_hash(&self) -> [u8; 32] {
+        sha256(&self.witness_script())
+    }
+
+    /// Deterministic P2WSH `scriptPubKey` (`OP_0 <32B script_hash>`).
+    pub fn script_pubkey(&self) -> FxResult<Vec<u8>> {
+        self.vault.form().script_pubkey(&self.witness_script())
+    }
+
+    /// Deterministic BIP-173 Bech32 P2WSH address for `network`.
+    pub fn p2wsh_address(&self, network: Network) -> FxResult<Address> {
+        self.vault.form().ensure_usable()?;
+        Ok(Address {
+            network,
+            kind: AddressKind::P2wsh(self.script_hash()),
+        })
+    }
+
+    /// Unique vault id binding outpoint, hybrid `scriptPubKey`, and denomination.
+    pub fn vault_id(&self, outpoint: &Outpoint) -> [u8; 32] {
+        h(&[
+            b"qsb-v1",
+            &outpoint.tx_hash,
+            &outpoint.vout.to_be_bytes(),
+            &self.script_pubkey().unwrap_or_default(),
+            &self.vault.denomination_sats().to_be_bytes(),
+        ])
+    }
+}
+
+/// Wallet conformance check for a [`HybridQsbVaultDescriptor`]:
+/// exact canonical script bytes + exact P2WSH `scriptPubKey` match.
+pub fn wallet_verify_hybrid_qsb_vault(
+    expected: &HybridQsbVaultDescriptor,
+    presented_script_pubkey: &[u8],
+    revealed_witness_script: &[u8],
+) -> FxResult<()> {
+    expected.validate()?;
+    if revealed_witness_script != expected.witness_script().as_slice() {
+        return Err(ForceExitError::ScriptMismatch);
+    }
+    let spk = expected.script_pubkey()?;
+    if presented_script_pubkey != spk.as_slice() {
+        return Err(ForceExitError::ScriptMismatch);
+    }
+    Ok(())
+}
+
+/// Domain-separated 32-byte digest signed by the holder's `HashMerkle`
+/// (`WOTS+-SHA256`) key on the QSB escape path. Binds every security-
+/// critical exit field so altering payout, amount, anchor, fee,
+/// locktime, sequence, nullifier, outpoint, network, or sighash
+/// invalidates the PQ signature.
+#[allow(clippy::too_many_arguments)]
+pub fn qsb_escape_digest(
+    network: Network,
+    vault_outpoint: &Outpoint,
+    witness_script_hash: &[u8; 32],
+    denomination_sats: u64,
+    cltv_height: u32,
+    tx_locktime: u32,
+    tx_sequence: u32,
+    nullifier: &[u8; 32],
+    payout_script_pubkey: &[u8],
+    payout_sats: u64,
+    anchor_script_pubkey: &[u8],
+    anchor_sats: u64,
+    fee_sats: u64,
+    bip143_sighash: &[u8; 32],
+) -> [u8; 32] {
+    let net_tag = match network {
+        Network::Mainnet => 0x00u8,
+        Network::Testnet => 0x01u8,
+        Network::Regtest => 0x02u8,
+    };
+    let mut s = Sha256::new();
+    s.update(QSB_ESCAPE_DIGEST_DOMAIN);
+    s.update(&[net_tag]);
+    s.update(&vault_outpoint.tx_hash);
+    s.update(&vault_outpoint.vout.to_be_bytes());
+    s.update(witness_script_hash);
+    s.update(&denomination_sats.to_be_bytes());
+    s.update(&cltv_height.to_be_bytes());
+    s.update(&tx_locktime.to_be_bytes());
+    s.update(&tx_sequence.to_be_bytes());
+    s.update(nullifier);
+    s.update(&(payout_script_pubkey.len() as u64).to_be_bytes());
+    s.update(payout_script_pubkey);
+    s.update(&payout_sats.to_be_bytes());
+    s.update(&(anchor_script_pubkey.len() as u64).to_be_bytes());
+    s.update(anchor_script_pubkey);
+    s.update(&anchor_sats.to_be_bytes());
+    s.update(&fee_sats.to_be_bytes());
+    s.update(bip143_sighash);
+    s.finalize()
+}
+
+/// Secret preimages + public root + paired `WOTS+-SHA256` Merkle
+/// signature required to authorize a hybrid QSB unilateral escape.
+/// Secret preimages are volatile-zeroized on [`Drop`] and redacted in
+/// [`std::fmt::Debug`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct QsbEscapeWitness {
+    exit_preimage: [u8; EXIT_PREIMAGE_LEN],
+    escape_preimage: [u8; EXIT_PREIMAGE_LEN],
+    qsb_root: [u8; 32],
+    pq_signature: HashMerkleSignature,
+}
+
+impl Drop for QsbEscapeWitness {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.exit_preimage);
+        zeroize_bytes(&mut self.escape_preimage);
+    }
+}
+
+impl std::fmt::Debug for QsbEscapeWitness {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QsbEscapeWitness")
+            .field("exit_preimage", &"[redacted]")
+            .field("escape_preimage", &"[redacted]")
+            .field("qsb_root", &self.qsb_root)
+            .field("pq_signature_height", &self.pq_signature.height)
+            .field("pq_signature_leaf", &self.pq_signature.leaf_index)
+            .finish()
+    }
+}
+
+impl QsbEscapeWitness {
+    pub fn new(
+        exit_preimage: [u8; EXIT_PREIMAGE_LEN],
+        escape_preimage: [u8; EXIT_PREIMAGE_LEN],
+        qsb_root: [u8; 32],
+        pq_signature: HashMerkleSignature,
+    ) -> Self {
+        Self {
+            exit_preimage,
+            escape_preimage,
+            qsb_root,
+            pq_signature,
+        }
+    }
+
+    pub fn exit_preimage(&self) -> &[u8; EXIT_PREIMAGE_LEN] {
+        &self.exit_preimage
+    }
+    pub fn escape_preimage(&self) -> &[u8; EXIT_PREIMAGE_LEN] {
+        &self.escape_preimage
+    }
+    pub fn qsb_root(&self) -> &[u8; 32] {
+        &self.qsb_root
+    }
+    pub fn pq_signature(&self) -> &HashMerkleSignature {
+        &self.pq_signature
+    }
+
+    /// Encode the exact 6-item SegWit v0 `OP_ELSE` witness stack:
+    /// `[holder_sig, qsb_root, escape_preimage, exit_preimage, "", witness_script]`.
+    pub fn to_l1_witness_stack(
+        &self,
+        holder_sig_der_sighash: Vec<u8>,
+        witness_script: Vec<u8>,
+    ) -> Vec<Vec<u8>> {
+        vec![
+            holder_sig_der_sighash,
+            self.qsb_root.to_vec(),
+            self.escape_preimage.to_vec(),
+            self.exit_preimage.to_vec(),
+            Vec::new(), // MINIMALIF canonical false -> OP_ELSE
+            witness_script,
+        ]
+    }
+}
+
+/// Spend attempt evaluated against a [`HybridQsbVaultDescriptor`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HybridQsbSpendAttempt {
+    Cooperative {
+        holder_signs: bool,
+        operator_signers: usize,
+    },
+    QsbEscape {
+        holder_signs: bool,
+        witness: QsbEscapeWitness,
+    },
+    OperatorOnly {
+        operator_signers: usize,
+    },
+}
+
+fn check_qsb_cltv(cltv_height: u32, tx_locktime: u32, tx_sequence: u32) -> FxResult<()> {
+    // `nSequence == 0xFFFF_FFFF` disables BIP-65 `nLockTime` enforcement.
+    if tx_sequence == u32::MAX {
+        return Err(ForceExitError::CltvNotMature);
+    }
+    // Block-height domain check: reject timestamp-mode locktimes so a
+    // Unix timestamp cannot compare spuriously against a block height.
+    if tx_locktime < cltv_height || tx_locktime >= CLTV_LOCKTIME_THRESHOLD {
+        return Err(ForceExitError::CltvNotMature);
+    }
+    Ok(())
+}
+
+/// Verify a hybrid QSB spend attempt against `hybrid_vault` and the
+/// exact bound `escape_digest`.
+pub fn verify_qsb_escape_spend(
+    hybrid_vault: &HybridQsbVaultDescriptor,
+    tx_locktime: u32,
+    tx_sequence: u32,
+    escape_digest: &[u8; 32],
+    attempt: &HybridQsbSpendAttempt,
+) -> FxResult<()> {
+    hybrid_vault.validate()?;
+    match attempt {
+        HybridQsbSpendAttempt::Cooperative {
+            holder_signs,
+            operator_signers,
+        } => {
+            if !holder_signs {
+                return Err(ForceExitError::MissingHolderSig);
+            }
+            if *operator_signers < 2 {
+                return Err(ForceExitError::MissingOperatorQuorum);
+            }
+            Ok(())
+        }
+        HybridQsbSpendAttempt::QsbEscape {
+            holder_signs,
+            witness,
+        } => {
+            check_qsb_cltv(hybrid_vault.vault.cltv_height(), tx_locktime, tx_sequence)?;
+            if !holder_signs {
+                return Err(ForceExitError::MissingHolderSig);
+            }
+            if !ct_eq_32(
+                &sha256(witness.exit_preimage()),
+                hybrid_vault.vault.exit_preimage_hash(),
+            ) {
+                return Err(ForceExitError::BadPreimage);
+            }
+            if !ct_eq_32(
+                &sha256(witness.escape_preimage()),
+                hybrid_vault.qsb_escape.escape_preimage_hash(),
+            ) {
+                return Err(ForceExitError::BadQsbEscapePreimage);
+            }
+            if !ct_eq_32(witness.qsb_root(), hybrid_vault.qsb_escape.qsb_root())
+                || !ct_eq_32(
+                    &sha256(witness.qsb_root()),
+                    hybrid_vault.qsb_escape.qsb_root_hash(),
+                )
+            {
+                return Err(ForceExitError::BadQsbSignature);
+            }
+            if witness.pq_signature().height != hybrid_vault.qsb_escape.tree_height() {
+                return Err(ForceExitError::BadQsbSignature);
+            }
+            if !verify_hash_merkle_signature(
+                hybrid_vault.qsb_escape.qsb_root(),
+                escape_digest,
+                witness.pq_signature(),
+            ) {
+                return Err(ForceExitError::BadQsbSignature);
+            }
+            Ok(())
+        }
+        HybridQsbSpendAttempt::OperatorOnly { .. } => Err(ForceExitError::OperatorOnlyPath),
+    }
+}
+
+/// Strictly verify a serialized 6-item SegWit v0 `OP_ELSE` witness
+/// stack together with the holder's strict-DER low-S ECDSA signature
+/// over `bip143_sighash` and the paired `HashMerkleSignature` over
+/// `escape_digest`.
+pub fn verify_qsb_escape_l1_stack(
+    hybrid_vault: &HybridQsbVaultDescriptor,
+    witness_stack: &[Vec<u8>],
+    tx_locktime: u32,
+    tx_sequence: u32,
+    bip143_sighash: &[u8; 32],
+    escape_digest: &[u8; 32],
+    pq_signature: &HashMerkleSignature,
+) -> FxResult<()> {
+    hybrid_vault.validate()?;
+    check_qsb_cltv(hybrid_vault.vault.cltv_height(), tx_locktime, tx_sequence)?;
+    if witness_stack.len() != QSB_ESCAPE_WITNESS_STACK_LEN {
+        return Err(ForceExitError::ScriptMismatch);
+    }
+    let sig = &witness_stack[0];
+    let qsb_root_bytes = &witness_stack[1];
+    let escape_preimage_bytes = &witness_stack[2];
+    let exit_preimage_bytes = &witness_stack[3];
+    let selector = &witness_stack[4];
+    let revealed_script = &witness_stack[5];
+
+    // MINIMALIF: false selector for OP_ELSE must be the empty vector.
+    if !selector.is_empty() {
+        return Err(ForceExitError::ScriptMismatch);
+    }
+    if revealed_script.as_slice() != hybrid_vault.witness_script().as_slice() {
+        return Err(ForceExitError::ScriptMismatch);
+    }
+    if exit_preimage_bytes.len() != EXIT_PREIMAGE_LEN
+        || escape_preimage_bytes.len() != EXIT_PREIMAGE_LEN
+        || qsb_root_bytes.len() != 32
+    {
+        return Err(ForceExitError::ScriptMismatch);
+    }
+    if sig.len() < 9 || sig.last() != Some(&QSB_SIGHASH_ALL) {
+        return Err(ForceExitError::MissingHolderSig);
+    }
+    let der = &sig[..sig.len() - 1];
+    match verify_ecdsa_der(hybrid_vault.vault.holder_pubkey(), bip143_sighash, der) {
+        Ok(true) => {}
+        _ => return Err(ForceExitError::MissingHolderSig),
+    }
+    let mut exit_preimage = [0u8; EXIT_PREIMAGE_LEN];
+    exit_preimage.copy_from_slice(exit_preimage_bytes);
+    let mut escape_preimage = [0u8; EXIT_PREIMAGE_LEN];
+    escape_preimage.copy_from_slice(escape_preimage_bytes);
+    let mut qsb_root = [0u8; 32];
+    qsb_root.copy_from_slice(qsb_root_bytes);
+    let witness = QsbEscapeWitness::new(
+        exit_preimage,
+        escape_preimage,
+        qsb_root,
+        pq_signature.clone(),
+    );
+    zeroize_bytes(&mut exit_preimage);
+    zeroize_bytes(&mut escape_preimage);
+    verify_qsb_escape_spend(
+        hybrid_vault,
+        tx_locktime,
+        tx_sequence,
+        escape_digest,
+        &HybridQsbSpendAttempt::QsbEscape {
+            holder_signs: true,
+            witness,
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2443,6 +3040,502 @@ mod tests {
         assert!(EXIT_SEQUENCE <= 0xFFFF_FFFD);
         assert_ne!(EXIT_SEQUENCE, 0xFFFF_FFFF);
         assert_eq!(EXIT_SEQUENCE, 0xFFFF_FFFD);
+    }
+
+    fn qsb_test_keypair(height: u8) -> mastercoin_wire::pq_hash::HashMerkleKeypair {
+        mastercoin_wire::pq_hash::HashMerkleKeypair::from_seed([0x42u8; 32], height).unwrap()
+    }
+
+    fn count_script_ops(script: &[u8]) -> Option<usize> {
+        let mut ops = 0usize;
+        let mut i = 0usize;
+        while i < script.len() {
+            let op = script[i];
+            i += 1;
+            match op {
+                0x01..=0x4b => {
+                    i = i.checked_add(op as usize)?;
+                    if i > script.len() {
+                        return None;
+                    }
+                }
+                0x4c => {
+                    let len = *script.get(i)? as usize;
+                    i = i.checked_add(1)?.checked_add(len)?;
+                    if i > script.len() {
+                        return None;
+                    }
+                }
+                0x4d => {
+                    let lo = *script.get(i)?;
+                    let hi = *script.get(i + 1)?;
+                    let len = u16::from_le_bytes([lo, hi]) as usize;
+                    i = i.checked_add(2)?.checked_add(len)?;
+                    if i > script.len() {
+                        return None;
+                    }
+                }
+                0x4e => {
+                    let b0 = *script.get(i)?;
+                    let b1 = *script.get(i + 1)?;
+                    let b2 = *script.get(i + 2)?;
+                    let b3 = *script.get(i + 3)?;
+                    let len = u32::from_le_bytes([b0, b1, b2, b3]) as usize;
+                    i = i.checked_add(4)?.checked_add(len)?;
+                    if i > script.len() {
+                        return None;
+                    }
+                }
+                _ => {
+                    if op > 0x60 {
+                        ops += 1;
+                    }
+                }
+            }
+        }
+        Some(ops)
+    }
+
+    fn build_qsb_fixture() -> (
+        VaultDescriptor,
+        HybridQsbVaultDescriptor,
+        mastercoin_wire::pq_hash::HashMerkleKeypair,
+        [u8; 32],
+        [u8; 32],
+        mastercoin_tx::SecretKey,
+    ) {
+        let sk_bytes = [0x17u8; 32];
+        let holder_sk = mastercoin_tx::SecretKey::from_bytes(sk_bytes, Network::Regtest).unwrap();
+        let holder_pk = holder_sk.compressed_pubkey();
+        let exit_preimage = [0x33u8; 32];
+        let escape_preimage = [0x55u8; 32];
+        let base_vault = VaultDescriptor::new(
+            VaultOuterForm::P2wsh,
+            100_000,
+            holder_pk,
+            ops(),
+            800_000,
+            sha256(&exit_preimage),
+        )
+        .unwrap();
+        let kp = qsb_test_keypair(2);
+        let leaf = QsbEscapeLeaf::new(kp.root(), kp.height(), sha256(&escape_preimage)).unwrap();
+        let hybrid = HybridQsbVaultDescriptor::new(base_vault.clone(), leaf).unwrap();
+        (base_vault, hybrid, kp, exit_preimage, escape_preimage, holder_sk)
+    }
+
+    #[test]
+    fn qsb_escape_script_build_deterministic_hash_address_and_policy() {
+        let (base_vault, hybrid, kp, exit_preimage, escape_preimage, _) = build_qsb_fixture();
+        let ws1 = hybrid.witness_script();
+        let ws2 = hybrid.witness_script();
+        assert_eq!(ws1, ws2);
+        assert_eq!(ws1.len(), 289);
+        assert!(ws1.len() <= QSB_MAX_STANDARD_WITNESS_SCRIPT_SIZE);
+        let op_count = count_script_ops(&ws1).expect("script parses cleanly");
+        assert_eq!(op_count, 14);
+        assert!(op_count <= QSB_MAX_STANDARD_WITNESS_SCRIPT_OPS);
+
+        let sh = hybrid.script_hash();
+        assert_eq!(sh, sha256(&ws1));
+        let spk = hybrid.script_pubkey().unwrap();
+        assert_eq!(spk.len(), 34);
+        assert_eq!(&spk[..2], &[0x00, 0x20]);
+        assert_eq!(&spk[2..], &sh);
+        // Must never collide with the standard ECDSA-only vault scriptPubKey.
+        assert_ne!(spk, base_vault.script_pubkey().unwrap());
+        // Base vault descriptor bytes stay untouched.
+        assert_eq!(base_vault.witness_script().len(), 219);
+
+        for (net, prefix) in [
+            (Network::Mainnet, "bc1q"),
+            (Network::Testnet, "tb1q"),
+            (Network::Regtest, "bcrt1q"),
+        ] {
+            let addr = hybrid.p2wsh_address(net).unwrap();
+            let encoded = addr.encode();
+            assert!(encoded.starts_with(prefix), "expected {prefix} prefix, got {encoded}");
+            let parsed = Address::parse(&encoded).unwrap();
+            assert_eq!(parsed, addr);
+            assert_eq!(parsed.script_pubkey(), spk);
+        }
+
+        // Wallet conformance audit.
+        assert!(wallet_verify_hybrid_qsb_vault(&hybrid, &spk, &ws1).is_ok());
+        let mut tampered_ws = ws1.clone();
+        tampered_ws.push(0x69);
+        assert_eq!(
+            wallet_verify_hybrid_qsb_vault(&hybrid, &spk, &tampered_ws),
+            Err(ForceExitError::ScriptMismatch)
+        );
+        let mut tampered_spk = spk.clone();
+        tampered_spk[2] ^= 0x01;
+        assert_eq!(
+            wallet_verify_hybrid_qsb_vault(&hybrid, &tampered_spk, &ws1),
+            Err(ForceExitError::ScriptMismatch)
+        );
+
+        // Degenerate leaf parameters fail closed.
+        let esc_hash = sha256(&escape_preimage);
+        assert_eq!(
+            QsbEscapeLeaf::new([0u8; 32], 2, esc_hash),
+            Err(ForceExitError::InvalidQsbCommitment)
+        );
+        assert_eq!(
+            QsbEscapeLeaf::new(kp.root(), 2, [0u8; 32]),
+            Err(ForceExitError::InvalidQsbCommitment)
+        );
+        assert_eq!(
+            QsbEscapeLeaf::new(kp.root(), 0, esc_hash),
+            Err(ForceExitError::InvalidQsbCommitment)
+        );
+        assert_eq!(
+            QsbEscapeLeaf::new(kp.root(), 11, esc_hash),
+            Err(ForceExitError::InvalidQsbCommitment)
+        );
+        assert_eq!(
+            QsbEscapeLeaf::new(kp.root(), 2, kp.root()),
+            Err(ForceExitError::InvalidQsbCommitment)
+        );
+        assert_eq!(
+            QsbEscapeLeaf::new(kp.root(), 2, sha256(&kp.root())),
+            Err(ForceExitError::InvalidQsbCommitment)
+        );
+        // Reusing exit_preimage_hash as escape_preimage_hash is rejected.
+        let reused_leaf = QsbEscapeLeaf::new(kp.root(), 2, sha256(&exit_preimage)).unwrap();
+        assert_eq!(
+            HybridQsbVaultDescriptor::new(base_vault.clone(), reused_leaf),
+            Err(ForceExitError::InvalidQsbCommitment)
+        );
+
+        // Rebind decrements CLTV and refuses reusing old preimage hashes.
+        let new_holder = synthetic_pubkey(b"holder-qsb-B");
+        let new_exit_hash = sha256(&[0x77u8; 32]);
+        let new_esc_leaf = QsbEscapeLeaf::new(kp.root(), 2, sha256(&[0x88u8; 32])).unwrap();
+        assert_eq!(
+            hybrid.rebind(new_holder, sha256(&exit_preimage), new_esc_leaf.clone()),
+            Err(ForceExitError::InvalidQsbCommitment)
+        );
+        assert_eq!(
+            hybrid.rebind(
+                new_holder,
+                new_exit_hash,
+                QsbEscapeLeaf::new(kp.root(), 2, esc_hash).unwrap()
+            ),
+            Err(ForceExitError::InvalidQsbCommitment)
+        );
+        let rebound = hybrid.rebind(new_holder, new_exit_hash, new_esc_leaf).unwrap();
+        assert_eq!(rebound.vault().cltv_height(), hybrid.vault().cltv_height() - CLTV_DECREMENT_STEP);
+        assert_eq!(rebound.vault().rebind_count(), 1);
+    }
+
+    #[test]
+    fn qsb_escape_valid_witness_and_l1_stack_after_cltv() {
+        let (_base, hybrid, mut kp, exit_preimage, escape_preimage, holder_sk) = build_qsb_fixture();
+        let cltv = hybrid.vault().cltv_height();
+        let op = Outpoint { tx_hash: [0x11u8; 32], vout: 0 };
+        let nullifier = [0x22u8; 32];
+        let payout_spk = vec![0x00, 0x14, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20];
+        let anchor_spk = vec![0x00, 0x14, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40];
+        let sighash = [0x99u8; 32];
+        let digest = qsb_escape_digest(
+            Network::Regtest,
+            &op,
+            &hybrid.script_hash(),
+            hybrid.vault().denomination_sats(),
+            cltv,
+            cltv,
+            EXIT_SEQUENCE,
+            &nullifier,
+            &payout_spk,
+            98_000,
+            &anchor_spk,
+            CPFP_ANCHOR_SATS,
+            1_000,
+            &sighash,
+        );
+        let pq_sig = kp.sign_next(&digest).unwrap();
+        let witness = QsbEscapeWitness::new(exit_preimage, escape_preimage, kp.root(), pq_sig.clone());
+        let dbg = format!("{witness:?}");
+        assert!(dbg.contains("[redacted]"));
+
+        // Exact boundary height and higher height succeed with zero operators.
+        for h in [cltv, cltv + 10] {
+            assert!(verify_qsb_escape_spend(
+                &hybrid,
+                h,
+                EXIT_SEQUENCE,
+                &digest,
+                &HybridQsbSpendAttempt::QsbEscape {
+                    holder_signs: true,
+                    witness: witness.clone(),
+                }
+            )
+            .is_ok());
+        }
+
+        // Cooperative path requires holder + 2-of-3 operators; OperatorOnly forbidden.
+        assert!(verify_qsb_escape_spend(
+            &hybrid,
+            0,
+            u32::MAX,
+            &digest,
+            &HybridQsbSpendAttempt::Cooperative {
+                holder_signs: true,
+                operator_signers: 2,
+            }
+        )
+        .is_ok());
+        assert_eq!(
+            verify_qsb_escape_spend(
+                &hybrid,
+                0,
+                u32::MAX,
+                &digest,
+                &HybridQsbSpendAttempt::Cooperative {
+                    holder_signs: false,
+                    operator_signers: 3,
+                }
+            ),
+            Err(ForceExitError::MissingHolderSig)
+        );
+        assert_eq!(
+            verify_qsb_escape_spend(
+                &hybrid,
+                0,
+                u32::MAX,
+                &digest,
+                &HybridQsbSpendAttempt::Cooperative {
+                    holder_signs: true,
+                    operator_signers: 1,
+                }
+            ),
+            Err(ForceExitError::MissingOperatorQuorum)
+        );
+        assert_eq!(
+            verify_qsb_escape_spend(
+                &hybrid,
+                u32::MAX,
+                EXIT_SEQUENCE,
+                &digest,
+                &HybridQsbSpendAttempt::OperatorOnly { operator_signers: 3 }
+            ),
+            Err(ForceExitError::OperatorOnlyPath)
+        );
+
+        // Full 6-item L1 witness stack passes strict policy & ECDSA + PQ verification.
+        let mut sig = holder_sk.sign_ecdsa_der(&sighash);
+        sig.push(QSB_SIGHASH_ALL);
+        let ws = hybrid.witness_script();
+        let stack = witness.to_l1_witness_stack(sig, ws);
+        assert_eq!(stack.len(), QSB_ESCAPE_WITNESS_STACK_LEN);
+        assert!(stack[4].is_empty());
+        for item in &stack[..5] {
+            assert!(item.len() <= 80, "non-script witness item {} > 80 bytes", item.len());
+        }
+        assert!(verify_qsb_escape_l1_stack(
+            &hybrid,
+            &stack,
+            cltv,
+            EXIT_SEQUENCE,
+            &sighash,
+            &digest,
+            &pq_sig,
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn qsb_escape_tamper_rejection() {
+        let (_base, hybrid, mut kp, exit_preimage, escape_preimage, holder_sk) = build_qsb_fixture();
+        let cltv = hybrid.vault().cltv_height();
+        let op = Outpoint { tx_hash: [0x11u8; 32], vout: 0 };
+        let nullifier = [0x22u8; 32];
+        let payout_spk = vec![0x00, 0x14, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20];
+        let anchor_spk = vec![0x00, 0x14, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40];
+        let sighash = [0x99u8; 32];
+        let digest = qsb_escape_digest(
+            Network::Regtest,
+            &op,
+            &hybrid.script_hash(),
+            hybrid.vault().denomination_sats(),
+            cltv,
+            cltv,
+            EXIT_SEQUENCE,
+            &nullifier,
+            &payout_spk,
+            98_000,
+            &anchor_spk,
+            CPFP_ANCHOR_SATS,
+            1_000,
+            &sighash,
+        );
+        let pq_sig = kp.sign_next(&digest).unwrap();
+        let good_witness = QsbEscapeWitness::new(exit_preimage, escape_preimage, kp.root(), pq_sig.clone());
+        let mut sig = holder_sk.sign_ecdsa_der(&sighash);
+        sig.push(QSB_SIGHASH_ALL);
+        let good_stack = good_witness.to_l1_witness_stack(sig.clone(), hybrid.witness_script());
+
+        // Pre-CLTV, disabled nSequence, and timestamp-domain locktime all fail closed.
+        for (lt, seq) in [
+            (cltv - 1, EXIT_SEQUENCE),
+            (cltv, u32::MAX),
+            (CLTV_LOCKTIME_THRESHOLD, EXIT_SEQUENCE),
+        ] {
+            assert_eq!(
+                verify_qsb_escape_l1_stack(&hybrid, &good_stack, lt, seq, &sighash, &digest, &pq_sig),
+                Err(ForceExitError::CltvNotMature)
+            );
+        }
+
+        // Missing holder sig.
+        assert_eq!(
+            verify_qsb_escape_spend(
+                &hybrid,
+                cltv,
+                EXIT_SEQUENCE,
+                &digest,
+                &HybridQsbSpendAttempt::QsbEscape {
+                    holder_signs: false,
+                    witness: good_witness.clone(),
+                }
+            ),
+            Err(ForceExitError::MissingHolderSig)
+        );
+
+        // Wrong exit_preimage.
+        let mut bad_exit = exit_preimage;
+        bad_exit[0] ^= 0x01;
+        assert_eq!(
+            verify_qsb_escape_spend(
+                &hybrid,
+                cltv,
+                EXIT_SEQUENCE,
+                &digest,
+                &HybridQsbSpendAttempt::QsbEscape {
+                    holder_signs: true,
+                    witness: QsbEscapeWitness::new(bad_exit, escape_preimage, kp.root(), pq_sig.clone()),
+                }
+            ),
+            Err(ForceExitError::BadPreimage)
+        );
+
+        // Wrong escape_preimage.
+        let mut bad_esc = escape_preimage;
+        bad_esc[31] ^= 0x80;
+        assert_eq!(
+            verify_qsb_escape_spend(
+                &hybrid,
+                cltv,
+                EXIT_SEQUENCE,
+                &digest,
+                &HybridQsbSpendAttempt::QsbEscape {
+                    holder_signs: true,
+                    witness: QsbEscapeWitness::new(exit_preimage, bad_esc, kp.root(), pq_sig.clone()),
+                }
+            ),
+            Err(ForceExitError::BadQsbEscapePreimage)
+        );
+
+        // Wrong qsb_root.
+        let mut bad_root = kp.root();
+        bad_root[0] ^= 0x01;
+        assert_eq!(
+            verify_qsb_escape_spend(
+                &hybrid,
+                cltv,
+                EXIT_SEQUENCE,
+                &digest,
+                &HybridQsbSpendAttempt::QsbEscape {
+                    holder_signs: true,
+                    witness: QsbEscapeWitness::new(exit_preimage, escape_preimage, bad_root, pq_sig.clone()),
+                }
+            ),
+            Err(ForceExitError::BadQsbSignature)
+        );
+
+        // Tampered WOTS+ chain element, auth path, pub_seed, and height.
+        let mut bad_chain = pq_sig.clone();
+        bad_chain.wots_sig.chains[0][0] ^= 0x01;
+        let mut bad_auth = pq_sig.clone();
+        bad_auth.auth_path[0][0] ^= 0x01;
+        let mut bad_seed = pq_sig.clone();
+        bad_seed.pub_seed[0] ^= 0x01;
+        let mut bad_height = pq_sig.clone();
+        bad_height.height = 3;
+        for tampered_sig in [bad_chain, bad_auth, bad_seed, bad_height] {
+            assert_eq!(
+                verify_qsb_escape_l1_stack(
+                    &hybrid,
+                    &good_stack,
+                    cltv,
+                    EXIT_SEQUENCE,
+                    &sighash,
+                    &digest,
+                    &tampered_sig,
+                ),
+                Err(ForceExitError::BadQsbSignature)
+            );
+        }
+
+        // Altered payout destination or payout amount invalidates PQ signature.
+        let mut alt_payout = payout_spk.clone();
+        alt_payout[21] ^= 0x01;
+        let alt_digest_dest = qsb_escape_digest(
+            Network::Regtest, &op, &hybrid.script_hash(), hybrid.vault().denomination_sats(),
+            cltv, cltv, EXIT_SEQUENCE, &nullifier, &alt_payout, 98_000, &anchor_spk,
+            CPFP_ANCHOR_SATS, 1_000, &sighash,
+        );
+        let alt_digest_amt = qsb_escape_digest(
+            Network::Regtest, &op, &hybrid.script_hash(), hybrid.vault().denomination_sats(),
+            cltv, cltv, EXIT_SEQUENCE, &nullifier, &payout_spk, 97_999, &anchor_spk,
+            CPFP_ANCHOR_SATS, 1_001, &sighash,
+        );
+        let alt_digest_net = qsb_escape_digest(
+            Network::Mainnet, &op, &hybrid.script_hash(), hybrid.vault().denomination_sats(),
+            cltv, cltv, EXIT_SEQUENCE, &nullifier, &payout_spk, 98_000, &anchor_spk,
+            CPFP_ANCHOR_SATS, 1_000, &sighash,
+        );
+        for d in [alt_digest_dest, alt_digest_amt, alt_digest_net] {
+            assert_eq!(
+                verify_qsb_escape_l1_stack(&hybrid, &good_stack, cltv, EXIT_SEQUENCE, &sighash, &d, &pq_sig),
+                Err(ForceExitError::BadQsbSignature)
+            );
+        }
+
+        // Altered L1 witness stack items: selector, length, script, swapped preimages, bad ECDSA sig.
+        let mut non_minimal_sel = good_stack.clone();
+        non_minimal_sel[4] = vec![0x00];
+        let mut if_sel = good_stack.clone();
+        if_sel[4] = vec![0x01];
+        let mut extra = good_stack.clone();
+        extra.push(vec![0x00]);
+        let mut bad_ws = good_stack.clone();
+        bad_ws[5].push(0x69);
+        for s in [non_minimal_sel, if_sel, extra, bad_ws] {
+            assert_eq!(
+                verify_qsb_escape_l1_stack(&hybrid, &s, cltv, EXIT_SEQUENCE, &sighash, &digest, &pq_sig),
+                Err(ForceExitError::ScriptMismatch)
+            );
+        }
+        let mut swapped = good_stack.clone();
+        swapped.swap(2, 3);
+        assert_eq!(
+            verify_qsb_escape_l1_stack(&hybrid, &swapped, cltv, EXIT_SEQUENCE, &sighash, &digest, &pq_sig),
+            Err(ForceExitError::BadPreimage)
+        );
+        let mut bad_ecdsa = good_stack.clone();
+        bad_ecdsa[0][4] ^= 0x01;
+        assert_eq!(
+            verify_qsb_escape_l1_stack(&hybrid, &bad_ecdsa, cltv, EXIT_SEQUENCE, &sighash, &digest, &pq_sig),
+            Err(ForceExitError::MissingHolderSig)
+        );
+        let mut wrong_hashtype = good_stack;
+        *wrong_hashtype[0].last_mut().unwrap() = 0x81;
+        assert_eq!(
+            verify_qsb_escape_l1_stack(&hybrid, &wrong_hashtype, cltv, EXIT_SEQUENCE, &sighash, &digest, &pq_sig),
+            Err(ForceExitError::MissingHolderSig)
+        );
     }
 }
 
