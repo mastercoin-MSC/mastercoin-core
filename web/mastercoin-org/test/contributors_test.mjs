@@ -365,15 +365,15 @@ test("chained award 2027-002-alexis links to 2027-001 via exact SHA-256 and pass
   const sha2 = createHash("sha256").update(raw2).digest("hex");
 
   const rec2 = JSON.parse(raw2.toString("utf8"));
-  assert.equal(rec2.schema, "mastercoin.records/award/v1");
-  assert.equal(rec2.record_type, "contributor-award");
-  assert.equal(rec2.state, "promised");
+  assert.equal(rec2.schema, "mastercoin.records/recognition/v1");
+  assert.equal(rec2.record_type, "contributor-recognition");
+  assert.equal(rec2.state, "recorded");
   assert.equal(rec2.issued, "2027-01-02");
   assert.equal(rec2.signature, null);
   assert.equal(rec2.prev, sha1, "2027-002 prev must equal sha256(2027-001) bit-for-bit");
   assert.equal(rec2.recipient.github, "hypothesis-next");
-  assert.equal(rec2.award.amount, "1");
-  assert.equal(rec2.award.asset, "MSC");
+  assert.equal(rec2.award, null);
+  assert.equal(rec2.delivery, null);
   assert.ok(!raw2.toString("utf8").endsWith("\n"), "canonical JSON must have no trailing newline");
 
   const sortRec = (val) => {
@@ -409,7 +409,7 @@ test("chained award 2027-002-alexis links to 2027-001 via exact SHA-256 and pass
   assert.ok(html2.includes('id="verify-prev-detail"'));
 
   const uxJs = fs.readFileSync(path.join(PUBLIC_DIR, "ux.js"), "utf8");
-  assert.ok(uxJs.includes("Award 2027-002 — Alexis"), "ux.js missing Award 2027-002 Cmd+K entry");
+  assert.ok(uxJs.includes("Recognition 2027-002 — Alexis"), "ux.js missing Recognition 2027-002 Cmd+K entry");
   assert.ok(uxJs.includes("/contributors/awards/2027-002-alexis/"), "ux.js missing 2027-002 href");
   assert.doesNotMatch(uxJs, /\.innerHTML\s*=/);
 
