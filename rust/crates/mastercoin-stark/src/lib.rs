@@ -32,6 +32,10 @@ pub mod digest;
 #[cfg(feature = "prover")]
 pub mod ext5_air;
 #[cfg(feature = "prover")]
+pub mod fold_tree;
+#[cfg(feature = "prover")]
+mod fold_tree_ood;
+#[cfg(feature = "prover")]
 pub mod inner_codec;
 #[cfg(feature = "prover")]
 pub mod inner_config;
@@ -87,6 +91,15 @@ pub use batch_prover::{prove_private_batch, BatchTransferInput};
 #[cfg(feature = "prover")]
 pub use batch_verifier::verify_batch_stark_proof;
 pub use digest::{join_u32_be, join_u64_be, split_u32_be, split_u64_be, StarkDigest};
+#[cfg(feature = "prover")]
+pub use fold_tree::{
+    build_p3a4_public_inputs, compute_statements_merkle_root, decode_p3a4_proof,
+    empty_statement_node, encode_p3a4_proof, fold_statement_pair, prove_p3a4_folded_batch,
+    statement_digest, verify_p3a4_folded_batch, verify_statements_merkle_root, InnerVerifierAir,
+    P3a4Proof, EXPECTED_INNER_VERIFIER_DEGREE_BITS, EXPECTED_INNER_VERIFIER_TRACE_HEIGHT,
+    FOLD_PROOF_MAGIC, FOLD_PROOF_VERSION, INNER_VERIFIER_WIDTH, MAX_P3A4_PROOF_BYTES,
+    P3A4_PUBLIC_INPUTS_LEN,
+};
 #[cfg(feature = "prover")]
 pub use inner_codec::{
     decode_inner_proof, encode_inner_proof, parse_inner_proof_degree_bits,
