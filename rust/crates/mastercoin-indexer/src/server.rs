@@ -830,12 +830,28 @@ fn dispatch_omni_method(
             // Parity with omnicored `BalanceToJSON`: `balance` stays available tally,
             // and `frozen` mirrors `balance` while the address is frozen (omnicore.cpp:294-325).
             let frz = if state.is_frozen(addr, pid) { bal } else { 0 };
-            let obj = format!(
-                "{{\"balance\":\"{}\",\"reserved\":\"{}\",\"frozen\":\"{}\"}}",
-                state.format_balance(pid, bal),
-                state.format_balance(pid, res),
-                state.format_balance(pid, frz)
-            );
+            let sav_res = state.savings_reserve_of(addr, pid);
+            let sav_in = state.savings_incoming_pending_of(addr, pid);
+            let obj = if sav_res > 0
+                || sav_in > 0
+                || state.feature_active(crate::dex::FEATURE_SAVINGS, state.tip_height)
+            {
+                format!(
+                    "{{\"balance\":\"{}\",\"reserved\":\"{}\",\"frozen\":\"{}\",\"savings_reserved\":\"{}\",\"savings_incoming_pending\":\"{}\"}}",
+                    state.format_balance(pid, bal),
+                    state.format_balance(pid, res),
+                    state.format_balance(pid, frz),
+                    state.format_balance(pid, sav_res),
+                    state.format_balance(pid, sav_in),
+                )
+            } else {
+                format!(
+                    "{{\"balance\":\"{}\",\"reserved\":\"{}\",\"frozen\":\"{}\"}}",
+                    state.format_balance(pid, bal),
+                    state.format_balance(pid, res),
+                    state.format_balance(pid, frz)
+                )
+            };
             (200, rpc_ok(id_json, &obj))
         }
         "omni_getallbalancesforaddress" => {
@@ -2147,11 +2163,258 @@ fn dispatch_omni_method(
             );
             (200, rpc_ok(id_json, &obj))
         }
+        "omni_getsavingsinfo" => {
+            if params.len() != 1 {
+                return (
+                    500,
+                    rpc_err(id_json, -32602, "omni_getsavingsinfo requires [address]"),
+                );
+            }
+            let Some(addr) = params[0].as_str() else {
+                return (500, rpc_err(id_json, -32602, "address must be a string"));
+            };
+            if addr.is_empty() || addr.len() > 256 {
+                return (500, rpc_err(id_json, -8, "address must be 1..=256 characters"));
+            }
+            let pending_out = state.pending_outgoing_count(addr);
+            let obj = if let Some(m) = state.savings_marks.get(addr) {
+                let pending_json = match &m.pending_change {
+                    Some(c) => format!(
+                        "{{\"is_removal\":{},\"new_guardian\":\"{}\",\"new_windowblocks\":{},\"announced_block\":{},\"effective_block\":{},\"blocks_remaining\":{}}}",
+                        c.is_removal,
+                        json_escape(&c.new_guardian),
+                        c.new_window,
+                        c.announced_block,
+                        c.effective_block,
+                        c.effective_block.saturating_sub(state.tip_height),
+                    ),
+                    None => "null".to_string(),
+                };
+                format!(
+                    "{{\"marked\":true,\"guardian\":\"{}\",\"windowblocks\":{},\"markedblock\":{},\"compromised\":{},\"pendingchange\":{},\"pendingoutgoingcount\":{}}}",
+                    json_escape(&m.guardian),
+                    m.window_blocks,
+                    m.marked_block,
+                    m.compromised,
+                    pending_json,
+                    pending_out,
+                )
+            } else {
+                format!(
+                    "{{\"marked\":false,\"guardian\":\"\",\"windowblocks\":0,\"markedblock\":0,\"compromised\":false,\"pendingchange\":null,\"pendingoutgoingcount\":{}}}",
+                    pending_out,
+                )
+            };
+            (200, rpc_ok(id_json, &obj))
+        }
+        "omni_listpendingsavings" => {
+            if params.len() > 2 {
+                return (
+                    500,
+                    rpc_err(
+                        id_json,
+                        -32602,
+                        "omni_listpendingsavings takes at most [address, propertyid]",
+                    ),
+                );
+            }
+            let filter_addr: Option<&str> = if let Some(p0) = params.first() {
+                match p0 {
+                    JsonParam::Str(s) if s.is_empty() => None,
+                    JsonParam::Str(s) => {
+                        if s.len() > 256 {
+                            return (500, rpc_err(id_json, -8, "address exceeds maximum length"));
+                        }
+                        Some(s.as_str())
+                    }
+                    JsonParam::Other => None,
+                    JsonParam::Num(_) => {
+                        return (500, rpc_err(id_json, -32602, "address must be a string or null"));
+                    }
+                }
+            } else {
+                None
+            };
+            let filter_pid: Option<u32> = if let Some(p1) = params.get(1) {
+                match p1 {
+                    JsonParam::Other => None,
+                    _ => {
+                        let Some(pid) = p1.as_u32() else {
+                            return (500, rpc_err(id_json, -32602, "propertyid must be a u32"));
+                        };
+                        Some(pid)
+                    }
+                }
+            } else {
+                None
+            };
+            let mut rows: Vec<&crate::savings::PendingReversibleSend> = state
+                .pending_reversible_sends
+                .values()
+                .filter(|p| {
+                    filter_addr.is_none_or(|a| p.sender == a || p.receiver == a || p.guardian == a)
+                        && filter_pid.is_none_or(|pid| p.property_id == pid)
+                })
+                .collect();
+            rows.sort_by(|a, b| {
+                a.created_block
+                    .cmp(&b.created_block)
+                    .then_with(|| a.created_tx_idx.cmp(&b.created_tx_idx))
+                    .then_with(|| a.txid.cmp(&b.txid))
+            });
+            let items: Vec<String> = rows
+                .into_iter()
+                .map(|p| {
+                    format!(
+                        "{{\"txid\":\"{}\",\"sender\":\"{}\",\"receiver\":\"{}\",\"guardian\":\"{}\",\"propertyid\":{},\"amount\":\"{}\",\"createdblock\":{},\"expiryblock\":{},\"blocksremaining\":{},\"status\":\"reversible\"}}",
+                        json_escape(&p.txid),
+                        json_escape(&p.sender),
+                        json_escape(&p.receiver),
+                        json_escape(&p.guardian),
+                        p.property_id,
+                        state.format_balance(p.property_id, p.amount),
+                        p.created_block,
+                        p.expiry_block,
+                        p.expiry_block.saturating_sub(state.tip_height),
+                    )
+                })
+                .collect();
+            (200, rpc_ok(id_json, &format!("[{}]", items.join(","))))
+        }
+        "omni_getratelimit" => {
+            if params.len() != 2 {
+                return (
+                    500,
+                    rpc_err(id_json, -32602, "omni_getratelimit requires [address, propertyid]"),
+                );
+            }
+            let Some(addr) = params[0].as_str() else {
+                return (500, rpc_err(id_json, -32602, "address must be a string"));
+            };
+            if addr.is_empty() || addr.len() > 256 {
+                return (500, rpc_err(id_json, -8, "address must be 1..=256 characters"));
+            }
+            let Some(pid) = params[1].as_u32() else {
+                return (500, rpc_err(id_json, -32602, "propertyid must be a u32"));
+            };
+            if !state.properties.contains_key(&pid) {
+                return (500, rpc_err(id_json, -8, "Property identifier does not exist"));
+            }
+            let obj = format_rate_limit_json(
+                state,
+                addr,
+                pid,
+                state.rate_limits.get(&(addr.to_string(), pid)),
+            );
+            (200, rpc_ok(id_json, &obj))
+        }
+        "omni_listratelimits" => {
+            if params.len() > 1 {
+                return (
+                    500,
+                    rpc_err(id_json, -32602, "omni_listratelimits takes at most [address]"),
+                );
+            }
+            let filter_addr: Option<&str> = if let Some(p0) = params.first() {
+                match p0 {
+                    JsonParam::Str(s) if s.is_empty() => None,
+                    JsonParam::Str(s) => {
+                        if s.len() > 256 {
+                            return (500, rpc_err(id_json, -8, "address exceeds maximum length"));
+                        }
+                        Some(s.as_str())
+                    }
+                    JsonParam::Other => None,
+                    JsonParam::Num(_) => {
+                        return (500, rpc_err(id_json, -32602, "address must be a string or null"));
+                    }
+                }
+            } else {
+                None
+            };
+            let items: Vec<String> = state
+                .rate_limits
+                .iter()
+                .filter(|((addr, _), _)| filter_addr.is_none_or(|a| addr == a))
+                .map(|((addr, pid), mark)| format_rate_limit_json(state, addr, *pid, Some(mark)))
+                .collect();
+            (200, rpc_ok(id_json, &format!("[{}]", items.join(","))))
+        }
         other => (
             404,
             rpc_err(id_json, -32601, &format!("Method not found: {}", other)),
         ),
     }
+}
+
+fn format_rate_limit_json(
+    state: &OmniState,
+    address: &str,
+    property_id: u32,
+    mark: Option<&crate::rate_limit::RateLimitMark>,
+) -> String {
+    let divisible = state
+        .properties
+        .get(&property_id)
+        .map(|p| p.property_type == 2)
+        .unwrap_or(true);
+    let Some(m) = mark else {
+        return format!(
+            "{{\"limited\":false,\"address\":\"{}\",\"propertyid\":{},\"divisible\":{},\"cap\":\"{}\",\"windowblocks\":0,\"removaldelay\":0,\"markedblock\":0,\"spent_in_window\":\"{}\",\"remaining_budget\":\"{}\",\"next_budget_release_block\":null,\"pending_change\":null}}",
+            json_escape(address),
+            property_id,
+            divisible,
+            state.format_balance(property_id, 0),
+            state.format_balance(property_id, 0),
+            state.format_balance(property_id, 0),
+        );
+    };
+    let spent = crate::rate_limit::window_spent(m, state.tip_height);
+    let remaining = m.cap.saturating_sub(spent);
+    let next_release = match crate::rate_limit::next_budget_release_block(m, state.tip_height) {
+        Some(b) => b.to_string(),
+        None => "null".to_string(),
+    };
+    let pending_json = match &m.pending_change {
+        Some(c) => {
+            let kind = if c.is_removal { "remove" } else { "loosen" };
+            let new_cap = if c.is_removal {
+                "null".to_string()
+            } else {
+                format!("\"{}\"", state.format_balance(property_id, c.new_cap))
+            };
+            let new_win = if c.is_removal {
+                "null".to_string()
+            } else {
+                c.new_window.to_string()
+            };
+            format!(
+                "{{\"type\":\"{}\",\"new_cap\":{},\"new_windowblocks\":{},\"new_removaldelay\":{},\"announced_block\":{},\"effective_block\":{},\"blocks_remaining\":{}}}",
+                kind,
+                new_cap,
+                new_win,
+                c.new_removal_delay,
+                c.announced_block,
+                c.effective_block,
+                c.effective_block.saturating_sub(state.tip_height),
+            )
+        }
+        None => "null".to_string(),
+    };
+    format!(
+        "{{\"limited\":true,\"address\":\"{}\",\"propertyid\":{},\"divisible\":{},\"cap\":\"{}\",\"windowblocks\":{},\"removaldelay\":{},\"markedblock\":{},\"spent_in_window\":\"{}\",\"remaining_budget\":\"{}\",\"next_budget_release_block\":{},\"pending_change\":{}}}",
+        json_escape(address),
+        property_id,
+        divisible,
+        state.format_balance(property_id, m.cap),
+        m.window_blocks,
+        m.removal_delay,
+        m.marked_block,
+        state.format_balance(property_id, spent),
+        state.format_balance(property_id, remaining),
+        next_release,
+        pending_json,
+    )
 }
 
 fn format_perps_checkpoint_json(

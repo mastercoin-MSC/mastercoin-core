@@ -10,11 +10,14 @@ pub mod ductor_witness;
 pub mod parse;
 pub mod perps_checkpoint;
 pub mod pq_recovery;
+pub mod rate_limit;
 pub mod rpc;
+pub mod savings;
 pub mod server;
 pub mod state;
 pub mod voting;
 
+pub use dex::{FEATURE_RATELIMIT, FEATURE_SAVINGS};
 pub use ductor_witness::{
     receipt_batch_v1_salted_chain_hash, resolve_profile_digest, seal_receipt_batch_v1,
     verify_salted_receipt_batch_inclusion, DuctorAnchorKey, DuctorEquivocation,
@@ -33,7 +36,21 @@ pub use pq_recovery::{
     mcqr_scheme_name, IndexedMcqrBinding, PqRecoveryState, VerifiedClaimPropertyBalance,
     VerifiedPqClaimReport, MAX_PQ_CLAIM_SIG_HEX_LEN,
 };
+pub use rate_limit::{
+    next_budget_release_block, prune_window, ratelimit_max_removal_delay, ratelimit_max_window,
+    ratelimit_min_removal_delay, ratelimit_min_window, window_spent, PendingRateLimitChange,
+    RateLimitMark, RATELIMIT_DEFAULT_REMOVAL_DELAY, RATELIMIT_MAX_WINDOW,
+    RATELIMIT_MIN_WINDOW_MAINNET, RATELIMIT_MIN_WINDOW_REGTEST, RATELIMIT_REMOVAL_DELAY_MAX,
+    RATELIMIT_REMOVAL_DELAY_MIN_MAINNET, RATELIMIT_REMOVAL_DELAY_MIN_REGTEST,
+};
 pub use rpc::{parse_getblock_v3_block_events, parse_getblock_v3_omni_txs, BitcoinRpcClient};
+pub use savings::{
+    savings_change_min_delay, savings_max_window, savings_min_window,
+    txid_internal_to_display_hex, PendingReversibleSend, PendingSavingsChange, SavingsMark,
+    MAX_PENDING_SENDS_PER_ADDRESS, SAVINGS_CHANGE_MIN_DELAY_MAINNET,
+    SAVINGS_CHANGE_MIN_DELAY_REGTEST, SAVINGS_MAX_WINDOW, SAVINGS_MIN_WINDOW_MAINNET,
+    SAVINGS_MIN_WINDOW_REGTEST,
+};
 pub use server::{dispatch_jsonrpc, run_http_server, sync_indexer_once, ServerConfig};
 pub use state::{
     calculate_fundraiser, calculate_missed_issuer_bonus, CrowdsaleInfo, IndexedTxResult,
