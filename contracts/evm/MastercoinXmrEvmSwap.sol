@@ -71,6 +71,11 @@ contract MastercoinXmrEvmSwap {
     uint256 private constant SECP256K1_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141;
     uint256 private constant GX = 0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798;
     uint256 public constant MIN_TIMEOUT_DELTA = 300; // 5-minute floor per window
+    uint256 public constant MAX_LOCK_DURATION = 30 days; // prevents ms-timestamp permanent lockups
+
+    uint256 private constant _NOT_ENTERED = 1;
+    uint256 private constant _ENTERED = 2;
+    uint256 private _reentrancyStatus = _NOT_ENTERED;
 
     uint256 public nextNonce;
     mapping(bytes32 => Stage) public swaps;
@@ -94,11 +99,19 @@ contract MastercoinXmrEvmSwap {
     error InvalidSecret();
     error SecretMismatch();
     error EthTransferFailed();
+    error Reentrancy();
 
     event SwapLocked(bytes32 indexed swapId, address indexed depositor, address indexed recipient, Swap swap);
     event SwapReady(bytes32 indexed swapId);
     event SwapClaimed(bytes32 indexed swapId, bytes32 secret, address indexed payoutTo);
     event SwapRefunded(bytes32 indexed swapId, bytes32 secret, address indexed payoutTo);
+
+    modifier nonReentrant() {
+        if (_reentrancyStatus == _ENTERED) revert Reentrancy();
+        _reentrancyStatus = _ENTERED;
+        _;
+        _reentrancyStatus = _NOT_ENTERED;
+    }
 
     /// @notice Domain-separated swap id binding `block.chainid` and `address(this)`:
     ///         a payload from another chain or escrow clone hashes to `Invalid`.
@@ -116,7 +129,7 @@ contract MastercoinXmrEvmSwap {
         address refundCommitment,
         uint64 t0,
         uint64 t1
-    ) external payable returns (bytes32 swapId, uint256 nonce) {
+    ) external payable nonReentrant returns (bytes32 swapId, uint256 nonce) {
         return _lock(recipient, asset, amount, claimCommitment, refundCommitment, t0, t1);
     }
 
@@ -136,7 +149,7 @@ contract MastercoinXmrEvmSwap {
         uint8 v,
         bytes32 r,
         bytes32 s
-    ) external returns (bytes32 swapId, uint256 nonce) {
+    ) external nonReentrant returns (bytes32 swapId, uint256 nonce) {
         if (asset == address(0)) revert ZeroAddress();
         try IERC20Permit(asset).permit(msg.sender, address(this), amount, deadline, v, r, s) {} catch {}
         return _lock(recipient, asset, amount, claimCommitment, refundCommitment, t0, t1);
@@ -144,7 +157,7 @@ contract MastercoinXmrEvmSwap {
 
     /// @notice Depositor signals >=10 Monero confirmations: opens the claim
     ///         window immediately instead of waiting for `t0` (fast path).
-    function setReady(Swap calldata s) external {
+    function setReady(Swap calldata s) external nonReentrant {
         if (msg.sender != s.depositor) revert Unauthorized();
         bytes32 id = computeSwapId(s);
         if (swaps[id] != Stage.Pending || block.timestamp >= s.t0) revert InvalidStage();
@@ -155,7 +168,7 @@ contract MastercoinXmrEvmSwap {
     /// @notice Claim by revealing `s_b`. Anyone may relay with `to == address(0)`
     ///         (pays `s.recipient`); a different payout needs `msg.sender == s.recipient`
     ///         (mid-swap blacklist rescue). Effects precede payout (CEI).
-    function claim(Swap calldata s, bytes32 secret, address to) external {
+    function claim(Swap calldata s, bytes32 secret, address to) external nonReentrant {
         bytes32 id = computeSwapId(s);
         Stage st = swaps[id];
         if (
@@ -173,7 +186,7 @@ contract MastercoinXmrEvmSwap {
 
     /// @notice Refund by revealing `s_a` — early abort (`Pending && now < t0`) or
     ///         post-expiry (`now >= t1`) — so locked XMR is never stranded.
-    function refund(Swap calldata s, bytes32 secret, address to) external {
+    function refund(Swap calldata s, bytes32 secret, address to) external nonReentrant {
         bytes32 id = computeSwapId(s);
         Stage st = swaps[id];
         if (!((st == Stage.Pending && block.timestamp < s.t0) || ((st == Stage.Pending || st == Stage.Ready) && block.timestamp >= s.t1))) {
@@ -207,14 +220,17 @@ contract MastercoinXmrEvmSwap {
         // collapses claim and refund authorization onto one key.
         if (recipient == msg.sender) revert SelfSwapUnsupported();
         if (amount == 0) revert ZeroAmount();
-        if (uint256(t0) < block.timestamp + MIN_TIMEOUT_DELTA || uint256(t1) < uint256(t0) + MIN_TIMEOUT_DELTA) {
+        if (
+            uint256(t0) < block.timestamp + MIN_TIMEOUT_DELTA
+                || uint256(t1) < uint256(t0) + MIN_TIMEOUT_DELTA
+                || uint256(t1) > block.timestamp + MAX_LOCK_DURATION
+        ) {
             revert InvalidTimelocks();
         }
         nonce = nextNonce++;
         Swap memory s = Swap(msg.sender, recipient, asset, amount, claimCommitment, refundCommitment, t0, t1, nonce);
         id = computeSwapId(s);
         if (swaps[id] != Stage.Invalid) revert InvalidStage();
-        swaps[id] = Stage.Pending;
         if (asset == address(0)) {
             if (msg.value != amount) revert InvalidEthAmount();
         } else {
@@ -224,6 +240,9 @@ contract MastercoinXmrEvmSwap {
             uint256 received = IERC20(asset).balanceOf(address(this)) - balBefore;
             if (received != amount) revert FeeOnTransferUnsupported(amount, received);
         }
+        // Commit Stage.Pending only after verified funds receipt so read-only
+        // observers during token transfer callbacks never see an unfunded lock.
+        swaps[id] = Stage.Pending;
         emit SwapLocked(id, msg.sender, recipient, s);
     }
 

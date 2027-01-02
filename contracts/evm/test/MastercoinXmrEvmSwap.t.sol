@@ -2,12 +2,14 @@
 pragma solidity ^0.8.24;
 
 import {MastercoinXmrEvmSwap, SafeERC20} from "../MastercoinXmrEvmSwap.sol";
-import {MockERC20, MockNoReturnUSDT, ReentrantRecipient, TestBase} from "./Mocks.sol";
+import {MockERC20, MockNoReturnUSDT, MockReentrantERC777, ReentrantRecipient, TestBase} from "./Mocks.sol";
 
-/// @notice 12-test adversarial attack matrix (MULTICHAIN-XMR-SWAP-SPEC §5.2
+/// @notice 14-test adversarial attack matrix (MULTICHAIN-XMR-SWAP-SPEC §5.2
 ///         attacks 01-10, plus attack 11 pinning the `_lock` input guards
 ///         and `setReady` authorization so deleting them fails a test, plus
-///         attack 12 pinning duplicate-commitment and self-swap refusals).
+///         attack 12 pinning duplicate-commitment and self-swap refusals, plus
+///         attack 13 pinning ERC-777 lock-hook reentrancy blocking and attack 14
+///         pinning MAX_LOCK_DURATION / millisecond-timestamp refusal).
 ///         Test secrets: s_b = 1, s_a = 2 (well-known eth addresses for 1*G, 2*G;
 ///         the Rust suite asserts the same vectors via `eth_address`).
 ///         Cross-layer halves of attacks 02/05/06/09 (blacklist pre-checks, XMR
@@ -287,8 +289,8 @@ contract MastercoinXmrEvmSwapTest is TestBase {
         assertEq(usd.balanceOf(bob), AMT, "correct secret still claims");
     }
 
-    /// Attack 10: ETH payout reentrancy hits Stage.Claimed (CEI) and can
-    /// never double-pay.
+    /// Attack 10: ETH payout reentrancy hits nonReentrant before Stage check
+    /// and can never double-pay.
     function test_attack_10_eth_fallback_and_erc777_reentrancy_on_claim_refund() public {
         ReentrantRecipient evil = new ReentrantRecipient();
         vm.startPrank(alice);
@@ -302,7 +304,11 @@ contract MastercoinXmrEvmSwapTest is TestBase {
         evil.arm(escrow, s, S_B);
         evil.claim();
         _assertClaimed(s);
-        assertTrue(evil.reentryBlocked(), "reentrant claim must revert InvalidStage");
+        assertTrue(evil.reentryBlocked(), "reentrant claim must revert Reentrancy");
+        assertTrue(
+            evil.lastRevertSelector() == MastercoinXmrEvmSwap.Reentrancy.selector,
+            "reentrant claim selector must be Reentrancy()"
+        );
         assertEq(address(evil).balance, AMT, "exactly one ETH payout");
         assertEq(address(escrow).balance, 0, "escrow drained once only");
     }
@@ -400,5 +406,45 @@ contract MastercoinXmrEvmSwapTest is TestBase {
         (bytes32 id,) = escrow.lock(bob, address(usd), AMT, COMMIT_B, COMMIT_A, _t0(), _t1());
         assertTrue(escrow.swaps(id) == MastercoinXmrEvmSwap.Stage.Pending, "honest lock must still succeed");
         vm.stopPrank();
+    }
+
+    /// Attack 13: ERC-777 transferFrom() hook attempting to re-enter lock(),
+    /// refund(), and setReady() mid-lock must be blocked by nonReentrant.
+    function test_attack_13_erc777_hook_reentrancy_during_lock_blocked() public {
+        MockReentrantERC777 token = new MockReentrantERC777();
+        token.mint(alice, AMT * 4);
+        token.arm(escrow, bob, AMT, COMMIT_B, COMMIT_A, _t0(), _t1());
+        vm.startPrank(alice);
+        token.approve(address(escrow), type(uint256).max);
+        (bytes32 id,) = escrow.lock(bob, address(token), AMT, COMMIT_B, COMMIT_A, _t0(), _t1());
+        vm.stopPrank();
+
+        assertTrue(!token.reentrySucceeded(), "ERC-777 lock hook re-entry must fail");
+        assertTrue(token.refundReentryBlocked(), "ERC-777 refund re-entry must revert");
+        assertTrue(token.setReadyReentryBlocked(), "ERC-777 setReady re-entry must revert");
+        assertTrue(
+            token.lastRevertSelector() == MastercoinXmrEvmSwap.Reentrancy.selector,
+            "ERC-777 lock re-entry selector must be Reentrancy()"
+        );
+        assertTrue(escrow.swaps(id) == MastercoinXmrEvmSwap.Stage.Pending, "outer lock must commit Pending");
+        assertEq(token.balanceOf(address(escrow)), AMT, "escrow must hold exact single lock amount");
+    }
+
+    /// Attack 14: MAX_LOCK_DURATION (30 days) blocks indefinite lockups and
+    /// JavaScript millisecond-timestamp confusion; the exact boundary passes.
+    function test_attack_14_excessive_timelock_duration_and_millisecond_confusion_refused() public {
+        uint64 nowTs = uint64(block.timestamp);
+        uint64 maxT1 = uint64(block.timestamp + 30 days);
+        vm.startPrank(alice);
+        vm.expectRevert(MastercoinXmrEvmSwap.InvalidTimelocks.selector);
+        escrow.lock(bob, address(usd), AMT, COMMIT_B, COMMIT_A, nowTs + 300, maxT1 + 1);
+        vm.expectRevert(MastercoinXmrEvmSwap.InvalidTimelocks.selector);
+        escrow.lock(bob, address(usd), AMT, COMMIT_B, COMMIT_A, 1_800_000_000_000, 1_800_003_600_000);
+        (bytes32 boundaryId,) = escrow.lock(bob, address(usd), AMT, COMMIT_B, COMMIT_A, nowTs + 300, maxT1);
+        vm.stopPrank();
+        assertTrue(
+            escrow.swaps(boundaryId) == MastercoinXmrEvmSwap.Stage.Pending,
+            "exact 30-day MAX_LOCK_DURATION boundary must succeed"
+        );
     }
 }
