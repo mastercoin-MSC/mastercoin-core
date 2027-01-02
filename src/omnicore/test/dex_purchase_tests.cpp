@@ -1,9 +1,13 @@
 #include <omnicore/dex.h>
+#include <omnicore/mdex.h>
+#include <omnicore/omnicore.h>
+#include <omnicore/sp.h>
 
 #include <test/util/setup_common.h>
 
 #include <boost/test/unit_test.hpp>
 
+#include <limits>
 #include <stdint.h>
 
 using mastercore::calculateDExPurchase;
@@ -66,7 +70,52 @@ BOOST_AUTO_TEST_CASE(purchase_amount_fraction)
 
 BOOST_AUTO_TEST_CASE(overflow_protection)
 {
+    const int64_t MAX = std::numeric_limits<int64_t>::max();
+    const int64_t MIN = std::numeric_limits<int64_t>::min();
+
     BOOST_CHECK_EQUAL(0, calculateDExPurchase(100000000, 10000, 0));
+    BOOST_CHECK_EQUAL(0, calculateDExPurchase(0, 10000, 100));
+    BOOST_CHECK_EQUAL(0, calculateDExPurchase(100000000, 0, 100));
+    BOOST_CHECK_EQUAL(0, calculateDExPurchase(100000000, -1, 100));
+    BOOST_CHECK_EQUAL(0, calculateDExPurchase(100000000, MIN, 100));
+    BOOST_CHECK_EQUAL(0, calculateDExPurchase(-1, 100, 100));
+    BOOST_CHECK_EQUAL(0, calculateDExPurchase(100, 100, -1));
+
+    // Overpaying 1000 BTC for 1 MSC priced at 1 sat computes 10^19 > INT64_MAX;
+    // must clamp to INT64_MAX instead of hitting ConvertTo64's assert().
+    BOOST_CHECK_EQUAL(MAX, calculateDExPurchase(100000000LL, 1, 100000000000LL));
+    BOOST_CHECK_EQUAL(MAX, calculateDExPurchase(MAX, 1, 2));
+    BOOST_CHECK_EQUAL(MAX, calculateDExPurchase(4611686018427387904LL, 2, 4));
+    BOOST_CHECK_EQUAL(MAX, calculateDExPurchase(MAX, MAX - 1, MAX));
+}
+
+BOOST_AUTO_TEST_CASE(metadex_display_unit_price_overflow)
+{
+    const int64_t MAX = std::numeric_limits<int64_t>::max();
+    BOOST_REQUIRE(mastercore::isPropertyDivisible(31));
+
+    // Regular divisible values remain unchanged:
+    BOOST_CHECK_EQUAL("1.00000000",
+        CMPMetaDEx("1Seller", 395000, 31, 1, OMNI_PROPERTY_MSC, 1, uint256(), 0, 1).displayUnitPrice());
+    BOOST_CHECK_EQUAL("0.33333334",
+        CMPMetaDEx("1Seller", 395000, 31, 3, OMNI_PROPERTY_MSC, 1, uint256(), 0, 1).displayUnitPrice());
+    BOOST_CHECK_EQUAL("0.00000001",
+        CMPMetaDEx("1Seller", 395000, 31, 100000000, OMNI_PROPERTY_MSC, 1, uint256(), 0, 1).displayUnitPrice());
+    BOOST_CHECK_EQUAL("0.00000000",
+        CMPMetaDEx("1Seller", 395000, 31, 100000001, OMNI_PROPERTY_MSC, 1, uint256(), 0, 1).displayUnitPrice());
+    BOOST_CHECK_EQUAL("92233720368.54775807",
+        CMPMetaDEx("1Seller", 395000, 31, 100000000, OMNI_PROPERTY_MSC, MAX, uint256(), 0, 1).displayUnitPrice());
+
+    // Exact INT64_MAX + 1 boundary and MAX_INT_8_BYTES for divisible property:
+    // previously aborted with assert(rangeInt64(result)) in xToRoundUpInt64.
+    BOOST_CHECK_EQUAL("92233720368.54775808",
+        CMPMetaDEx("1Seller", 395000, 31, 50000000, OMNI_PROPERTY_MSC, 4611686018427387904LL, uint256(), 0, 1).displayUnitPrice());
+    BOOST_CHECK_EQUAL("9223372036854775807.00000000",
+        CMPMetaDEx("1Seller", 395000, 31, 1, OMNI_PROPERTY_MSC, MAX, uint256(), 0, 1).displayUnitPrice());
+    BOOST_CHECK_EQUAL("3074457345618258602.33333334",
+        CMPMetaDEx("1Seller", 395000, 31, 3, OMNI_PROPERTY_MSC, MAX, uint256(), 0, 1).displayUnitPrice());
+    BOOST_CHECK_EQUAL("9223372036854775807.00000000",
+        CMPMetaDEx("1Seller", 395000, OMNI_PROPERTY_MSC, MAX, 31, 1, uint256(), 0, 1).displayUnitPrice());
 }
 
 BOOST_AUTO_TEST_SUITE_END()
