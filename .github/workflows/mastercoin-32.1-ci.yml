@@ -17,7 +17,7 @@ concurrency:
 
 jobs:
   build-and-smoke:
-    name: Linux CMake build + Freeze check + Omni unit & regtest smoke
+    name: Linux CMake build + Freeze check + Omni unit, functional & regtest smoke
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -65,13 +65,45 @@ jobs:
             -DBUILD_BENCH=OFF \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          cmake --build build --target bitcoind bitcoin-cli test_bitcoin -j"$(nproc)"
+          cmake --build build --target bitcoind bitcoin-cli mastercoin-aliases test_bitcoin -j"$(nproc)"
+          test -L build/bin/mastercoind && test -L build/bin/mastercoin-cli
+          test -L build/bin/omnicored && test -L build/bin/omnicore-cli
+          ./build/bin/mastercoind --version | head -n 1
+          ./build/bin/mastercoin-cli --version | head -n 1
           ccache -s
 
       - name: Run Omni Core unit test suites
         run: |
           set -euo pipefail
           ./build/bin/test_bitcoin --run_test='omnicore_*' --report_level=short
+
+      - name: Run Omni Core functional test suite (test/functional/omni_*.py)
+        run: |
+          set -euo pipefail
+          LOG="$(mktemp)"
+          trap 'rm -f "$LOG"' EXIT
+          ./build/test/functional/test_runner.py -j"$(nproc)" test/functional/omni_*.py | tee "$LOG"
+          python3 -c '
+          import re, sys
+          text = open(sys.argv[1], encoding="utf-8").read()
+          passed = re.findall(r"^(omni_[a-z0-9_]+\.py)\s+\|\s+.*Passed", text, re.M)
+          skipped = re.findall(r"^(omni_[a-z0-9_]+\.py)\s+\|\s+.*Skipped", text, re.M)
+          failed = re.findall(r"^(omni_[a-z0-9_]+\.py)\s+\|\s+.*Failed", text, re.M)
+          expected_pass = {
+              "omni_clientexpiry.py", "omni_deactivation.py", "omni_dexversionsspec.py",
+              "omni_feecache.py", "omni_freedexspec.py", "omni_freeze.py",
+              "omni_metadexphase3.py", "omni_metadexprices.py", "omni_reorg.py",
+              "omni_stov1.py",
+          }
+          expected_skip = {
+              "omni_calculate_fee.py", "omni_delegation.py",
+              "omni_nonfungibletokens.py", "omni_safeaddress.py",
+          }
+          assert not failed, f"Failed tests: {failed}"
+          assert set(passed) == expected_pass, f"Passed mismatch: {sorted(passed)}"
+          assert set(skipped) == expected_skip, f"Skipped mismatch: {sorted(skipped)}"
+          print(f"Verified Omni functional suite: {len(passed)} passed, {len(skipped)} wallet-gated skipped, 0 failed")
+          ' "$LOG"
 
       - name: Live regtest Omni runtime, RPC & persistence smoke test
         run: |

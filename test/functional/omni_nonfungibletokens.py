@@ -16,6 +16,9 @@ class OmniNonFungibleTokensTest(BitcoinTestFramework):
         self.setup_clean_chain = True
         self.extra_args = [['-omniactivationallowsender=any'],['-omniactivationallowsender=any']]
 
+    def skip_test_if_missing_module(self):
+        self.skip_if_no_wallet()
+
     def run_test(self):
         # Get address for mining, issuance, granting and sending tokens to.
         self.nodes[0].createwallet(wallet_name="w0", descriptors=True)
@@ -726,11 +729,11 @@ class OmniNonFungibleTokensTest(BitcoinTestFramework):
         # reorg
         self.nodes[0].invalidateblock(blockhash)
         self.nodes[0].clearmempool()
-        self.nodes[0].generate(15, invalid_call=False)
+        self.generate(self.nodes[0], 15)
         self.sync_all()
 
         result = self.nodes[1].omni_getnonfungibletokendata(property_id, 102)
         assert_equal(result[0]['holderdata'], 'New holderdata')
 
 if __name__ == '__main__':
-    OmniNonFungibleTokensTest().main()
+    OmniNonFungibleTokensTest(__file__).main()

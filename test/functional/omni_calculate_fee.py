@@ -13,6 +13,9 @@ class OmniFeeCalculation(BitcoinTestFramework):
         self.setup_clean_chain = True
         self.extra_args = [[], ["-omnidebug=all", "-paytxfee=0.00003", "-txindex"]] # 3,000 Sats per KB
 
+    def skip_test_if_missing_module(self):
+        self.skip_if_no_wallet()
+
     def run_test(self):
         self.log.info("test fee calculation")
 
@@ -108,4 +111,4 @@ class OmniFeeCalculation(BitcoinTestFramework):
         assert_equal(result['purchases'][0]['valid'], True)
 
 if __name__ == '__main__':
-    OmniFeeCalculation().main()
+    OmniFeeCalculation(__file__).main()

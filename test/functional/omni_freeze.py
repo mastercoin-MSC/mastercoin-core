@@ -4,6 +4,7 @@
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
 """Test freeze."""
 
+from test_framework.omni_rawtx import OmniRawWallet
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import assert_equal
 
@@ -13,13 +14,14 @@ class OmniFreeze(BitcoinTestFramework):
         self.setup_clean_chain = True
         self.extra_args = [['-omniactivationallowsender=any']]
 
-    def rollback_chain(self, node, address):
+    def rollback_chain(self, node, wallet, address):
         # Rolling back the chain to test reversing the last FREEZE tx
         blockcount = node.getblockcount()
         blockhash = node.getblockhash(blockcount)
         node.invalidateblock(blockhash)
         node.clearmempool()
-        self.generatetoaddress(node, 1, address)
+        wallet.mine(node, 1, address)
+        wallet.rescan(node)
         new_blockcount = node.getblockcount()
         new_blockhash = node.getblockhash(new_blockcount)
 
@@ -34,34 +36,30 @@ class OmniFreeze(BitcoinTestFramework):
         self.log.info("test freeze")
 
         node = self.nodes[0]
+        wallet = OmniRawWallet(self)
 
         # Obtaining addresses to work with
-        node.createwallet(wallet_name="w0", descriptors=True)
-        address = node.getnewaddress()
-        freeze_address = node.getnewaddress()
-        coinbase_address = node.getnewaddress()
+        address = wallet.new_address()
+        freeze_address = wallet.new_address()
+        coinbase_address = wallet.new_address()
 
         # Preparing some mature Bitcoins
-        self.generatetoaddress(node, 105, coinbase_address)
+        wallet.mine(node, 105, coinbase_address)
 
         # Funding the addresses with some testnet BTC for fees
-        node.sendmany("", {address: 5, freeze_address: 4})
-        node.sendtoaddress(address, 6)
-        node.sendtoaddress(address, 7)
-        node.sendtoaddress(address, 8)
-        node.sendtoaddress(address, 9)
-        self.generatetoaddress(node, 1, coinbase_address)
+        wallet.send_btc(node, coinbase_address, {address: 35, freeze_address: 4})
+        wallet.mine(node, 1, coinbase_address)
 
-        # Creating a test (managed) property and granting 1000 tokens to the test address\
-        node.omni_sendissuancemanaged(address, 1, 1, 0, "TestCat", "TestSubCat", "TestProperty", "TestURL", "TestData")
-        self.generatetoaddress(node, 1, coinbase_address)
-        node.omni_sendgrant(address, freeze_address, 3, "1000")
-        self.generatetoaddress(node, 1, coinbase_address)
+        # Creating a test (managed) property and granting 1000 tokens to the test address
+        wallet.send_issuance_managed(node, address, 1, 1, 0, "TestCat", "TestSubCat", "TestProperty", "TestURL", "TestData")
+        wallet.mine(node, 1, coinbase_address)
+        wallet.send_grant(node, address, freeze_address, 3, "1000")
+        wallet.mine(node, 1, coinbase_address)
 
         # Running the test scenario...
         # Sending a 'freeze' transaction for the test address prior to enabling freezing
-        txid = node.omni_sendfreeze(address, freeze_address, 3, "1234")
-        self.generatetoaddress(node, 1, coinbase_address)
+        txid = wallet.send_freeze(node, address, freeze_address, 3, "1234")
+        wallet.mine(node, 1, coinbase_address)
 
         # Checking the 'freeze' transaction was INVALID...
         result = node.omni_gettransaction(txid)
@@ -72,8 +70,8 @@ class OmniFreeze(BitcoinTestFramework):
         assert_equal(result['freezingenabled'], False)
 
         # Sending a 'enable freezing' transaction to ENABLE freezing
-        txid = node.omni_sendenablefreezing(address, 3)
-        self.generatetoaddress(node, 1, coinbase_address)
+        txid = wallet.send_enable_freezing(node, address, 3)
+        wallet.mine(node, 1, coinbase_address)
 
         # Checking the 'enable freezing' transaction was VALID...
         result = node.omni_gettransaction(txid)
@@ -84,16 +82,16 @@ class OmniFreeze(BitcoinTestFramework):
         assert_equal(result['freezingenabled'], True)
 
         # Sending another 'freeze' transaction for the test address
-        txid = node.omni_sendfreeze(address, freeze_address, 3, "1234")
-        self.generatetoaddress(node, 1, coinbase_address)
+        txid = wallet.send_freeze(node, address, freeze_address, 3, "1234")
+        wallet.mine(node, 1, coinbase_address)
 
         # Checking the 'freeze' transaction was now VALID...
         result = node.omni_gettransaction(txid)
         assert_equal(result['valid'], True)
 
         # Testing a send from the test address (should now be frozen)
-        txid = node.omni_send(freeze_address, address, 3, "50")
-        self.generatetoaddress(node, 1, coinbase_address)
+        txid = wallet.send_simple(node, freeze_address, address, 3, "50")
+        wallet.mine(node, 1, coinbase_address)
 
         # Checking the 'send' transaction was INVALID...
         result = node.omni_gettransaction(txid)
@@ -104,16 +102,16 @@ class OmniFreeze(BitcoinTestFramework):
         assert_equal(balance, "1000")
 
         # Sending an 'unfreeze' transaction for the test address
-        txid = node.omni_sendunfreeze(address, freeze_address, 3, "1234")
-        self.generatetoaddress(node, 1, coinbase_address)
+        txid = wallet.send_unfreeze(node, address, freeze_address, 3, "1234")
+        wallet.mine(node, 1, coinbase_address)
 
         # Checking the 'unfreeze' transaction was VALID...
         result = node.omni_gettransaction(txid)
         assert_equal(result['valid'], True)
 
         # Testing a send from the test address (should now be unfrozen)
-        txid = node.omni_send(freeze_address, address, 3, "50")
-        self.generatetoaddress(node, 1, coinbase_address)
+        txid = wallet.send_simple(node, freeze_address, address, 3, "50")
+        wallet.mine(node, 1, coinbase_address)
 
         # Checking the 'send' transaction was VALID...
         result = node.omni_gettransaction(txid)
@@ -124,16 +122,16 @@ class OmniFreeze(BitcoinTestFramework):
         assert_equal(balance, "950")
 
         # Sending another 'freeze' transaction for the test address
-        txid = node.omni_sendfreeze(address, freeze_address, 3, "1234")
-        self.generatetoaddress(node, 1, coinbase_address)
+        txid = wallet.send_freeze(node, address, freeze_address, 3, "1234")
+        wallet.mine(node, 1, coinbase_address)
 
         # Checking the 'freeze' transaction was VALID...
         result = node.omni_gettransaction(txid)
         assert_equal(result['valid'], True)
 
         # Sending a 'disable freezing' transaction to DISABLE freezing
-        txid = node.omni_senddisablefreezing(address, 3)
-        self.generatetoaddress(node, 1, coinbase_address)
+        txid = wallet.send_disable_freezing(node, address, 3)
+        wallet.mine(node, 1, coinbase_address)
 
         # Checking the 'disable freezing' transaction was VALID...
         result = node.omni_gettransaction(txid)
@@ -144,8 +142,8 @@ class OmniFreeze(BitcoinTestFramework):
         assert_equal(result['freezingenabled'], False)
 
         # Testing a send from the test address (unfrozen when freezing was disabled)
-        txid = node.omni_send(freeze_address, address, 3, "30")
-        self.generatetoaddress(node, 1, coinbase_address)
+        txid = wallet.send_simple(node, freeze_address, address, 3, "30")
+        wallet.mine(node, 1, coinbase_address)
 
         # Checking the 'send' transaction was VALID...
         result = node.omni_gettransaction(txid)
@@ -156,24 +154,24 @@ class OmniFreeze(BitcoinTestFramework):
         assert_equal(balance, "920")
 
         # Sending a 'freeze' transaction for the test address to test that freezing is now disabled
-        txid = node.omni_sendfreeze(address, freeze_address, 3, "1234")
-        self.generatetoaddress(node, 1, coinbase_address)
+        txid = wallet.send_freeze(node, address, freeze_address, 3, "1234")
+        wallet.mine(node, 1, coinbase_address)
 
-        # Checking the 'unfreeze' transaction was INVALID...
+        # Checking the 'freeze' transaction was INVALID...
         result = node.omni_gettransaction(txid)
         assert_equal(result['valid'], False)
 
         # Sending a feature 14 activation to activate the notice period
         blockcount = node.getblockcount() + 8
-        txid = node.omni_sendactivation(address, 14, blockcount, 999)
-        self.generatetoaddress(node, 1, coinbase_address)
+        txid = wallet.send_activation(node, address, 14, blockcount, 999)
+        wallet.mine(node, 1, coinbase_address)
 
         # Checking the activation transaction was valid...
         result = node.omni_gettransaction(txid)
         assert_equal(result['valid'], True)
 
         # Mining 10 blocks to forward past the activation block
-        self.generatetoaddress(node, 10, coinbase_address)
+        wallet.mine(node, 10, coinbase_address)
 
         # Checking the activation went live as expected...
         featureid = node.omni_getactivations()['completedactivations']
@@ -184,8 +182,8 @@ class OmniFreeze(BitcoinTestFramework):
         assert_equal(found, True)
 
         # Sending a 'enable freezing' transaction to ENABLE freezing
-        txid = node.omni_sendenablefreezing(address, 3)
-        self.generatetoaddress(node, 1, coinbase_address)
+        txid = wallet.send_enable_freezing(node, address, 3)
+        wallet.mine(node, 1, coinbase_address)
 
         # Checking the 'enable freezing' transaction was VALID...
         result = node.omni_gettransaction(txid)
@@ -196,31 +194,31 @@ class OmniFreeze(BitcoinTestFramework):
         assert_equal(result['freezingenabled'], False)
 
         # Sending a 'freeze' transaction for the test address before waiting period expiry
-        txid = node.omni_sendfreeze(address, freeze_address, 3, "1234")
-        self.generatetoaddress(node, 1, coinbase_address)
+        txid = wallet.send_freeze(node, address, freeze_address, 3, "1234")
+        wallet.mine(node, 1, coinbase_address)
 
         # Checking the 'freeze' transaction was INVALID...
         result = node.omni_gettransaction(txid)
         assert_equal(result['valid'], False)
 
         # Mining 10 blocks to forward past the waiting period
-        self.generatetoaddress(node, 10, coinbase_address)
+        wallet.mine(node, 10, coinbase_address)
 
         # Checking that freezing is now enabled...
         result = node.omni_getproperty(3)
         assert_equal(result['freezingenabled'], True)
 
         # Sending a 'freeze' transaction for the test address after waiting period expiry
-        txid = node.omni_sendfreeze(address, freeze_address, 3, "1234")
-        self.generatetoaddress(node, 1, coinbase_address)
+        txid = wallet.send_freeze(node, address, freeze_address, 3, "1234")
+        wallet.mine(node, 1, coinbase_address)
 
         # Checking the 'freeze' transaction was VALID...
         result = node.omni_gettransaction(txid)
         assert_equal(result['valid'], True)
 
         # Testing a Send All from the test address (now frozen))
-        txid = node.omni_sendall(freeze_address, address, 1)
-        self.generatetoaddress(node, 1, coinbase_address)
+        txid = wallet.send_all(node, freeze_address, address, 1)
+        wallet.mine(node, 1, coinbase_address)
 
         # Checking the 'Send All' transaction was INVALID...
         result = node.omni_gettransaction(txid)
@@ -231,8 +229,8 @@ class OmniFreeze(BitcoinTestFramework):
         assert_equal(balance, "920")
 
         # Sending an 'unfreeze' transaction for the test address
-        txid = node.omni_sendunfreeze(address, freeze_address, 3, "1234")
-        self.generatetoaddress(node, 1, coinbase_address)
+        txid = wallet.send_unfreeze(node, address, freeze_address, 3, "1234")
+        wallet.mine(node, 1, coinbase_address)
 
         # Checking the 'unfreeze' transaction was VALID...
         result = node.omni_gettransaction(txid)
@@ -241,55 +239,55 @@ class OmniFreeze(BitcoinTestFramework):
         self.log.info("Running reorg test scenarios")
 
         # Rolling back the chain to test reversing the last UNFREEZE tx
-        self.rollback_chain(node, coinbase_address)
+        self.rollback_chain(node, wallet, coinbase_address)
 
         # Testing a send from the test address (should now be frozen again as the block that unfroze the address was dc'd)
-        txid = node.omni_send(freeze_address, address, 3, "30")
-        self.generatetoaddress(node, 1, coinbase_address)
+        txid = wallet.send_simple(node, freeze_address, address, 3, "30")
+        wallet.mine(node, 1, coinbase_address)
 
         # Checking the 'send' transaction was INVALID...
         result = node.omni_gettransaction(txid)
         assert_equal(result['valid'], False)
 
         # Sending an 'unfreeze' transaction for the test address
-        txid = node.omni_sendunfreeze(address, freeze_address, 3, "1234")
-        self.generatetoaddress(node, 1, coinbase_address)
+        txid = wallet.send_unfreeze(node, address, freeze_address, 3, "1234")
+        wallet.mine(node, 1, coinbase_address)
 
         # Checking the 'unfreeze' transaction was VALID...
         result = node.omni_gettransaction(txid)
         assert_equal(result['valid'], True)
-        self.generatetoaddress(node, 3, coinbase_address)
+        wallet.mine(node, 3, coinbase_address)
 
         # Sending an 'freeze' transaction for the test address
-        txid = node.omni_sendfreeze(address, freeze_address, 3, "1234")
-        self.generatetoaddress(node, 1, coinbase_address)
+        txid = wallet.send_freeze(node, address, freeze_address, 3, "1234")
+        wallet.mine(node, 1, coinbase_address)
 
         # Checking the 'freeze' transaction was VALID...
         result = node.omni_gettransaction(txid)
         assert_equal(result['valid'], True)
 
         # Rolling back the chain to test reversing the last FREEZE tx
-        self.rollback_chain(node, coinbase_address)
+        self.rollback_chain(node, wallet, coinbase_address)
 
         # Testing a send from the test address (should now be unfrozen again as the block that froze the address was dc'd)
-        txid = node.omni_send(freeze_address, address, 3, "30")
-        self.generatetoaddress(node, 1, coinbase_address)
+        txid = wallet.send_simple(node, freeze_address, address, 3, "30")
+        wallet.mine(node, 1, coinbase_address)
 
         # Checking the 'send' transaction was VALID...
         result = node.omni_gettransaction(txid)
         assert_equal(result['valid'], True)
 
         # Sending a 'freeze' transaction for the test address
-        txid = node.omni_sendfreeze(address, freeze_address, 3, "1234")
-        self.generatetoaddress(node, 1, coinbase_address)
+        txid = wallet.send_freeze(node, address, freeze_address, 3, "1234")
+        wallet.mine(node, 1, coinbase_address)
 
         # Checking the 'freeze' transaction was VALID...
         result = node.omni_gettransaction(txid)
         assert_equal(result['valid'], True)
 
         # Sending a 'disable freezing' transaction to DISABLE freezing
-        txid = node.omni_senddisablefreezing(address, 3)
-        self.generatetoaddress(node, 1, coinbase_address)
+        txid = wallet.send_disable_freezing(node, address, 3)
+        wallet.mine(node, 1, coinbase_address)
 
         # Checking the 'disable freezing' transaction was VALID...
         result = node.omni_gettransaction(txid)
@@ -299,16 +297,16 @@ class OmniFreeze(BitcoinTestFramework):
         result = node.omni_getproperty(3)
         assert_equal(result['freezingenabled'], False)
 
-        # Rolling back the chain to test reversing the last DISABLE FREEZEING tx\
-        self.rollback_chain(node, coinbase_address)
+        # Rolling back the chain to test reversing the last DISABLE FREEZEING tx
+        self.rollback_chain(node, wallet, coinbase_address)
 
         # Checking that freezing is now enabled (as the block that disabled it was dc'd)...
         result = node.omni_getproperty(3)
         assert_equal(result['freezingenabled'], True)
 
         # Sending a 'disable freezing' transaction to DISABLE freezing
-        txid = node.omni_senddisablefreezing(address, 3)
-        self.generatetoaddress(node, 1, coinbase_address)
+        txid = wallet.send_disable_freezing(node, address, 3)
+        wallet.mine(node, 1, coinbase_address)
 
         # Checking the 'disable freezing' transaction was VALID...
         result = node.omni_gettransaction(txid)
@@ -317,11 +315,11 @@ class OmniFreeze(BitcoinTestFramework):
         # Checking that freezing is now disabled..
         result = node.omni_getproperty(3)
         assert_equal(result['freezingenabled'], False)
-        self.generatetoaddress(node, 3, coinbase_address)
+        wallet.mine(node, 3, coinbase_address)
 
         # Sending a 'enable freezing' transaction to ENABLE freezing
-        txid = node.omni_sendenablefreezing(address, 3)
-        self.generatetoaddress(node, 1, coinbase_address)
+        txid = wallet.send_enable_freezing(node, address, 3)
+        wallet.mine(node, 1, coinbase_address)
 
         # Checking the 'enable freezing' transaction was VALID...
         result = node.omni_gettransaction(txid)
@@ -332,12 +330,12 @@ class OmniFreeze(BitcoinTestFramework):
         assert_equal(result['freezingenabled'], False)
 
         # Rolling back the chain to test reversing the last ENABLE FREEZEING tx
-        self.rollback_chain(node, coinbase_address)
+        self.rollback_chain(node, wallet, coinbase_address)
 
         # Mining past prior activation period and checking that freezing is still disabled...
-        self.generatetoaddress(node, 20, coinbase_address)
+        wallet.mine(node, 20, coinbase_address)
         result = node.omni_getproperty(3)
         assert_equal(result['freezingenabled'], False)
 
 if __name__ == '__main__':
-    OmniFreeze().main()
+    OmniFreeze(__file__).main()
