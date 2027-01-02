@@ -760,9 +760,9 @@ pub fn tx_display_txid_bytes(tx: &Transaction) -> [u8; 32] {
 ///   `"omni" || 16-byte version-0 Type-0 SimpleSend` matching `property_id`
 ///   and `amount`);
 /// - exactly one output paying `descriptor.lock_script_pubkey` (`>= 546` sats),
-///   which MUST sit at the final output index (`vout == outputs.len() - 1`,
-///   matching `expected_lock_vout`) so any change output precedes it (matching
-///   both `build_simple_send` and `omni_send`);
+///   which MUST be the highest-`vout` spendable non-`OP_RETURN` output (so any
+///   BTC change output strictly precedes it, matching both `build_simple_send`
+///   and `omni_send` / `CreateFundedTransaction`);
 /// - at most one BTC change output, which if present MUST precede `lock_vout`
 ///   and pay `sender_script_pubkey` (`!= descriptor.lock_script_pubkey`);
 /// - `identify_omni_class_c_reference_vout` uniquely resolves to `expected_lock_vout`.
@@ -896,12 +896,6 @@ pub fn validate_lock_tx(
         )));
     }
     let lock_idx = lock_indices[0];
-    let expected_last_idx = out_len - 1;
-    if lock_idx != expected_last_idx {
-        return Err(OutputAssetError::InvalidLockShape(format!(
-            "derived lock output must be final output index {expected_last_idx} (after OP_RETURN and any sender change), got {lock_idx}"
-        )));
-    }
     if expected_lock_vout != lock_idx as u32 {
         return Err(OutputAssetError::InvalidLockShape(format!(
             "proof lock_vout {expected_lock_vout} does not match actual lock output index {lock_idx}"
@@ -919,9 +913,9 @@ pub fn validate_lock_tx(
             .find(|&i| i != op_ret_idx && i != lock_idx)
             .expect("third index exists");
         if change_idx >= lock_idx {
-            return Err(OutputAssetError::InvalidLockShape(
-                "BTC change output must precede the lock reference output".to_string(),
-            ));
+            return Err(OutputAssetError::InvalidLockShape(format!(
+                "BTC change output (vout {change_idx}) must precede derived lock output (vout {lock_idx})"
+            )));
         }
         let change_out = &tx.outputs[change_idx];
         if change_out.value == 0 || change_out.script_pubkey != sender_script_pubkey {
@@ -1924,6 +1918,46 @@ mod tests {
             1,
             250_000_000,
             &sender_addr.script_pubkey()
+        )
+        .is_err());
+
+        // `omni_send` (`CreateFundedTransaction`) places `sender_change` at vout 0 and
+        // shuffles `[OP_RETURN, lock]`, producing `[sender_change (0), lock (1), OP_RETURN (2)]`
+        // half the time (where `lock` is still the highest-vout spendable non-OP_RETURN output):
+        let omni_send_shuffled = Transaction {
+            outputs: vec![
+                lock_tx.outputs[1].clone(), // sender_change (vout 0)
+                lock_tx.outputs[2].clone(), // lock (vout 1)
+                lock_tx.outputs[0].clone(), // OP_RETURN (vout 2)
+            ],
+            ..lock_tx.clone()
+        };
+        validate_lock_tx(
+            &omni_send_shuffled,
+            &desc,
+            1,
+            1,
+            250_000_000,
+            &sender_addr.script_pubkey(),
+        )
+        .unwrap();
+
+        // Conversely `[lock (0), sender_change (1), OP_RETURN (2)]` (change after lock) MUST fail:
+        let bad_shuffled = Transaction {
+            outputs: vec![
+                lock_tx.outputs[2].clone(), // lock (vout 0)
+                lock_tx.outputs[1].clone(), // sender_change (vout 1)
+                lock_tx.outputs[0].clone(), // OP_RETURN (vout 2)
+            ],
+            ..lock_tx.clone()
+        };
+        assert!(validate_lock_tx(
+            &bad_shuffled,
+            &desc,
+            0,
+            1,
+            250_000_000,
+            &sender_addr.script_pubkey(),
         )
         .is_err());
 
