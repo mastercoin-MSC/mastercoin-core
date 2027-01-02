@@ -1015,3 +1015,44 @@ a.brand-sub:hover {
   margin-top: 0.75rem;
 }
 
+
+/* ---------- Printable Cold-Storage Emergency Recovery Sheet ---------- */
+
+.print-sheet {
+  display: none;
+}
+
+@media print {
+  body, html {
+    background: #ffffff !important;
+    color: #000000 !important;
+    font-size: 11pt;
+  }
+  .no-print, #app-wallet, #view-about, #view-dev {
+    display: none !important;
+  }
+  #view-cold {
+    display: block !important;
+    background: #ffffff !important;
+    color: #000000 !important;
+  }
+  .dev-doc {
+    width: 100%;
+    max-width: none;
+    padding: 0;
+  }
+  .print-sheet {
+    display: block !important;
+    border: 2px solid #000000;
+    padding: 18pt;
+  }
+  .print-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 10pt 16pt;
+    margin: 14pt 0;
+    padding-left: 18pt;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 10pt;
+  }
+}

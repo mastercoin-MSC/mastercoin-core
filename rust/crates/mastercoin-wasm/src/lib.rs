@@ -13,6 +13,8 @@
 //!   is supplied by the browser's `crypto.getRandomValues` so no OS `/dev/urandom`
 //!   syscall is ever invoked inside the browser WASM sandbox.
 
+pub mod cold_backup;
+
 use std::collections::BTreeMap;
 use std::ffi::CStr;
 use std::os::raw::c_char;
@@ -1407,6 +1409,21 @@ pub extern "C" fn wasm_private_notes_seal(params_json: *const c_char) -> *mut c_
 #[no_mangle]
 pub extern "C" fn wasm_private_notes_open(params_json: *const c_char) -> *mut c_char {
     wasm_guard(|| private_notes_open_impl(read_c_str(params_json, "params_json")?))
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_backup_split_shares(params_json: *const c_char) -> *mut c_char {
+    wasm_guard(|| cold_backup::split_shares_impl(read_c_str(params_json, "params_json")?))
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_backup_combine_shares(params_json: *const c_char) -> *mut c_char {
+    wasm_guard(|| cold_backup::combine_shares_impl(read_c_str(params_json, "params_json")?))
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_backup_verify_mcw(params_json: *const c_char) -> *mut c_char {
+    wasm_guard(|| cold_backup::verify_mcw_backup_impl(read_c_str(params_json, "params_json")?))
 }
 
 #[no_mangle]
