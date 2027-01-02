@@ -983,8 +983,81 @@ input:focus, textarea:focus, select:focus, button:focus-visible, a:focus-visible
   text-underline-offset: 3px;
 }
 
+.topbar-mobile-menu {
+  display: none;
+  position: relative;
+}
+
+.topbar-mobile-menu summary {
+  width: 36px;
+  height: 36px;
+  display: inline-grid;
+  place-items: center;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line-strong);
+  background: var(--surface-2);
+  color: var(--muted);
+  cursor: pointer;
+  list-style: none;
+}
+
+.topbar-mobile-menu summary::-webkit-details-marker {
+  display: none;
+}
+
+.topbar-mobile-menu summary:hover {
+  color: var(--ink);
+  background: var(--brand-soft);
+}
+
+.topbar-mobile-panel {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 60;
+  min-width: 190px;
+  padding: 0.4rem;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  box-shadow: var(--shadow-md);
+  display: grid;
+  gap: 2px;
+}
+
+.topbar-mobile-panel a {
+  display: block;
+  padding: 0.55rem 0.7rem;
+  border-radius: var(--radius-sm);
+  color: var(--ink);
+  text-decoration: none;
+  font-size: 0.86rem;
+  font-weight: 550;
+}
+
+.topbar-mobile-panel a:hover {
+  background: var(--brand-soft);
+}
+
+.proto-addr-details {
+  margin-top: 0.25rem;
+}
+
+.proto-addr-details summary {
+  cursor: pointer;
+  list-style-position: inside;
+  padding: 0.35rem 0;
+  user-select: none;
+}
+
+.proto-addr-details[open] .address-display {
+  margin-top: 0.4rem;
+}
+
 @media (max-width: 760px) {
   .topbar-nav { display: none; }
+  .topbar-mobile-menu { display: block; }
+  #app-lookup .topbar-actions .btn { display: none; }
   .wallet-footer-inner {
     width: calc(100% - 1.5rem);
     flex-direction: column;
@@ -1008,10 +1081,30 @@ a.brand-sub:hover {
   text-underline-offset: 2px;
 }
 
+.check-card,
+#send-wallet-addresses,
+#send-wallet-addresses p {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+#send-wallet-addresses .mono {
+  word-break: break-all;
+  overflow-wrap: anywhere;
+  font-size: 0.82rem;
+}
+
 .row-actions {
   display: flex;
   flex-wrap: wrap;
   gap: 0.6rem;
   margin-top: 0.75rem;
+}
+
+.row-actions .btn {
+  max-width: 100%;
+  white-space: normal;
+  text-align: center;
 }
 

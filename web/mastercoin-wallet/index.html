@@ -56,6 +56,18 @@
         <button type="button" class="icon-btn" id="btn-lock" hidden aria-label="Lock wallet">
           <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M8 11V8a4 4 0 0 1 8 0v3" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>
         </button>
+        <details class="topbar-mobile-menu">
+          <summary aria-label="Ecosystem menu">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+          </summary>
+          <div class="topbar-mobile-panel" aria-label="Mastercoin links">
+            <a href="https://mastercoin.org/docs/" target="_blank" rel="noopener">Docs</a>
+            <a href="https://faucet.mastercoin.org/" target="_blank" rel="noopener">Faucet</a>
+            <a href="https://signet.mastercoin.org/" target="_blank" rel="noopener">Signet</a>
+            <a href="https://records-demo.mastercoin.org/" target="_blank" rel="noopener">Records</a>
+            <a href="./lookup.html">Lookup</a>
+          </div>
+        </details>
       </div>
     </header>
 
@@ -187,8 +199,10 @@
             <p class="address-display mono" id="home-addr">—</p>
             <button type="button" id="btn-toggle-addr" class="text-btn on-brand">Show full address</button>
             <button type="button" id="btn-copy-addr" class="btn primary">Copy address</button>
-            <p class="quiet-note on-brand">Prototype pool address (saved wallets still open)</p>
-            <p class="address-display mono" id="proto-addr">—</p>
+            <details class="proto-addr-details">
+              <summary class="quiet-note on-brand">Prototype pool address (saved wallets still open)</summary>
+              <p class="address-display mono" id="proto-addr">—</p>
+            </details>
           </div>
           <div class="action-tile private-balance-card">
             <h3>Private balance</h3>
@@ -236,7 +250,7 @@
         </div>
 
         <div id="panel-send" class="check-card hidden" data-panel="send">
-          <p class="kicker">Experimental — Signet only, not audited, no real funds</p>
+          <p class="kicker">Signet Send · Non-custodial</p>
           <h2>Send (Signet)</h2>
           <p class="lede">Visible only for Signet wallets. Fees are whatever the network relay requires; no protocol fee is added. This page never auto-broadcasts.</p>
           <div id="send-wallet-addresses">
@@ -346,6 +360,8 @@
         <span>Mastercoin Browser Wallet · Self-custodial, zero external trackers</span>
         <nav aria-label="Mastercoin network">
           <a href="https://mastercoin.org/">mastercoin.org</a>
+          <a href="https://mastercoin.org/download.html" target="_blank" rel="noopener">Download</a>
+          <a href="https://mastercoin.org/security.html" target="_blank" rel="noopener">Security</a>
           <a href="https://faucet.mastercoin.org/" target="_blank" rel="noopener">Signet Faucet</a>
           <a href="https://signet.mastercoin.org/" target="_blank" rel="noopener">Signet Verifier</a>
           <a href="https://records-demo.mastercoin.org/" target="_blank" rel="noopener">Records Demo</a>
