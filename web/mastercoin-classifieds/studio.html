@@ -1,0 +1,253 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'self'">
+<title>Mastercoin Listing Studio &amp; Hash-Verified Gallery</title>
+<link rel="stylesheet" href="studio.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-brand">
+    <h1>Mastercoin Listing Studio</h1>
+    <p class="subtitle">Zero-PII content-addressed listings · EXIF/GPS scrub · AEAD + padded media · Fail-closed privacy</p>
+  </div>
+  <nav class="tabs" aria-label="Workspace views">
+    <button type="button" id="tab-studio" class="tab active" aria-pressed="true">Create Listing</button>
+    <button type="button" id="tab-gallery" class="tab" aria-pressed="false">Buyer Gallery (<span id="gallery-count">0</span>)</button>
+  </nav>
+</header>
+
+<section id="runtime-banner" class="runtime-banner" role="status" aria-live="polite"></section>
+
+<main id="view-studio" class="studio-layout">
+  <section class="panel composer-panel" aria-label="Listing Composer">
+    <div class="panel-head">
+      <h2>1. Listing Details &amp; Template</h2>
+      <div class="template-row">
+        <label for="template-select">Template</label>
+        <select id="template-select">
+          <option value="electronics">Electronics &amp; Hardware</option>
+          <option value="local_pickup">Local Pickup (ZIP-3)</option>
+          <option value="digital_download">Atomic Digital Download</option>
+          <option value="custom_service">Milestone Custom Service</option>
+        </select>
+        <button type="button" id="apply-template" class="btn-secondary">Apply</button>
+      </div>
+    </div>
+
+    <div class="form-grid">
+      <label class="span-2">
+        Title (max 120 chars)
+        <input id="title-input" type="text" maxlength="120" placeholder="e.g. Coldcard Q Hardware Signer (Factory Sealed)">
+      </label>
+
+      <label>
+        Price (atomic sats / units)
+        <input id="price-input" type="text" inputmode="numeric" value="25000000" placeholder="25000000">
+        <small id="price-human" class="hint">0.25 BTC</small>
+      </label>
+
+      <label>
+        Asset
+        <select id="asset-select">
+          <option value="BTC">BTC</option>
+          <option value="MSC">MSC</option>
+          <option value="OMNI">OMNI</option>
+        </select>
+      </label>
+
+      <label>
+        Settlement / Escrow
+        <select id="settlement-select">
+          <option value="escrow_2of3">2-of-3 WoT Escrow (Recommended)</option>
+          <option value="buy_it_now">Direct Pay (0% Fee)</option>
+          <option value="atomic_digital_download">Atomic Digital Download</option>
+          <option value="milestone_service">Milestone Custom Service</option>
+          <option value="english_auction">English Auction</option>
+        </select>
+      </label>
+
+      <label>
+        Condition
+        <select id="condition-select">
+          <option value="new_sealed">New / Sealed</option>
+          <option value="used_like_new">Used · Like New</option>
+          <option value="used_good">Used · Good</option>
+          <option value="new_digital">Digital Asset</option>
+          <option value="service">Custom Service</option>
+        </select>
+      </label>
+
+      <label>
+        Coarse ZIP-3 (optional, zero street address)
+        <input id="zip3-input" type="text" maxlength="3" placeholder="941">
+      </label>
+
+      <label>
+        DCAN v1 Provenance / Record Ref (optional)
+        <input id="dcan-input" type="text" maxlength="96" placeholder="dcan1:epoch1:...">
+      </label>
+
+      <label class="span-2">
+        Description (supports **bold** and - bullet lines; rendered safely without HTML)
+        <textarea id="summary-input" rows="5" maxlength="2048"></textarea>
+      </label>
+    </div>
+
+    <div class="sub-block">
+      <div class="sub-head">
+        <h3>2. Photos &amp; Short Videos (up to 12 · Auto EXIF/GPS Scrub)</h3>
+        <span id="media-counter" class="badge">0 / 12</span>
+      </div>
+      <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Drop photos or short videos here">
+        <p><strong>Drop photos (WebP/JPEG/PNG) or short clips (WebM/MP4)</strong> — or click to choose files</p>
+        <p class="hint">Photos are re-encoded locally on canvas to strip all EXIF, GPS, camera serials &amp; ICC profiles. Videos are magic-byte &amp; container-metadata checked.</p>
+        <input id="file-input" type="file" accept="image/webp,image/jpeg,image/png,video/webm,video/mp4" multiple hidden>
+      </div>
+      <div id="media-strip" class="media-strip"></div>
+    </div>
+
+    <div class="sub-block">
+      <h3>3. Privacy, Transport &amp; Fail-Closed Runtime Gate</h3>
+      <div class="form-grid">
+        <label>
+          Runtime Surface (for policy check)
+          <select id="surface-select">
+            <option value="auto">Auto-detect active browser</option>
+            <option value="browser_clearnet">Clearnet Web Browser</option>
+            <option value="browser_tor_onion">Tor Browser (.onion)</option>
+            <option value="mastercoin_desktop">mastercoin-desktop (Native)</option>
+            <option value="mastercoin_qt">mastercoin-qt (Native Wallet+Node)</option>
+          </select>
+        </label>
+
+        <label>
+          Privacy Tier
+          <select id="privacy-select">
+            <option value="public_clearnet">Public Commerce (Web &amp; Native OK)</option>
+            <option value="public_tor">Public Pseudonymous over Tor</option>
+            <option value="circle_sealed_fbp1">Circle-Sealed FBP1 (AEAD Encrypted)</option>
+            <option value="direct_mscm1">1-to-1 Private (MSCM1 Stealth)</option>
+          </select>
+        </label>
+
+        <label>
+          Transport
+          <select id="transport-select">
+            <option value="clearnet_https">Public Mirror (HTTPS)</option>
+            <option value="tor_onion">Tor .onion Mirror</option>
+            <option value="i2p">I2P Garlic Network</option>
+            <option value="mixnet_sphinx">Nym / Sphinx Mixnet (Strongest)</option>
+            <option value="airgapped_bundle">Air-Gapped .mclisting Bundle</option>
+          </select>
+        </label>
+
+        <label>
+          Encrypted Size Padding Bucket
+          <select id="bucket-select">
+            <option value="65536">64 KiB fixed chunks</option>
+            <option value="262144">256 KiB fixed chunks</option>
+            <option value="1048576">1 MiB fixed chunks</option>
+          </select>
+        </label>
+
+        <label>
+          Timestamp Bucketing &amp; Publish Jitter
+          <select id="jitter-select">
+            <option value="0">Immediate (Public commerce)</option>
+            <option value="900">Coarse 1h timestamp + 5–15m jitter</option>
+            <option value="3600">Coarse 6h timestamp + 15–60m jitter</option>
+          </select>
+        </label>
+
+        <label>
+          Optional Fast Chat (Public Commerce Only)
+          <select id="chat-platform-select">
+            <option value="none_mscm1_only">Native MSCM1 Stealth Chat Only</option>
+            <option value="simplex">SimpleX Chat</option>
+            <option value="signal">Signal</option>
+            <option value="telegram">Telegram</option>
+            <option value="matrix">Matrix</option>
+            <option value="nostr">Nostr</option>
+          </select>
+        </label>
+
+        <label class="span-2">
+          External Chat Handle (auto-stripped on Tor / FBP1 / MSCM1 tiers)
+          <input id="chat-handle-input" type="text" maxlength="80" placeholder="@handle or invite link (chat convenience only — never pay addresses pasted in chat)">
+        </label>
+      </div>
+
+      <div id="policy-status" class="policy-box" role="status"></div>
+    </div>
+
+    <div class="action-bar">
+      <button type="button" id="btn-publish" class="btn-primary">Publish Listing</button>
+      <button type="button" id="btn-export-bundle" class="btn-secondary">Export .mclisting Offline Bundle</button>
+      <label class="btn-secondary file-btn">
+        Import .mclisting
+        <input id="import-bundle-input" type="file" accept=".mclisting,.json,application/json" hidden>
+      </label>
+    </div>
+  </section>
+
+  <aside class="panel preview-panel" aria-label="Live Buyer Preview &amp; Bundle Output">
+    <h2>Live Buyer Preview</h2>
+    <div id="live-preview-card"></div>
+
+    <div id="bundle-output-section" class="sub-block" hidden>
+      <h3>Verified Bundle &amp; Anti-Fake-Chatroom Share Snippet</h3>
+      <p id="bundle-meta" class="hint"></p>
+      <div id="circle-key-box" class="key-box" hidden></div>
+      <pre id="share-snippet" class="code-box"></pre>
+      <div class="action-bar">
+        <button type="button" id="btn-copy-snippet" class="btn-secondary">Copy Safe Chat Snippet</button>
+        <button type="button" id="btn-download-bundle" class="btn-secondary">Download .mclisting File</button>
+      </div>
+    </div>
+  </aside>
+</main>
+
+<main id="view-gallery" class="gallery-layout" hidden>
+  <section class="panel" aria-label="Hash-Verified Buyer Feed">
+    <div class="panel-head">
+      <h2>Hash-Verified Buyer Gallery</h2>
+      <div class="template-row">
+        <input id="circle-key-input" type="text" maxlength="64" placeholder="Optional 64-hex FBP1 circle key to unlock encrypted galleries">
+        <button type="button" id="btn-unlock-circle" class="btn-secondary">Unlock</button>
+      </div>
+    </div>
+    <p class="hint">Every photo &amp; video clip is verified against its signed <code>SHA-256</code> commitment before rendering. Zero remote tracking pixels.</p>
+    <div id="gallery-grid" class="gallery-grid"></div>
+  </section>
+</main>
+
+<dialog id="redact-dialog" class="modal">
+  <div class="modal-head">
+    <h3>Redaction Blackout Brush (Before Hashing)</h3>
+    <button type="button" id="redact-close" class="btn-secondary">Cancel</button>
+  </div>
+  <p class="hint">Drag across faces, license plates, serial labels, or house numbers to permanently black them out before SHA-256 hashing.</p>
+  <div class="canvas-wrap">
+    <canvas id="redact-canvas"></canvas>
+  </div>
+  <div class="action-bar">
+    <button type="button" id="redact-save" class="btn-primary">Apply Redaction &amp; Re-Hash</button>
+  </div>
+</dialog>
+
+<dialog id="lightbox-dialog" class="modal lightbox-modal">
+  <div class="modal-head">
+    <h3 id="lightbox-title">Listing Detail</h3>
+    <button type="button" id="lightbox-close" class="btn-secondary">Close (Esc)</button>
+  </div>
+  <div id="lightbox-stage" class="lightbox-stage"></div>
+  <div id="lightbox-thumbs" class="lightbox-thumbs"></div>
+  <div id="lightbox-meta" class="lightbox-meta"></div>
+</dialog>
+
+<script type="module" src="studio.js"></script>
+</body>
+</html>
