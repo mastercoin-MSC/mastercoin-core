@@ -1,0 +1,316 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Explorer Integration Guide — Mastercoin Docs</title>
+  <meta name="description" content="Decode Class C payloads, MCPT proofs, and QSB spends for block explorers and indexers." />
+  <meta name="theme-color" content="#005b99" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="referrer" content="no-referrer" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'" />
+  <script src="/theme-init.js"></script>
+  <link rel="canonical" href="https://mastercoin.org/docs/explorer-integration.html" />
+  <meta property="og:type" content="article" />
+  <meta property="og:site_name" content="Mastercoin" />
+  <meta property="og:title" content="Explorer Integration Guide — Mastercoin Docs" />
+  <meta property="og:description" content="Decode Class C payloads, MCPT proofs, and QSB spends for block explorers and indexers." />
+  <meta property="og:url" content="https://mastercoin.org/docs/explorer-integration.html" />
+  <meta property="og:image" content="https://mastercoin.org/og/docs.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Explorer Integration Guide — Mastercoin Docs" />
+  <meta name="twitter:description" content="Decode Class C payloads, MCPT proofs, and QSB spends for block explorers and indexers." />
+  <meta name="twitter:image" content="https://mastercoin.org/og/docs.png" />
+  <link rel="apple-touch-icon" href="/logo-256.png" />
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="/styles.css?v=20270102c" />
+  <link rel="stylesheet" href="/docs/docs.css?v=20270102c" />
+</head>
+<body>
+<header class="nav-wrap">
+    <div class="container">
+      <nav class="nav" aria-label="Primary navigation">
+        <a class="brand" href="/">
+          <span class="brand-mark"><img src="/logo.svg" alt="Mastercoin emblem" width="32" height="32" /></span>
+          <span>Mastercoin</span>
+        </a>
+        <div class="nav-links">
+          <a href="/docs/" aria-current="page">Docs</a>
+          <a href="/updates/">Updates</a>
+          <a href="/download.html">Download</a>
+          <a href="/security.html">Security</a>
+          <a href="/contribute.html">Contribute</a>
+          <a href="https://signet.mastercoin.org/">Signet</a>
+        </div>
+        <div class="nav-actions">
+          <button type="button" class="icon-btn" id="btn-theme" aria-label="Switch color theme" title="Switch color theme">
+            <svg class="icon-sun" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4"></circle>
+              <path d="M12 2.5v2M12 19.5v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2.5 12h2M19.5 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+            </svg>
+            <svg class="icon-moon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true">
+              <path d="M15.2 3.2A8.8 8.8 0 1 0 20.8 15 7 7 0 0 1 15.2 3.2z"></path>
+            </svg>
+          </button>
+          <a class="btn btn-primary btn-wallet-nav" href="https://wallet.mastercoin.org/">Open Wallet</a>
+          <button type="button" class="icon-btn menu-toggle" id="btn-menu" aria-label="Toggle menu" aria-expanded="false" aria-controls="mobile-drawer">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+              <path d="M4 7h16M4 12h16M4 17h16"></path>
+            </svg>
+          </button>
+        </div>
+      </nav>
+    </div>
+    <div class="mobile-drawer" id="mobile-drawer">
+      <a href="/">Overview</a>
+      <a href="/docs/">Docs &amp; Specs</a>
+      <a href="/updates/">Updates</a>
+      <a href="/download.html">Download</a>
+      <a href="/security.html">Security &amp; PGP</a>
+      <a href="/integrate.html">Integrate</a>
+      <a href="/contribute.html">Contribute</a>
+      <a href="/contributors.html">Hall of Contributors</a>
+      <a href="/status.html">Live Status</a>
+      <span class="mobile-drawer-sep">Apps &amp; Live Networks</span>
+      <a href="https://wallet.mastercoin.org/">Web Wallet →</a>
+      <a href="https://faucet.mastercoin.org/">Signet Faucet →</a>
+      <a href="https://signet.mastercoin.org/">Signet Verifier →</a>
+      <a href="https://records-demo.mastercoin.org/">Record Vault Demo →</a>
+    </div>
+  </header>
+  <main id="top">
+    <div class="container">
+      <div class="doc-layout">
+        <article class="doc-article">
+          <nav class="doc-crumb" aria-label="Breadcrumb">
+            <a href="/">mastercoin.org</a><span>/</span><a href="/docs/">Docs</a><span>/</span><span>Guides &amp; Security</span>
+          </nav>
+          <div class="doc-meta-bar">
+            <span><strong>Guides &amp; Security</strong></span>
+            <span>~14 min read</span>
+            <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/EXPLORER-INTEGRATION.md" target="_blank" rel="noopener">Source on GitHub →</a>
+          </div>
+          <div class="doc-body">
+<h1 id="explorer-integration-guide-mastercoin-on-bitcoin-signet-including-751-shielded-transfers">Explorer Integration Guide — Mastercoin on Bitcoin Signet (including #751 shielded transfers)</h1>
+<p>This is a plain guide for a block explorer maintainer who wants to list and decode Mastercoin transactions on public Bitcoin Signet, including the Plonky3 STARK shielded transfers from #751. Every claim in this document was checked against the source in this tree. Where something is not available, it says so plainly.</p>
+<blockquote><p><strong>A note on names.</strong> The built binaries provide <code>mastercoin-qt</code><br />(<code>omnicore-qt</code>), <code>mastercoind</code> (<code>omnicored</code>) and <code>mastercoin-cli</code><br />(<code>omnicore-cli</code>). The RPCs are still called <code>omni_*</code> and the consensus code is<br />still under <code>src/omnicore</code> for compatibility.</p></blockquote>
+<h2 id="1-networks-and-activation">1. Networks and activation</h2>
+<p>Public Bitcoin Signet is selected with <code>-signet</code> (or <code>-chain=signet</code>). Both forms are defined in <code>src/chainparamsbase.cpp</code> (<code>SetupChainParamsBaseOptions</code>).</p>
+<p>Shielded private transfers are gated by <code>PRIVATE_TRANSFER_FEATURE_BLOCK</code> (<code>FEATURE_PRIVATE_TRANSFER</code>). The exact values in <code>src/omnicore/rules.cpp</code> are:</p>
+<p>Mainnet (<code>CMainConsensusParams</code>, around line 283):</p>
+<div class="doc-code-wrap"><div class="doc-code-lang">cpp</div><pre><code>PRIVATE_TRANSFER_FEATURE_BLOCK = NEVER_ACTIVATED_BLOCK;</code></pre></div>
+<p>Testnet (<code>CTestNetConsensusParams</code>, around line 341):</p>
+<div class="doc-code-wrap"><div class="doc-code-lang">cpp</div><pre><code>PRIVATE_TRANSFER_FEATURE_BLOCK = NEVER_ACTIVATED_BLOCK;</code></pre></div>
+<p>Signet (<code>CSigNetConsensusParams</code>, around line 398):</p>
+<div class="doc-code-wrap"><div class="doc-code-lang">cpp</div><pre><code>PRIVATE_TRANSFER_FEATURE_BLOCK = 0; // Plonky3 private transfers active from genesis on signet (issue #751)</code></pre></div>
+<p>Regtest (<code>CRegTestConsensusParams</code>, around line 455):</p>
+<div class="doc-code-wrap"><div class="doc-code-lang">cpp</div><pre><code>PRIVATE_TRANSFER_FEATURE_BLOCK = 0; // Plonky3 private transfers active from genesis on regtest (issue #751)</code></pre></div>
+<p>So shielded transfers are active from genesis on Signet and Regtest, and stay off on Mainnet and Testnet. Mainnet shielded activation stays off until a maintainer sets an activation height in a separate, explicit change. An explorer that follows Mainnet only will never see shielded activity.</p>
+<h2 id="2-running-your-own-signet-node">2. Running your own Signet node</h2>
+<p>Build per <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/build-unix.md" target="_blank" rel="noopener">undefined</a> (autotools):</p>
+<div class="doc-code-wrap"><div class="doc-code-lang">sh</div><pre><code>./autogen.sh
+./configure
+make -j&quot;$(nproc)&quot;</code></pre></div>
+<p>Start the daemon with <code>-signet</code> (for example <code>mastercoind -signet</code>, or <code>omnicored -signet</code>). The options <code>-signet</code> / <code>-chain=signet</code> are defined in <code>src/chainparamsbase.cpp</code>; <code>-signetchallenge</code> and <code>-signetseednode</code> are the standard Bitcoin Core Signet options for choosing a challenge or seed.</p>
+<p>The default Signet RPC port is <strong>38332</strong>, defined in <code>src/chainparamsbase.cpp</code>:</p>
+<div class="doc-code-wrap"><div class="doc-code-lang">cpp</div><pre><code>} else if (chain == CBaseChainParams::SIGNET) {
+    return std::make_unique&lt;CBaseChainParams&gt;(&quot;signet&quot;, 38332, 38334);</code></pre></div>
+<p>(Mainnet 8332, testnet 18332, regtest 18443 — same file.)</p>
+<h3 id="does-an-explorer-need-txindex">Does an explorer need <code>-txindex</code>?</h3>
+<p>Not for block-by-block scanning. The following is how this code behaves; see the cited lines before relying on it:</p>
+<ul><li>The <code>-txindex</code> flag maintains a full transaction index &quot;used by the <code>getrawtransaction</code> rpc call&quot; (<code>src/init.cpp</code>, <code>argsman.AddArg(&quot;-txindex&quot;, ...)</code> and <code>src/node/transaction.cpp</code> / <code>src/node/transaction.h</code>).</li><li>An explorer that walks blocks with <code>getblock &lt;hash&gt; 2</code> reads each block from the block files; it does not need the txindex. (<code>omni_listblocktransactions</code> itself reads the block with <code>node::ReadBlockFromDisk</code> in <code>src/omnicore/rpc.cpp</code>.)</li><li><code>getrawtransaction</code> on arbitrary confirmed txids does need the txindex when the tx is not in the mempool or a wallet. Without it, confirmed txids must be found by scanning blocks.</li></ul>
+<p>So: a block-walking explorer does not need <code>-txindex</code>. A lookup-by-txid explorer does, or it must resolve txids through blocks. There is no Mastercoin-specific extra flag for shielded transfers; the pool state is rebuilt from consensus during block processing (<code>omnicore.log</code> lines in §7).</p>
+<h2 id="3-transparent-mastercoin-omni-class-c-transactions">3. Transparent Mastercoin (Omni Class C) transactions</h2>
+<p>Ordinary Mastercoin token transfers are Omni Class C transactions: an <code>OP_RETURN</code> output whose push starts with the bytes <code>omni</code> followed by the Omni payload.</p>
+<p>The two RPCs explorers already know are:</p>
+<ul><li><code>omni_listblocktransactions</code> — lists the Omni txids in one block, by height or block hash (<code>src/omnicore/rpc.cpp</code>, <code>omni_listblocktransactions</code>).</li><li><code>omni_gettransaction</code> — returns the decoded Omni fields for one txid (<code>src/omnicore/rpc.cpp</code>, <code>omni_gettransaction</code>). A txid with no Omni protocol message returns the error string <code>No Omni Layer Protocol transaction</code> (thrown in <code>src/omnicore/rpc.cpp</code> and mapped from <code>MP_TX_IS_NOT_OMNI_PROTOCOL</code> in <code>src/omnicore/errors.h</code>).</li></ul>
+<p>An offline decoder for the payloads is provided at <code>contrib/mastercoin/tools/decode_mastercoin_tx.py</code> (stdlib Python 3.9+, no dependencies). It decodes raw payloads, <code>OP_RETURN</code> <code>scriptPubKey</code>s, and full serialized transactions, and it computes a recipient reference output using the simplified rule noted under &quot;Class C recipient reference rule&quot; below.</p>
+<h3 id="class-c-recipient-reference-rule">Class C recipient reference rule</h3>
+<p><code>omnicored</code> picks the Class C recipient reference from the spendable outputs, <strong>skipping <code>ExodusAddress</code></strong> (<code>1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P</code> on mainnet, <code>mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv</code> on testnet/Signet), in <code>src/omnicore/omnicore.cpp:1140-1171</code>. With exactly one potential reference output, that output is the reference. With multiple potential reference outputs, the code first ignores the <strong>first output paying the sender</strong> as change (<code>addr == strSender &amp;&amp; !changeRemoved</code>, <code>src/omnicore/omnicore.cpp:1162-1163</code>), then picks the <strong>highest-<code>vout</code></strong> remaining output (<code>strReference = addr; // this may be set several times, but last time will be highest vout</code>, <code>src/omnicore/omnicore.cpp:1166</code>). So placing BTC change after the recipient output does not by itself misroute tokens: that change is ignored when it is the first sender-paying output. Using the Exodus address as a placeholder recipient still misroutes, because Exodus outputs are never the reference. Explorer code that re-implements this selection must copy the multi-candidate sender-change rule exactly. <code>contrib/mastercoin/tools/decode_mastercoin_tx.py</code> only implements the simpler highest-<code>vout</code> non-Exodus rule (<code>decode_mastercoin_tx.py:402-404</code>); it does not implement the first-sender-output change ignore, so do not rely on it for the multi-candidate case.</p>
+<h2 id="4-shielded-transfers-751-how-to-recognise-the-carrier">4. Shielded transfers (#751): how to recognise the carrier</h2>
+<p>A shielded transfer is not an <code>OP_RETURN</code> at all. It is a Taproot script-path spend. The rules below come from <code>src/omnicore/privatetransfer.h</code> and <code>src/omnicore/privatetransfer.cpp</code>.</p>
+<ul><li>The carrier is input 0 only. Later inputs are never inspected (<code>HasPrivateTransferCarrier</code> checks <code>tx.vin[0]</code>).</li><li>Input 0 must spend a <strong>P2TR output</strong>: a witness-program output with version 1 and a 32-byte program (<code>IsP2TRInput</code> in <code>privatetransfer.cpp</code>). Spends through the key path do not carry a transfer.</li><li>The witness of input 0 is exactly three stack items, with no annex: <code>[64-byte Schnorr signature, leaf script, 33-byte control block]</code> (<code>ProcessPrivateTransfer</code> in <code>privatetransfer.cpp</code>). The old P2WSH witness-chunk carrier is not recognised.</li><li>The control block must satisfy <code>(byte &amp; 0xfe) == 0xc0</code> on its first byte (consensus checks <code>(stack[2][0] &amp; 0xfe) != 0xc0</code> and refuses otherwise), and the control block bytes 1..33 must equal the leaf key. So the accepted first bytes are <code>0xc0</code> and <code>0xc1</code>.</li><li>The leaf script is one envelope: <code>OP_0 OP_IF &lt;pushes&gt; OP_ENDIF &lt;32-byte x-only key&gt; OP_CHECKSIG</code> (<code>ExtractPrivateTransferWire</code> in <code>privatetransfer.cpp</code>). The pushes are canonical minimal pushes, each at most 520 bytes (Bitcoin's push limit), with every non-final slice exactly 520 bytes. Any extra opcode, non-minimal push, or trailing byte refuses the carrier.</li><li>Concatenating the pushes gives the full MCPT wire (next section). The first push starts with <code>MCPT</code> (checked by <code>LeafStartsWithMCPT</code>).</li></ul>
+<p>A practical detection recipe for an explorer: for each tx, look at input 0; if it spends a P2TR output and its witness has exactly 3 items with a 64-byte first item and a 33-byte third item, and the middle item parses as an envelope whose first push starts with <code>MCPT</code>, then decode the concatenated pushes as the wire below. The node classifies candidates with <code>HasPrivateTransferCarrier</code>. If the strict parse then fails, only the carrier is refused (negative return from <code>ProcessPrivateTransfer</code>, <code>src/omnicore/privatetransfer.cpp</code>). The Bitcoin block is <strong>not</strong> refused: <code>ProcessTransaction</code> (<code>src/omnicore/omnicore.cpp</code> lines 1908-1916) records the result and block processing continues (<code>src/omnicore/validationinterface.cpp</code> lines 282-284 and 461-466), so a confirmed block <strong>can</strong> contain a refused carrier (log lines in §7).</p>
+<h2 id="5-mcpt-wire-layout">5. MCPT wire layout</h2>
+<p>Source: <code>rust/crates/mastercoin-consensus-ffi/src/wire.rs</code> (layout comment plus <code>encode</code> / <code>decode</code>). All integers are <strong>big-endian</strong>; decoding fails closed on any truncation, unknown tag, oversize length, or trailing byte.</p>
+<div class="doc-code-wrap"><div class="doc-code-lang">text</div><pre><code>&quot;MCPT&quot; || version u8 (=1) || network u8 || asset u32 || mode u8
+|| delta_amount u64 || bound_flag u8 [|| bound_account 33]
+|| merkle_root 32 || nullifiers 2x32 || new_commitments 2x32
+|| shield_flag u8 [|| from 33 || nonce u64 || signature 64]
+|| memo_len u16 || memo || proof_len u32 || proof</code></pre></div>
+<p>Field notes:</p>
+<ul><li><code>asset</code> is the property id (for example <code>1</code> = MSC).</li><li><code>mode</code> is one of <code>0</code> Private Transfer, <code>1</code> Shield, <code>2</code> Unshield (<code>PrivateDeltaMode</code> in <code>rust/crates/mastercoin-ledger-core/src/types.rs</code>).</li><li><code>network</code> is the <code>LedgerNetwork</code> tag (<code>rust/crates/mastercoin-ledger-core/src/types.rs</code>): <code>0</code> mainnet, <code>1</code> testnet, <code>2</code> signet, <code>3</code> regtest.</li><li><code>bound_flag</code> is <code>1</code> when <code>bound_account</code> (33 bytes) is present, else <code>0</code>.</li><li><code>shield_flag</code> is <code>1</code> when the shield authorisation block (<code>from</code> 33, <code>nonce</code> u64 BE, <code>signature</code> 64) is present, else <code>0</code>.</li><li><code>memo</code> is at most 512 bytes (<code>MAX_ENCRYPTED_MEMO_BYTES</code> in <code>rust/crates/mastercoin-ledger-core/src/types.rs</code>); <code>proof</code> is at most 262144 bytes (<code>MAX_STARK_PROOF_BYTES</code>).</li><li>The whole wire is capped in C++ at <code>262144 + 512 + 1024</code> bytes (<code>MAX_MCPT_WIRE_BYTES</code> in <code>privatetransfer.cpp</code>).</li></ul>
+<h3 id="what-boundaccount-means-per-mode">What <code>bound_account</code> means per mode</h3>
+<p>Verified in <code>rust/crates/mastercoin-consensus-ffi/src/lib.rs</code> (<code>pre_validate</code>) and <code>rust/crates/mastercoin-ledger-core/src/types.rs</code> (<code>PrivateTransferStatement::bound_account</code>):</p>
+<ul><li><code>Shield</code> (mode 1): <code>bound_account</code> is <code>Some(auth.from)</code> — the transparent sender key debited on the transparent side. The code requires <code>st.bound_account == Some(auth.from)</code> exactly.</li><li><code>Unshield</code> (mode 2): <code>bound_account</code> is the transparent recipient key credited. The credited address is derived from these 33 bytes; an off-curve key is refused (it has no private key, so the credit would be unspendable).</li><li><code>Transfer</code> (mode 0): <code>bound_account</code> is <code>None</code>; the code requires <code>delta_amount == 0</code>, <code>bound_account.is_none()</code>, and <code>shield_auth.is_none()</code>. Transfer delta is therefore always <code>0</code>.</li></ul>
+<h2 id="6-public-vs-private">6. Public vs private</h2>
+<p>Almost everything in the wire is <strong>public on chain</strong> — it sits in the witness in plain form. The one exception is the memo: the wire carries encrypted memo bytes (<code>encrypted_memos</code>, capped at <code>MAX_ENCRYPTED_MEMO_BYTES</code> = 512 in <code>rust/crates/mastercoin-ledger-core/src/types.rs:66</code>), so the memo field is on chain but its contents are ciphertext, opaque to an explorer.</p>
+<div class="table-scroll"><table><thead><tr><th>Public in the witness</th><th>Private (not on chain)</th></tr></thead><tbody><tr><td><code>mode</code>, <code>asset</code> (property id), <code>delta</code> (Shield/Unshield amount; Transfer delta is 0)</td><td>Amounts and recipients of Private Transfers (<code>delta</code> is 0)</td></tr>
+<tr><td><code>bound_account</code> (sender key on Shield, recipient key on Unshield)</td><td>Note contents</td></tr>
+<tr><td><code>merkle_root</code> (current note root)</td><td><code>smsc1</code> / <code>msc1</code> shielded addresses do <strong>not</strong> appear on chain — a shielded address is a wallet-side receive address, not a chain identifier</td></tr>
+<tr><td>Both <code>nullifiers</code> (32 bytes each)</td><td></td></tr>
+<tr><td>Both <code>new_commitments</code> (32 bytes each)</td><td></td></tr>
+<tr><td>Shield authorisation (<code>from</code>, <code>nonce</code>, <code>signature</code>) when present</td><td></td></tr>
+<tr><td>Encrypted memo bytes (opaque to an explorer)</td><td></td></tr>
+<tr><td>Proof bytes (verifiable by the node, not by an explorer renderer)</td><td></td></tr></tbody></table></div>
+<p>Nullifiers and commitments are <strong>public identifiers, not amounts</strong>. A nullifier proves &quot;this note is spent&quot; without revealing which one; a commitment proves &quot;a new note exists&quot; without revealing its amount or recipient. An explorer can display them as hex identifiers. It cannot recover amounts or recipients from the wire.</p>
+<h2 id="7-how-an-explorer-learns-the-consensus-verdict-today">7. How an explorer learns the consensus verdict today</h2>
+<p>Plainly: today there is <strong>no RPC that returns the consensus verdict for one shielded tx</strong>.</p>
+<ul><li><code>omni_gettransaction</code> returns <strong><code>No Omni Layer Protocol transaction</code></strong> for a shielded carrier. <code>omni_gettransaction</code> calls <code>populateRPCTransactionObject</code> (<code>src/omnicore/rpc.cpp:2535-2536</code>), which calls <code>ParseTransaction</code> (<code>src/omnicore/rpctxobject.cpp:92</code>). A negative parse result other than <code>-101</code> becomes <code>MP_TX_IS_NOT_OMNI_PROTOCOL</code> (<code>src/omnicore/rpctxobject.cpp:93-98</code>), because a Taproot MCPT carrier has no Omni Class A/B/C marker; <code>PopulateFailure</code> then throws the error (<code>src/omnicore/rpc.cpp:104-105</code>).</li><li><code>omni_listblocktransactions</code> <strong>does not list</strong> shielded carriers. Its loop in <code>src/omnicore/rpc.cpp</code> only appends txids with <code>pDbTransactionList-&gt;existsMPTX(tx-&gt;GetHash())</code>.</li></ul>
+<p>Both behaviours were also observed live against the public Signet #767 node on <strong>30 Dec 2026</strong> (this is a dated observation, not a claim about every future node).</p>
+<p>The only verdicts an explorer can read today are the log lines in <code>omnicore.log</code>, written from <code>ProcessPrivateTransfer</code> in <code>src/omnicore/privatetransfer.cpp</code>. Internally the node also records the processing result for a diverted carrier in its transaction database (<code>pDbTransaction-&gt;RecordTransaction(tx, nBlock, idx, pt_ret)</code> in <code>src/omnicore/omnicore.cpp:1911</code>, stored by <code>COmniTransactionDB</code> in <code>src/omnicore/dbtransaction.cpp:110</code>), but no RPC surfaces that record for a shielded carrier, because <code>omni_gettransaction</code> fails at the parse step above. The log lines are:</p>
+<ul><li>Applied: <code>MCPT: applied mode &lt;m&gt; delta &lt;d&gt; property &lt;p&gt; in tx &lt;txid&gt;</code></li><li>Refused lines (from the same file):</li><li><code>MCPT: non-canonical taproot carrier in tx &lt;txid&gt;</code></li><li><code>MCPT: malformed carrier in tx &lt;txid&gt; (have &lt;n&gt;, want &lt;m&gt;)</code></li><li><code>MCPT: refused for invalid or non-fungible property &lt;p&gt; in tx &lt;txid&gt;</code></li><li><code>MCPT: shield refused, &lt;addr&gt; is frozen for property &lt;p&gt;</code></li><li><code>MCPT: shield refused, &lt;addr&gt; lacks &lt;d&gt; of property &lt;p&gt;</code></li><li><code>MCPT: unshield refused, &lt;addr&gt; is frozen for property &lt;p&gt;</code></li><li><code>MCPT: unshield of &lt;d&gt; exceeds pool reserve for property &lt;p&gt;</code></li><li><code>MCPT: unshield of &lt;d&gt; would overflow &lt;addr&gt; for property &lt;p&gt;</code></li><li><code>MCPT: pool checkpoint failed before apply in tx &lt;txid&gt;</code></li><li><code>MCPT: private transfer refused by FFI (code &lt;n&gt;) in tx &lt;txid&gt;</code></li><li><code>MCPT: tally settlement failed, pool rolled back in tx &lt;txid&gt;</code></li></ul>
+<p>An explorer that wants the verdict today must either parse these log lines from a node it controls or decode the wire and verify the proof itself. This guide deliberately does not propose consensus changes.</p>
+<h2 id="8-read-only-pool-rpcs-from-880-on-current-main">8. Read-only pool RPCs (from #880, on current main)</h2>
+<p>Three read-only RPCs exist on current <code>main</code> to query the shielded pool. They are <strong>node-local JSON-RPC</strong> (run them against your own node, e.g. with <code>mastercoin-cli -signet …</code>), not a public endpoint. Field names below are copied from the <code>RPCHelpMan</code> definitions in <code>src/omnicore/rpc.cpp</code>.</p>
+<h3 id="omnigetprivatepoolinfo"><code>omni_getprivatepoolinfo</code></h3>
+<p>Argument: <code>propertyid</code> (optional number). Returns:</p>
+<div class="table-scroll"><table><thead><tr><th>Field</th><th>Meaning</th></tr></thead><tbody><tr><td><code>activated</code> (bool)</td><td>whether <code>FEATURE_PRIVATE_TRANSFER</code> is active at the current height</td></tr>
+<tr><td><code>block</code> (number)</td><td>current Omni consensus block height</td></tr>
+<tr><td><code>note_count</code> (number)</td><td>note commitments currently in the Merkle tree</td></tr>
+<tr><td><code>entry_cap</code> (number)</td><td>leaf count at which new Shield/Transfer entries stop (exit reserve)</td></tr>
+<tr><td><code>tree_capacity</code> (number)</td><td>total leaf capacity (<code>2^20</code>)</td></tr>
+<tr><td><code>remaining_entry_slots</code> (number)</td><td>remaining 2-leaf Shield/Transfer slots before exit-only mode</td></tr>
+<tr><td><code>exit_only_mode</code> (bool)</td><td>Shield/Transfer closed while Unshield exits stay open</td></tr>
+<tr><td><code>terminal_drain_mode</code> (bool)</td><td>tree full; Unshield drains without leaf insertion</td></tr>
+<tr><td><code>current_note_root</code> (hex)</td><td>current 32-byte Poseidon2 Merkle root hex (empty if tree empty)</td></tr>
+<tr><td><code>propertyid</code> (number, optional)</td><td>queried property id (when supplied)</td></tr>
+<tr><td><code>shielded_supply</code> (string, optional)</td><td>formatted shielded supply (when supplied)</td></tr>
+<tr><td><code>shielded_supply_raw</code> (number, optional)</td><td>raw base-unit shielded supply (when supplied)</td></tr></tbody></table></div>
+<h3 id="omnigetprivatepoolleaves"><code>omni_getprivatepoolleaves</code></h3>
+<p>Arguments: <code>startindex</code> (number, default <code>0</code>), <code>count</code> (number, default <code>1024</code>, range <strong>1..4096</strong>). Returns:</p>
+<div class="table-scroll"><table><thead><tr><th>Field</th><th>Meaning</th></tr></thead><tbody><tr><td><code>activated</code> (bool)</td><td>whether the feature is active at the current height</td></tr>
+<tr><td><code>block</code> (number)</td><td>current Omni consensus block height</td></tr>
+<tr><td><code>total_leaves</code> (number)</td><td>total leaves in the note Merkle tree</td></tr>
+<tr><td><code>start_index</code> (number)</td><td>requested starting leaf index</td></tr>
+<tr><td><code>returned</code> (number)</td><td>leaves returned in this page</td></tr>
+<tr><td><code>current_note_root</code> (hex)</td><td>current Merkle root hex (empty if tree empty)</td></tr>
+<tr><td><code>leaves</code> (array of hex)</td><td>ordered 64-char hex note commitments</td></tr></tbody></table></div>
+<h3 id="omniisprivatenullifierspent"><code>omni_isprivatenullifierspent</code></h3>
+<p>Argument: <code>nullifier</code> (64-character hex, 32 bytes). Returns:</p>
+<div class="table-scroll"><table><thead><tr><th>Field</th><th>Meaning</th></tr></thead><tbody><tr><td><code>activated</code> (bool)</td><td>whether the feature is active at the current height</td></tr>
+<tr><td><code>block</code> (number)</td><td>current Omni consensus block height</td></tr>
+<tr><td><code>nullifier</code> (hex)</td><td>normalized lowercase 64-char hex nullifier</td></tr>
+<tr><td><code>spent</code> (bool)</td><td>true if the nullifier is in the spent set</td></tr></tbody></table></div>
+<p>Availability note: the public verifier's #767 node predates these RPCs — a live call on <strong>30 Dec 2026</strong> returned <code>method not found</code>. Use a recent node build from <code>main</code> for these calls.</p>
+<h2 id="9-address-formats">9. Address formats</h2>
+<p>Mastercoin exposes <strong>one</strong> user-facing Bech32m shielded address family — <code>msc1</code> / <code>smsc1</code> / <code>tmsc1</code> / <code>rmsc1</code> — defined normatively in <code>UNIFIED-MSC1-ADDRESS-SPEC.md</code> (copied from its §3.1 table; checked against <code>ADDRESS-FORMATS.md</code>). The payload has a leading version byte: <code>v0</code> is <code>version(0x00) || pk_hash(32)</code> (33 bytes) and <code>v1</code> is <code>version(0x01) || pk_hash(32) || mcqr_scheme(1) || mcqr_pq_root(32)</code> (66 bytes). <code>msc1</code> <code>v1</code> adds the <code>#271</code> MCQR post-quantum recovery root to <code>v0</code>.</p>
+<div class="table-scroll"><table><thead><tr><th>Prefix</th><th>Network (HRP)</th><th><code>v0</code> length (33 B)</th><th><code>v1</code> length (66 B)</th><th>Status</th></tr></thead><tbody><tr><td><code>msc1...</code></td><td>Mainnet (<code>msc</code>)</td><td>63 chars</td><td>116 chars</td><td>live format; mainnet shielded use parked behind activation gate</td></tr>
+<tr><td><code>smsc1...</code></td><td>Signet (<code>smsc</code>)</td><td>64 chars</td><td>117 chars</td><td>live on public Signet</td></tr>
+<tr><td><code>tmsc1...</code></td><td>Testnet (<code>tmsc</code>)</td><td>64 chars</td><td>117 chars</td><td>same format; testnet shielded use not activated</td></tr>
+<tr><td><code>rmsc1...</code></td><td>Regtest (<code>rmsc</code>)</td><td>64 chars</td><td>117 chars</td><td>same format</td></tr></tbody></table></div>
+<p>Retired prefixes: <code>mscp1...</code> / <code>smscp1...</code> (and <code>tmscp1...</code> / <code>rmscp1...</code>) were the old pool-less Plonky3 prefixes; they are <strong>retired and rejected</strong> (see the <code>InvalidHrp</code> rejection vectors in <code>UNIFIED-MSC1-ADDRESS-SPEC.md</code> §6.2). The deferred off-chain pool prototype uses internal prefixes <strong><code>mscpool1...</code> / <code>smscpool1...</code></strong> (plus <code>tmscpool1...</code> / <code>rmscpool1...</code>), ~2,015–2,017 chars with 4-byte hash checksums — never confuse them with <code>msc1...</code> addresses.</p>
+<h3 id="canonical-vectors-from-unified-msc1-address-specmd-61-copied-exactly">Canonical vectors (from <code>UNIFIED-MSC1-ADDRESS-SPEC.md</code> §6.1, copied exactly)</h3>
+<p>Reference inputs: <code>pk_hash</code> = <code>0000000b00000016000000210000002c00000037000000420000004d00000058</code>, <code>mcqr_scheme</code> = <code>0x01</code>, <code>mcqr_pq_root</code> = <code>101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f</code>.</p>
+<div class="table-scroll"><table><thead><tr><th>Vector</th><th>Version</th><th>Len</th><th>Address</th></tr></thead><tbody><tr><td><code>V0_MAINNET</code></td><td><code>0x00</code></td><td>63</td><td><code>msc1qqqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9srhmfr6</code></td></tr>
+<tr><td><code>V0_SIGNET</code></td><td><code>0x00</code></td><td>64</td><td><code>smsc1qqqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9swf7tvu</code></td></tr>
+<tr><td><code>V0_TESTNET</code></td><td><code>0x00</code></td><td>64</td><td><code>tmsc1qqqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9sgclhu0</code></td></tr>
+<tr><td><code>V0_REGTEST</code></td><td><code>0x00</code></td><td>64</td><td><code>rmsc1qqqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9sjpr0e8</code></td></tr>
+<tr><td><code>V1_MAINNET</code></td><td><code>0x01</code></td><td>116</td><td><code>msc1qyqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9sqgszyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jctfw9ul680km</code></td></tr>
+<tr><td><code>V1_SIGNET</code></td><td><code>0x01</code></td><td>117</td><td><code>smsc1qyqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9sqgszyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jctfw9u0hpdln</code></td></tr>
+<tr><td><code>V1_TESTNET</code></td><td><code>0x01</code></td><td>117</td><td><code>tmsc1qyqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9sqgszyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jctfw9ue4ujr3</code></td></tr>
+<tr><td><code>V1_REGTEST</code></td><td><code>0x01</code></td><td>117</td><td><code>rmsc1qyqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9sqgszyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jctfw9uxyc8mq</code></td></tr></tbody></table></div>
+<p>(Lengths re-checked against these strings: mainnet is one character shorter because its HRP is 3 bytes, not 4.)</p>
+<h2 id="10-public-signet-verifier">10. Public Signet verifier</h2>
+<ul><li>Viewer: &lt;https://signet.mastercoin.org/&gt;</li><li>Read-only JSON API: &lt;https://signet-api.mastercoin.org/&gt; (endpoints include <code>/</code>, <code>/blocks/tip/height</code>, <code>/blocks/tip/hash</code>, <code>/tx/&lt;txid&gt;</code>, <code>/address/&lt;addr&gt;</code>, <code>/verify/&lt;txid&gt;</code>, <code>/summary</code>, <code>/health</code>)</li><li>Faucet: &lt;https://faucet.mastercoin.org/&gt;</li></ul>
+<p>The verifier is a <strong>convenience viewer, not a consensus source</strong>. Treat its display of a verdict as what its node decided, not as the network rule.</p>
+<p>Dated observations (<strong>30 Dec 2026</strong>): the verifier's Mastercoin node was at block <strong>336596</strong> while the Signet tip was <strong>337435</strong>, so it can miss newer Mastercoin transactions. <code>/address</code> returns <strong>HTTP 500 for <code>smsc1</code> strings</strong>. These are point-in-time observations, not guarantees about later behaviour.</p>
+<h2 id="11-live-examples">11. Live examples</h2>
+<p>Real confirmed Signet carriers (dated observation, <strong>30 Dec 2026</strong>):</p>
+<div class="table-scroll"><table><thead><tr><th>Kind</th><th>Tx</th><th>Block</th></tr></thead><tbody><tr><td>Shield</td><td><code>aac3787846d44b3000e371b4f4dd5490893eae98edaf72227e24f0db9db5d8d9</code></td><td>336583</td></tr>
+<tr><td>Private Transfer</td><td><code>bd16d3aa3e99ecbf8533e8dd16e48349bbb892502e040d758cd8a407bb2e1dd3</code></td><td>336585</td></tr>
+<tr><td>Unshield</td><td><code>4371e359309fb510c93acf448e145dc610d79f7c0ec0fec691852fe42faa7317</code></td><td>336587</td></tr>
+<tr><td>Funding Simple Send</td><td><code>ebcc24d0f59889d44ce9171031a8705db1d445ca687539d32d7832a52a8af06f</code></td><td>336580</td></tr></tbody></table></div>
+<p>Decoded public wire fields for these (from <code>wire.rs</code>): Shield has mode <code>1</code>, delta <code>10000000</code>, property <code>1</code>, network <code>2</code> (Signet); Private Transfer has mode <code>0</code>, delta <code>0</code>; Unshield has mode <code>2</code>, delta <code>6000000</code>. The funding Simple Send is an ordinary Class C transaction (§3); the other three are MCPT carriers (§4</p>
+<ul><li>§5).</li></ul>
+<h2 id="12-not-available-yet">12. Not available yet</h2>
+<p>Saying plainly what an explorer cannot do today:</p>
+<ul><li><strong>No public RPC endpoint for shielded data.</strong> The pool RPCs in §8 are node-local JSON-RPC; there is no hosted public endpoint to point a UI at.</li><li><strong>No RPC or index listing shielded transfers.</strong> The <code>omni_listblocktransactions</code> help says it &quot;Lists all Omni transactions in a block&quot; (<code>src/omnicore/rpc.cpp:2385</code>), but its loop only returns txids in the MPTX list (<code>pDbTransactionList-&gt;existsMPTX</code>, <code>src/omnicore/rpc.cpp:2441</code>), and shielded carriers are diverted before any <code>recordTX</code> into that list (§7), so they are never listed. An explorer must scan Taproot witnesses for the carrier shape in §4.</li><li><strong>No decoded nullifiers/commitments in the verifier API.</strong> The verifier's JSON API does not return the decoded §6 public fields (nullifiers, commitments, Merkle root) — an explorer must decode the wire itself (§5).</li><li><strong>No Signet lookup in the web wallet balance page.</strong> <code>wallet.mastercoin.org/lookup.html</code> is mainnet only.</li><li><strong>No sending from the web wallet.</strong> Shielded sends are done from the CLI (<code>mastercoin-private-sender</code>), not from the web wallet.</li></ul>
+          </div>
+<nav class="doc-pager" aria-label="Adjacent documents">
+      <a class="doc-pager-link" href="/docs/issuer-quickstart.html"><span class="doc-pager-label">← Previous</span><span class="doc-pager-title">Issuer Quickstart</span></a>
+      <a class="doc-pager-link doc-pager-next" href="/docs/signet-pq-try-it.html"><span class="doc-pager-label">Next →</span><span class="doc-pager-title">Try Post-Quantum Signet</span></a>
+    </nav>
+        </article>
+<aside class="doc-toc" aria-label="On this page"><p class="doc-toc-title">On this page</p><ul><li><a href="#1-networks-and-activation">1. Networks and activation</a></li>
+<li><a href="#2-running-your-own-signet-node">2. Running your own Signet node</a></li>
+<li><a href="#does-an-explorer-need-txindex" class="doc-toc-h3">Does an explorer need -txindex?</a></li>
+<li><a href="#3-transparent-mastercoin-omni-class-c-transactions">3. Transparent Mastercoin (Omni Class C) transactions</a></li>
+<li><a href="#class-c-recipient-reference-rule" class="doc-toc-h3">Class C recipient reference rule</a></li>
+<li><a href="#4-shielded-transfers-751-how-to-recognise-the-carrier">4. Shielded transfers (#751): how to recognise the carrier</a></li>
+<li><a href="#5-mcpt-wire-layout">5. MCPT wire layout</a></li>
+<li><a href="#what-boundaccount-means-per-mode" class="doc-toc-h3">What boundaccount means per mode</a></li>
+<li><a href="#6-public-vs-private">6. Public vs private</a></li>
+<li><a href="#7-how-an-explorer-learns-the-consensus-verdict-today">7. How an explorer learns the consensus verdict today</a></li>
+<li><a href="#8-read-only-pool-rpcs-from-880-on-current-main">8. Read-only pool RPCs (from #880, on current main)</a></li>
+<li><a href="#omnigetprivatepoolinfo" class="doc-toc-h3">omnigetprivatepoolinfo</a></li>
+<li><a href="#omnigetprivatepoolleaves" class="doc-toc-h3">omnigetprivatepoolleaves</a></li>
+<li><a href="#omniisprivatenullifierspent" class="doc-toc-h3">omniisprivatenullifierspent</a></li>
+<li><a href="#9-address-formats">9. Address formats</a></li>
+<li><a href="#canonical-vectors-from-unified-msc1-address-specmd-61-copied-exactly" class="doc-toc-h3">Canonical vectors (from UNIFIED-MSC1-ADDRESS-SPEC.md §6.1, copied exactly)</a></li>
+<li><a href="#10-public-signet-verifier">10. Public Signet verifier</a></li>
+<li><a href="#11-live-examples">11. Live examples</a></li>
+<li><a href="#12-not-available-yet">12. Not available yet</a></li></ul></aside>
+      </div>
+    </div>
+  </main>
+<footer>
+    <div class="container">
+      <div class="footer-grid">
+        <div>
+          <div class="brand footer-brand">
+            <span class="brand-mark"><img src="/logo.svg" alt="Mastercoin emblem" width="28" height="28" /></span>
+            <span>Mastercoin</span>
+          </div>
+          <p class="footer-copy">
+            Bitcoin's original token protocol (founded 2013, formerly Omni Layer). Maintained in the open with MIT-licensed C++ consensus and zero-dependency Rust tooling.
+          </p>
+          <div class="footer-social">
+            <a class="footer-social-link" href="https://github.com/mastercoin-MSC" target="_blank" rel="noopener" aria-label="Mastercoin on GitHub">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M12 .5a12 12 0 0 0-3.79 23.39c.6.11.82-.26.82-.58v-2.04c-3.34.73-4.04-1.61-4.04-1.61-.55-1.39-1.34-1.76-1.34-1.76-1.09-.75.08-.73.08-.73 1.2.09 1.84 1.24 1.84 1.24 1.07 1.84 2.81 1.31 3.5 1 .11-.78.42-1.31.76-1.61-2.66-.3-5.47-1.33-5.47-5.93 0-1.31.47-2.38 1.24-3.22-.13-.3-.54-1.52.12-3.18 0 0 1.01-.32 3.3 1.23a11.5 11.5 0 0 1 6 0c2.29-1.55 3.3-1.23 3.3-1.23.66 1.66.25 2.88.12 3.18.77.84 1.24 1.91 1.24 3.22 0 4.61-2.81 5.63-5.48 5.92.43.37.81 1.1.81 2.22v3.29c0 .32.22.7.82.58A12 12 0 0 0 12 .5z"/></svg>
+            </a>
+            <a class="footer-social-link" href="https://discord.gg/MDj3gHpMA9" target="_blank" rel="noopener" aria-label="Mastercoin Discord">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M20.32 4.37A19.8 19.8 0 0 0 15.43 2.85a.07.07 0 0 0-.08.04c-.21.38-.44.87-.61 1.25a18.3 18.3 0 0 0-5.49 0 12.6 12.6 0 0 0-.62-1.25.08.08 0 0 0-.08-.04A19.7 19.7 0 0 0 3.68 4.37a.07.07 0 0 0-.03.03C.53 9.05-.32 13.58.1 18.06a.08.08 0 0 0 .03.06 19.9 19.9 0 0 0 5.99 3.03.08.08 0 0 0 .08-.03c.46-.63.87-1.3 1.23-1.99a.08.08 0 0 0-.04-.11 13.1 13.1 0 0 1-1.87-.89.08.08 0 0 1-.01-.13c.13-.09.25-.19.37-.29a.07.07 0 0 1 .08-.01c3.93 1.79 8.18 1.79 12.06 0a.07.07 0 0 1 .08.01c.12.1.25.2.37.29a.08.08 0 0 1-.01.13c-.6.35-1.22.64-1.87.89a.08.08 0 0 0-.04.11c.36.7.77 1.36 1.22 1.99a.08.08 0 0 0 .08.03 19.8 19.8 0 0 0 6-3.03.08.08 0 0 0 .03-.06c.5-5.18-.84-9.68-3.55-13.66a.06.06 0 0 0-.03-.03zM8.02 15.33c-1.18 0-2.16-1.08-2.16-2.42 0-1.33.96-2.42 2.16-2.42 1.21 0 2.18 1.1 2.16 2.42 0 1.34-.96 2.42-2.16 2.42zm7.97 0c-1.18 0-2.16-1.08-2.16-2.42 0-1.33.96-2.42 2.16-2.42 1.21 0 2.18 1.1 2.16 2.42 0 1.34-.95 2.42-2.16 2.42z"/></svg>
+            </a>
+          </div>
+        </div>
+        <div class="footer-cols">
+          <div class="footer-col">
+            <h4>Site</h4>
+            <a href="/docs/">Docs &amp; Specs</a>
+            <a href="/updates/">Updates</a>
+            <a href="/download.html">Download</a>
+            <a href="/security.html">Security &amp; PGP</a>
+            <a href="/status.html">Live Status</a>
+          </div>
+          <div class="footer-col">
+            <h4>Build</h4>
+            <a href="/contribute.html">Contribute</a>
+            <a href="/integrate.html">Integrate</a>
+            <a href="/contributors.html">Hall of Contributors</a>
+            <a href="https://github.com/mastercoin-MSC/mastercoin-core" target="_blank" rel="noopener">GitHub</a>
+            <a href="https://github.com/mastercoin-MSC/mastercoin-core/releases" target="_blank" rel="noopener">Releases</a>
+          </div>
+          <div class="footer-col">
+            <h4>Live Apps</h4>
+            <a href="https://wallet.mastercoin.org/">Web Wallet</a>
+            <a href="https://signet.mastercoin.org/">Signet Verifier</a>
+            <a href="https://faucet.mastercoin.org/">Signet Faucet</a>
+            <a href="https://records-demo.mastercoin.org/">Records Demo</a>
+            <a href="/updates/feed.xml">Atom Feed</a>
+          </div>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span>© 2013–2027 Mastercoin Core contributors · MIT License · Zero analytics or trackers.</span>
+        <a href="#top">Back to top ↑</a>
+      </div>
+    </div>
+  </footer>
+  <script src="/updates/theme.js?v=20270102c"></script>
+  <script src="/ux.js?v=20270102c"></script>
+  <script src="/docs/docs.js?v=20270102c"></script>
+</body>
+</html>

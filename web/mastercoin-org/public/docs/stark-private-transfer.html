@@ -1,0 +1,365 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Plonky3 STARK Private Transfers — Mastercoin Docs</title>
+  <meta name="description" content="Zero-trusted-setup hash-only STARK shielded pool (MCPT) design and Signet verification format." />
+  <meta name="theme-color" content="#005b99" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="referrer" content="no-referrer" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'" />
+  <script src="/theme-init.js"></script>
+  <link rel="canonical" href="https://mastercoin.org/docs/stark-private-transfer.html" />
+  <meta property="og:type" content="article" />
+  <meta property="og:site_name" content="Mastercoin" />
+  <meta property="og:title" content="Plonky3 STARK Private Transfers — Mastercoin Docs" />
+  <meta property="og:description" content="Zero-trusted-setup hash-only STARK shielded pool (MCPT) design and Signet verification format." />
+  <meta property="og:url" content="https://mastercoin.org/docs/stark-private-transfer.html" />
+  <meta property="og:image" content="https://mastercoin.org/og/docs.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Plonky3 STARK Private Transfers — Mastercoin Docs" />
+  <meta name="twitter:description" content="Zero-trusted-setup hash-only STARK shielded pool (MCPT) design and Signet verification format." />
+  <meta name="twitter:image" content="https://mastercoin.org/og/docs.png" />
+  <link rel="apple-touch-icon" href="/logo-256.png" />
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="/styles.css?v=20270102c" />
+  <link rel="stylesheet" href="/docs/docs.css?v=20270102c" />
+</head>
+<body>
+<header class="nav-wrap">
+    <div class="container">
+      <nav class="nav" aria-label="Primary navigation">
+        <a class="brand" href="/">
+          <span class="brand-mark"><img src="/logo.svg" alt="Mastercoin emblem" width="32" height="32" /></span>
+          <span>Mastercoin</span>
+        </a>
+        <div class="nav-links">
+          <a href="/docs/" aria-current="page">Docs</a>
+          <a href="/updates/">Updates</a>
+          <a href="/download.html">Download</a>
+          <a href="/security.html">Security</a>
+          <a href="/contribute.html">Contribute</a>
+          <a href="https://signet.mastercoin.org/">Signet</a>
+        </div>
+        <div class="nav-actions">
+          <button type="button" class="icon-btn" id="btn-theme" aria-label="Switch color theme" title="Switch color theme">
+            <svg class="icon-sun" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4"></circle>
+              <path d="M12 2.5v2M12 19.5v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2.5 12h2M19.5 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+            </svg>
+            <svg class="icon-moon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true">
+              <path d="M15.2 3.2A8.8 8.8 0 1 0 20.8 15 7 7 0 0 1 15.2 3.2z"></path>
+            </svg>
+          </button>
+          <a class="btn btn-primary btn-wallet-nav" href="https://wallet.mastercoin.org/">Open Wallet</a>
+          <button type="button" class="icon-btn menu-toggle" id="btn-menu" aria-label="Toggle menu" aria-expanded="false" aria-controls="mobile-drawer">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+              <path d="M4 7h16M4 12h16M4 17h16"></path>
+            </svg>
+          </button>
+        </div>
+      </nav>
+    </div>
+    <div class="mobile-drawer" id="mobile-drawer">
+      <a href="/">Overview</a>
+      <a href="/docs/">Docs &amp; Specs</a>
+      <a href="/updates/">Updates</a>
+      <a href="/download.html">Download</a>
+      <a href="/security.html">Security &amp; PGP</a>
+      <a href="/integrate.html">Integrate</a>
+      <a href="/contribute.html">Contribute</a>
+      <a href="/contributors.html">Hall of Contributors</a>
+      <a href="/status.html">Live Status</a>
+      <span class="mobile-drawer-sep">Apps &amp; Live Networks</span>
+      <a href="https://wallet.mastercoin.org/">Web Wallet →</a>
+      <a href="https://faucet.mastercoin.org/">Signet Faucet →</a>
+      <a href="https://signet.mastercoin.org/">Signet Verifier →</a>
+      <a href="https://records-demo.mastercoin.org/">Record Vault Demo →</a>
+    </div>
+  </header>
+  <main id="top">
+    <div class="container">
+      <div class="doc-layout">
+        <article class="doc-article">
+          <nav class="doc-crumb" aria-label="Breadcrumb">
+            <a href="/">mastercoin.org</a><span>/</span><a href="/docs/">Docs</a><span>/</span><span>Privacy &amp; Post-Quantum</span>
+          </nav>
+          <div class="doc-meta-bar">
+            <span><strong>Privacy &amp; Post-Quantum</strong></span>
+            <span>~19 min read</span>
+            <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/STARK-PRIVATE-TRANSFER-SPEC.md" target="_blank" rel="noopener">Source on GitHub →</a>
+          </div>
+          <div class="doc-body">
+<h1 id="stark-private-transfer-specification-frozen-slice-a">STARK Private Transfer Specification (Frozen Slice A)</h1>
+<p>Status: FROZEN for Slice A. Source: Gemini Carbon spec <code>20261221-1126-mcb-gemini-plonky3-stark-private-transfer-spec</code>, committed here cleaned of local <code>file:///</code> links. Activation is parked at <code>NEVER_ACTIVATED_BLOCK</code>; nothing in this document changes v0.12.0.1 consensus behaviour on <code>main</code>.</p>
+<p>Slice A implementation notes (this branch):</p>
+<ul><li><code>mastercoin-ledger-core</code> stays zero-dependency (<code>std</code>-only). The <code>PrivateProofVerifier</code> hook of Section 3 is implemented there.</li><li><code>rust/crates/mastercoin-stark</code> is scaffolded <code>std</code>-only per the repository Rust-first rule (zero external <code>crates.io</code> dependencies, so offline/sandboxed builds keep working). It pins the Section 1-2 data model as executable code (canonical <code>StarkDigest</code>, 16-bit limbs, 69-element public inputs, carry-ripple conservation and dummy-input checks, FRI/Poseidon2 parameter constants) and records the exact <code>Plonky3 =0.8.0</code> pins of Section 2.3 for Slice B. The Slice A <code>Plonky3PrivateVerifier</code> is a fail-closed skeleton: every proof is refused until Slice B wires the real prover/verifier.</li><li>The 14 adversarial tests of Section 4 are implemented with their exact frozen names: state-level attacks in <code>rust/crates/mastercoin-ledger-core/tests/stark_private_attack_suite.rs</code> (mock verifier, same fake-via-trait pattern as the existing attack suite) and circuit-logic attacks in <code>rust/crates/mastercoin-stark</code>.</li></ul>
+<hr />
+<h2 id="1-minimal-note-commitment-model-100-hash-based">1. Minimal Note &amp; Commitment Model (100% Hash-Based)</h2>
+<h3 id="11-field-canonical-bijection-integer-decomposition">1.1 Field, Canonical Bijection &amp; Integer Decomposition</h3>
+<ul><li><strong>Base Prime Field:</strong> <code>BabyBear</code> ($\mathbb{F}_p$, $p = 2^{31} - 2^{27} + 1 = 2{,}013{,}265{,}921$ = <code>0x7800_0001</code>, two-adicity $27$).</li><li><strong>Canonical Digest Encoding (<code>StarkDigest = [u8; 32]</code> $\leftrightarrow$ <code>[BabyBear; 8]</code>):</strong></li><li>Every note commitment, public key hash, nullifier, and Merkle node is <code>[BabyBear; 8]</code>, serialized on the wire as <code>8</code> big-endian <code>u32</code> words (<code>[u8; 32]</code>, matching <code>commitment.rs</code> and <code>wal.rs</code> big-endian convention).</li><li><strong>Strict Canonicality Rule (Anti-Aliasing):</strong> Deserializing <code>[u8; 32] -&gt; [BabyBear; 8]</code> <strong>must reject (<code>Err(NonCanonicalFieldEncoding)</code>)</strong> any 4-byte word $\ge p$ (<code>0x7800_0001</code>). Implicit modular reduction <code>% p</code> on public digests is forbidden (otherwise <code>nf</code> and <code>nf + p</code> would look distinct in <code>BTreeSet&lt;[u8; 32]&gt;</code> while colliding inside the STARK circuit).</li><li><strong>16-Bit Limb Encoding (No Truncation / No Mod-$p$ Wrap):</strong></li><li><code>asset_id: u32</code> $\to$ 2 big-endian <code>u16</code> limbs <code>[asset_hi, asset_lo]</code>, each range-constrained $\in [0, 2^{16}-1]$.</li><li><code>amount: u64</code> $\to$ 4 big-endian <code>u16</code> limbs <code>[amt_3, amt_2, amt_1, amt_0]</code> ($\text{amount} = \sum_{k=0}^3 \text{amt}_{3-k} \cdot 2^{16(3-k)}$), each range-constrained $\in [0, 2^{16}-1]$ via 64 boolean bit witnesses ($b(b-1) = 0$).</li></ul>
+<h3 id="12-safe-sponge-domain-separation-mcl1-stark-v1-ledgernetwork-chainid">1.2 SAFE Sponge Domain Separation (<code>MCL1-STARK-v1</code>, <code>LedgerNetwork</code>, <code>chain_id</code>)</h3>
+<p>All in-circuit hashes use <strong><code>Poseidon2BabyBear&lt;24&gt;</code></strong> (<code>WIDTH = 24</code>, <code>RATE = 16</code>, <code>CAPACITY = 8</code>, S-box $x^7$, 8 external + 21 internal rounds). Every hash initializes the 8 capacity lanes <code>state[16..24]</code> with a fixed SAFE domain-separation header before absorbing rate elements into <code>state[0..16]</code>:</p>
+<div class="doc-code-wrap"><div class="doc-code-lang">text</div><pre><code>PROTO_0, PROTO_1 = u32_be(SHA256(&quot;MCL1-STARK-v1&quot;)[0..4]) &amp; 0x3fff_ffff,
+                   u32_be(SHA256(&quot;MCL1-STARK-v1&quot;)[4..8]) &amp; 0x3fff_ffff
+                   // Pinned constants: PROTO_0 = 0x383c_3c16, PROTO_1 = 0x1b84_bae6 (recomputed from SHA256(&quot;MCL1-STARK-v1&quot;) and pinned in the `mastercoin-stark` vector test; the draft values in the source memo did not match the recomputation) (recompute &amp; pin in vector test)
+
+state[16] = PROTO_0                        // &quot;MCL1-STARK-v1&quot; word 0
+state[17] = PROTO_1                        // &quot;MCL1-STARK-v1&quot; word 1
+state[18] = op_tag                         // 0x01=PK, 0x02=NOTE, 0x03=NULLIFIER, 0x04=MERKLE_NODE
+state[19] = network.tag_byte() as u32      // LedgerNetwork: 0x00 Mainnet, 0x01 Testnet, 0x02 Signet, 0x03 Regtest
+state[20] = (chain_id &gt;&gt; 16) &amp; 0xFFFF      // chain_id: 0x4D53_4300 Mainnet, 0x4D53_4301 Testnet,
+state[21] = chain_id &amp; 0xFFFF              //           0x4D53_4302 Signet,  0x4D53_4303 Regtest
+state[22] = absorb_meta                    // Fixed element count (or (16 &lt;&lt; 8) | tree_level for op_tag=0x04)
+state[23] = 1                              // SAFE fixed-arity lock bit</code></pre></div>
+<div class="table-scroll"><table><thead><tr><th>Primitive</th><th><code>op_tag</code></th><th><code>absorb_meta</code></th><th>Rate Input (<code>BabyBear</code> elements)</th><th>Permutations</th><th>Output</th></tr></thead><tbody><tr><td><strong>Recipient PK Hash</strong> (<code>pk_hash</code>)</td><td><code>0x01</code></td><td><code>8</code></td><td><code>sk[0..8]</code> (derived via `SHAKE256(&quot;MCL1-STARK-v1/sk&quot; \</td><td>\</td><td>net \</td></tr>
+<tr><td><strong>Note Commitment</strong> (<code>cm</code>)</td><td><code>0x02</code></td><td><code>22</code></td><td>Block 0 (<code>16</code>): <code>[asset_hi, asset_lo, amt_3, amt_2, amt_1, amt_0, pk_hash[0..8], salt[0..2]]</code>&lt;br&gt;Block 1 (<code>6</code>, added to <code>state[0..6]</code>): <code>salt[2..8]</code></td><td><code>2</code></td><td><code>state[0..8]</code></td></tr>
+<tr><td><strong>Nullifier</strong> (<code>nf</code>)</td><td><code>0x03</code></td><td><code>16</code></td><td>`sk[0..8] \</td><td>\</td><td>cm[0..8]`</td></tr>
+<tr><td><strong>Merkle Node</strong> (<code>H_lvl</code>)</td><td><code>0x04</code></td><td>`(16 &lt;&lt; 8) \</td><td>lvl`</td><td>`left[0..8] \</td><td>\</td></tr></tbody></table></div>
+<ul><li><strong>Merkle Tree Depth:</strong> <strong><code>DEPTH = 20</code></strong> ($2^{20} = 1{,}048{,}576$ notes per epoch tree line; incremental frontier requires only <code>20 × 32 B = 640 B</code> in <code>LedgerState</code>).</li><li><strong>Empty Leaf &amp; Subtrees:</strong> <code>EMPTY_LEAF = [0u8; 32]</code> (<code>[BabyBear::ZERO; 8]</code>), with <code>EMPTY_HASH[lvl + 1] = H_merkle(lvl, EMPTY_HASH[lvl], EMPTY_HASH[lvl])</code> precomputed per <code>(network, chain_id)</code>. <code>LedgerState</code> hard-rejects <code>[0u8; 32]</code> and any already-existing <code>cm</code> as an output commitment (<code>InvalidNoteCommitment</code> / <code>DuplicateNoteCommitment</code>), guaranteeing global <code>cm</code> uniqueness so <code>nf = H_nf(sk, cm)</code> never collides across distinct notes.</li></ul>
+<h3 id="13-peg-in-shield-peg-out-unshield-748-reserve-conservation">1.3 Peg-In (<code>Shield</code>), Peg-Out (<code>Unshield</code>) &amp; <code>#748</code> Reserve Conservation</h3>
+<p>Private notes sit <strong>inside</strong> the single <code>LedgerState</code> (<code>state.rs</code>) behind an explicit per-asset turnstile <code>shielded_pool_supply: BTreeMap&lt;AssetId, Amount&gt;</code>:</p>
+<ol><li><strong>Extended Conservation Invariant (<code>I4'</code>):</strong> $\forall$ asset: <code>total_balances(asset) + shielded_supply(asset) == reserve(asset)</code> (Checked <code>u64</code> arithmetic everywhere; when <code>shielded_supply(asset) == 0</code>, <code>I4'</code> reduces identically to <code>#748</code>'s <code>total_balances(asset) == reserve(asset)</code>.)</li><li><strong>Shield / Peg-In (<code>delta_mode = 1</code>, <code>+delta_amount</code> from <code>#748</code> account $\to$ private notes):</strong> - Holder signs canonical <code>&quot;MCL1&quot; || network(u8) || 0x04 (MESSAGE_TAG_SHIELD) || from(33) || asset(u32 BE) || delta_amount(u64 BE) || nonce(u64 BE) || cm_out_0(32) || cm_out_1(32)</code>. - Binding <code>cm_out_0 || cm_out_1</code> under tag <code>0x04</code> prevents cross-tag replay (<code>0x01..0x03</code>) and mempool commitment-replacement front-running. - <code>LedgerState</code> verifies signature, advances <code>next_nonce[from]</code>, verifies STARK proof (<code>0 + 0 + delta_amount == out_0 + out_1</code> using 2 dummy 0-value inputs), debits <code>balances[(from, asset)] -= delta_amount</code>, credits <code>shielded_pool_supply[asset] += delta_amount</code>, records <code>[nf_0, nf_1]</code>, and appends <code>[cm_out_0, cm_out_1]</code> to the Merkle frontier. <code>reserve[asset]</code> is unchanged.</li><li><strong>Private Transfer (<code>delta_mode = 0</code>, <code>delta_amount = 0</code>):</strong> - Pure STARK authorization (<code>in_0 + in_1 == out_0 + out_1</code>), <strong>zero <code>AccountId</code> / signature / nonce</strong>. <code>balances</code>, <code>shielded_pool_supply</code>, and <code>reserve</code> are unchanged; <code>[nf_0, nf_1]</code> are marked spent; <code>[cm_out_0, cm_out_1]</code> are appended.</li><li><strong>Unshield / Peg-Out (<code>delta_mode = 2</code>, <code>-delta_amount</code> from private notes $\to$ <code>#748</code> account):</strong> - STARK proof verifies <code>in_0 + in_1 == out_0 + out_1 + delta_amount</code> <strong>and binds raw <code>unshield_to: AccountId</code> (33 bytes) inside public inputs</strong> so relays cannot hijack the destination. - <strong>Turnstile Hard Cap:</strong> <code>shielded_pool_supply[asset].checked_sub(delta_amount)</code> refuses (<code>ShieldedTurnstileExceeded</code>) if the pool ever tries to release more than was shielded into that asset, isolating transparent holder balances even under a catastrophic circuit bug. Credits <code>balances[(unshield_to, asset)] += delta_amount</code>; <code>reserve[asset]</code> is unchanged.</li><li><strong>Reorg &amp; Force-Exit Semantics:</strong> - L1 deposits still enter <code>#748</code> only at <code>&gt;= MIN_L1_CONFIRMATIONS</code> (<code>6</code> blocks). - <code>#748</code>'s <code>UnwindEpoch</code> only un-closes the most recent L1 anchor when <code>transitions_in_current_epoch == 0</code> (<code>LEDGER-CORE-SPEC.md</code> §4/I9); it <strong>never</strong> rolls back transitions or erases <code>nullifiers</code>, eliminating reorg nullifier resurrection by construction. - Under withheld epoch DA (<code>PayloadStatus::WithheldEscalated</code>, <code>I8</code>), <code>Unshield</code> to a holder's <code>#463</code>/<code>#416</code> pre-committed account + unilateral <code>Exit</code> / <code>ImportL1Exit</code> is never gated.</li></ol>
+<hr />
+<h2 id="2-minimal-plonky3-air-circuit-2-in-2-out-unified-transfer">2. Minimal <code>Plonky3</code> AIR Circuit (<code>2-in / 2-out</code> Unified Transfer)</h2>
+<p>A single fixed-shape <strong><code>2-in / 2-out</code></strong> univariate AIR (<code>p3-uni-stark</code>) handles 1-in/2-out, 2-in/2-out, <code>Shield</code> (0-in/2-out), and <code>Unshield</code> (1-or-2-in/change+peg-out) via dummy 0-value inputs (<code>is_dummy_i</code> $\in \{0,1\}$).</p>
+<h3 id="21-exact-public-inputs-69-babybear-elements">2.1 Exact Public Inputs (<code>69</code> <code>BabyBear</code> Elements)</h3>
+<div class="table-scroll"><table><thead><tr><th>Slice</th><th>Elements</th><th>Field</th><th>Constraint / Purpose</th></tr></thead><tbody><tr><td><code>0..2</code></td><td><code>2</code></td><td><code>PROTO_MAGIC</code></td><td>Must equal <code>(PROTO_0, PROTO_1)</code> (<code>&quot;MCL1-STARK-v1&quot;</code>)</td></tr>
+<tr><td><code>2</code></td><td><code>1</code></td><td><code>network_tag</code></td><td><code>LedgerNetwork::tag_byte()</code> (<code>0..=3</code>)</td></tr>
+<tr><td><code>3..5</code></td><td><code>2</code></td><td><code>chain_id</code></td><td><code>u32</code> as 2 <code>u16</code> BE limbs</td></tr>
+<tr><td><code>5..7</code></td><td><code>2</code></td><td><code>asset_id</code></td><td><code>u32</code> as 2 <code>u16</code> BE limbs (enforced identical across all 4 notes)</td></tr>
+<tr><td><code>7</code></td><td><code>1</code></td><td><code>delta_mode</code></td><td><code>0</code> = PrivateTransfer, <code>1</code> = Shield (<code>+delta</code>), <code>2</code> = Unshield (<code>-delta</code>)</td></tr>
+<tr><td><code>8..12</code></td><td><code>4</code></td><td><code>delta_amount</code></td><td><code>u64</code> as 4 <code>u16</code> BE limbs (<code>== 0</code> iff <code>delta_mode == 0</code>)</td></tr>
+<tr><td><code>12..29</code></td><td><code>17</code></td><td><code>account_binding</code></td><td>Raw 33-byte <code>AccountId</code> (+1 zero pad byte) as 17 <code>u16</code> BE limbs (<code>from</code> if mode <code>1</code>, <code>unshield_to</code> if mode <code>2</code>, all <code>0</code> if mode <code>0</code>)</td></tr>
+<tr><td><code>29..37</code></td><td><code>8</code></td><td><code>merkle_root</code></td><td><code>[BabyBear; 8]</code> (must reside in <code>LedgerState::valid_merkle_roots</code>, window = <code>128</code>)</td></tr>
+<tr><td><code>37..45</code></td><td><code>8</code></td><td><code>nullifier_0</code></td><td><code>[BabyBear; 8]</code></td></tr>
+<tr><td><code>45..53</code></td><td><code>8</code></td><td><code>nullifier_1</code></td><td><code>[BabyBear; 8]</code> (<code>nf_0 != nf_1</code>)</td></tr>
+<tr><td><code>53..61</code></td><td><code>8</code></td><td><code>new_commitment_0</code></td><td><code>[BabyBear; 8]</code></td></tr>
+<tr><td><code>61..69</code></td><td><code>8</code></td><td><code>new_commitment_1</code></td><td><code>[BabyBear; 8]</code> (<code>cm_0 != cm_1</code>, both <code>!= [0; 8]</code>)</td></tr></tbody></table></div>
+<h3 id="22-private-witnesses-air-constraints">2.2 Private Witnesses &amp; AIR Constraints</h3>
+<ul><li><strong>Per Input ($i \in \{0, 1\}$):</strong> <code>is_dummy_i: bool</code>, <code>amount_i: u64</code> (64 boolean bits $\to$ 4 <code>u16</code> limbs), <code>sk_i: [BabyBear; 8]</code>, <code>salt_i: [BabyBear; 8]</code>, <code>path_bits_i: [bool; 20]</code>, <code>siblings_i: [[BabyBear; 8]; 20]</code>. 1. <code>is_dummy_i * (1 - is_dummy_i) == 0</code> and <code>is_dummy_i * amount_i_limb[k] == 0</code> ($\forall k \in 0..4$): a dummy input <strong>cannot</strong> contribute value. 2. <code>pk_hash_i = H_pk(sk_i)</code>; <code>cm_i = H_note(asset_id, amount_i, pk_hash_i, salt_i)</code>; <code>nf_i == public.nullifier_i</code> where <code>nf_i = H_nf(sk_i, cm_i)</code> (dummy inputs use fresh CSPRNG <code>(sk_i, salt_i)</code> so dummy nullifiers are indistinguishable from real spends). 3. 20-level Merkle fold from <code>cur_0 = cm_i</code> using <code>path_bits_i[lvl]</code> (<code>b * (1 - b) == 0</code>) to route <code>(left, right)</code> into <code>H_merkle(lvl, left, right)</code>. Boundary check: <code>(1 - is_dummy_i) * (cur_20[k] - public.merkle_root[k]) == 0</code> ($\forall k \in 0..8$), enabling genesis <code>Shield</code> on an empty tree while forcing real inputs to match <code>public.merkle_root</code>.</li><li><strong>Per Output ($j \in \{0, 1\}$):</strong> <code>out_amount_j: u64</code> (64 boolean bits $\to$ 4 <code>u16</code> limbs), <code>out_pk_hash_j: [BabyBear; 8]</code>, <code>out_salt_j: [BabyBear; 8]</code>. 4. <code>H_note(asset_id, out_amount_j, out_pk_hash_j, out_salt_j) == public.new_commitment_j</code>.</li><li><strong>Exact <code>u64</code> Carry-Ripple Balance Conservation (Zero Mod-$p$ Wrap):</strong> 5. Define <code>shield_limb[k] = is_mode_1 * delta_limb[k]</code> and <code>unshield_limb[k] = is_mode_2 * delta_limb[k]</code>. Across limbs $k = 0..3$ (LSB to MSB) with signed carries $c_0, c_1, c_2 \in \{-2, -1, 0, 1, 2\}$ ($c_k(c_k - 1)(c_k + 1)(c_k - 2)(c_k + 2) = 0$; negative carries are the field elements $p - 1$ and $p - 2$) and <strong>top carry $c_3 = 0$</strong>: <em>(Amended 22 Dec 2026 per Antony approval t794s2755, 9:15 AM ET 22 Dec 2026: carries were $\{0, 1, 2\}$ with $c_k(c_k - 1)(c_k - 2) = 0$, which refuses honest transfers that borrow across a limb, e.g. spending $65536$ as $65535 + 1$ needs $c_0 = -1$. The signed range $\{-2, -1, 0, 1, 2\}$ matches <code>balance.rs</code> <code>check_conservation_limbs</code> and is complete for honest transfers: with three addends per side, the telescoped carry is a difference of two values in $\{0, 1, 2\}$.)</em> $$\text{in}_{0,k} + \text{in}_{1,k} + \text{shield}_k + c_{k-1} == \text{out}_{0,k} + \text{out}_{1,k} + \text{unshield}_k + 65536 \cdot c_k$$ Since max limb sum $3 \times 65535 + 2 = 196{,}607 \ll p = 2{,}013{,}265{,}921$ (and, with signed carries, both sides stay within a few hundred thousand of zero in absolute value, still $\ll p$), equality in $\mathbb{F}_p$ holds <strong>if and only if</strong> exact integer conservation holds in $\mathbb{Z}$ with zero <code>u64</code> overflow.</li><li><strong>Trace Geometry &amp; Zero-Knowledge Masking:</strong></li><li><code>52</code> Poseidon2 rows (<code>2 × 24</code> input + <code>2 × 2</code> output) using <code>p3-poseidon2-air::Poseidon2Cols</code> (<code>SBOX_DEGREE = 7</code>, <code>SBOX_REGISTERS = 2</code> $\implies$ max constraint degree <strong>3</strong>) + <code>4</code> bit-decomposition / conservation rows = <code>56</code> active rows, padded to <code>64</code> active rows (<code>N_active = 64</code>), plus randomizer rows via <strong><code>HidingFriPcs</code> + dual <code>MerkleTreeHidingMmcs</code></strong> (<code>N_total = 128</code> or <code>256</code>, width $\approx 310$ columns, raw trace $\approx 155\text{--}310\text{ KB}$).</li><li><strong>Mandatory ZK Wiring Rule:</strong> Standard <code>TwoAdicFriPcs</code> is <em>not</em> zero-knowledge (opened LDE leaves leak trace evaluations). Both <code>ValMmcs</code> and <code>ChallengeMmcs</code> <strong>must</strong> use <code>MerkleTreeHidingMmcs</code> wrapped in <code>HidingFriPcs</code> seeded from OS CSPRNG.</li></ul>
+<h3 id="23-exact-crate-pins-security-parameters-benchmarks">2.3 Exact Crate Pins, Security Parameters &amp; Benchmarks</h3>
+<p>Keep <code>mastercoin-ledger-core</code> <strong>zero-dependency</strong>; isolate <code>Plonky3</code> inside new workspace member <code>rust/crates/mastercoin-stark/Cargo.toml</code>:</p>
+<div class="doc-code-wrap"><div class="doc-code-lang">toml</div><pre><code>[dependencies]
+mastercoin-ledger-core = { path = &quot;../mastercoin-ledger-core&quot; }
+mastercoin-wire = { path = &quot;../mastercoin-wire&quot; }
+
+# Exact &quot;=0.8.0&quot; pins (pure Rust, compiles on stable Linux/Windows/macOS in rust-crates.yml;
+# 0.9.0-rc deprecated p3-poseidon2-air, so lock minor series strictly to 0.8.0)
+p3-air = &quot;=0.8.0&quot;
+p3-baby-bear = &quot;=0.8.0&quot;
+p3-challenger = &quot;=0.8.0&quot;
+p3-commit = &quot;=0.8.0&quot;
+p3-dft = &quot;=0.8.0&quot;
+p3-field = &quot;=0.8.0&quot;
+p3-fri = &quot;=0.8.0&quot;
+p3-matrix = &quot;=0.8.0&quot;
+p3-merkle-tree = &quot;=0.8.0&quot;
+p3-poseidon2 = &quot;=0.8.0&quot;
+p3-poseidon2-air = &quot;=0.8.0&quot;
+p3-sha256 = &quot;=0.8.0&quot;
+p3-symmetric = &quot;=0.8.0&quot;
+p3-uni-stark = &quot;=0.8.0&quot;
+rand = { version = &quot;0.8&quot;, features = [&quot;std_rng&quot;, &quot;getrandom&quot;] }
+serde = { version = &quot;1.0&quot;, features = [&quot;derive&quot;] }
+bincode = &quot;1.3&quot;</code></pre></div>
+<p><em>(CI speed tip: add <code>[profile.test.package.&quot;p3-*&quot;] opt-level = 3</code> in <code>rust/Cargo.toml</code> so unoptimized <code>cargo test</code> in <code>rust-crates.yml</code> runs proofs at release speed.)</em></p>
+<ul><li><strong>Post-Quantum Security Parameters ($\ge 128$-bit PQ):</strong></li><li><strong>Challenge Extension Field:</strong> <code>BinomialExtensionField&lt;BabyBear, 5&gt;</code> (implemented upstream in <code>p3-baby-bear = &quot;=0.8.0&quot;</code>; $|EF| = p^5 \approx 2^{154.53} \implies \mathbf{140.5\text{ bits}}$ DEEP-ALI/batching algebraic soundness — avoids <code>Goldilocks</code> degree-2's ~118-bit ceiling and Rust <code>E0117</code> orphan-rule blocks).</li><li><strong>Outer FRI Commitments &amp; Challenger:</strong> <code>p3_sha256::Sha256</code> inside <code>MerkleTreeHidingMmcs</code> + <code>SerializingChallenger32</code> (<strong>256-bit <code>SHA-256</code>, 128.0-bit Grover PQ preimage security</strong>, so outer FRI soundness relies <strong>zero</strong> on algebraic hash assumptions).</li><li><strong>FRI Config (<code>FriParameters</code>):</strong> <code>log_blowup = 4</code> (blowup $16\times$, rate $\rho = 1/16$), <code>num_queries = 34</code> ($34 \times 4 = \mathbf{136\text{ bits}}$ pure query soundness before PoW), <code>query_proof_of_work_bits = 16</code> ($+16$ classical / $+8$ Grover quantum bits $\implies \mathbf{144\text{-bit}}$ PQ conjectured soundness), <code>max_log_arity = 3</code>.</li><li><strong>In-Circuit Sponge Security:</strong> <code>Poseidon2BabyBear&lt;24&gt;</code> capacity $= 8 \times 30.91 = 247.3$ bits; 8-limb digest $= 247.3$ bits ($\approx 2^{123.6}$ quantum oracle calls $\times 2^{13}$ permutation T-gates $\approx 2^{136.6}$ quantum gates, exceeding NIST PQ Category-1's $2^{128}$ gate floor).</li><li><strong>Expected Performance (M2/M3 MacBook or <code>vo-lenovo</code> AVX2, <code>--release</code>):</strong></li><li><strong>Proof Size:</strong> <strong>measured size reported by <code>valid_proof_verifies_and_fits_cap</code></strong> (the earlier ~52-74 KB estimate did not survive the 608-column trace at constraint degree 9) (enforced intake cap <code>MAX_STARK_PROOF_BYTES = 262_144</code> = 256 KiB; raised from <code>131_072</code> = 128 KiB per Antony approval t794s2755, 9:15 AM ET 22 Dec 2026, because the 608-column trace at constraint degree 9 serializes above 128 KiB — the measured proof size is reported by <code>valid_proof_verifies_and_fits_cap</code> in <code>mastercoin-stark/tests/stark_plonky3_attack_suite.rs</code>). FRI parameters are unchanged by the cap raise.</li><li><strong>Laptop Prove Time:</strong> <strong>~0.06 – 0.15 seconds (60 – 150 ms)</strong>.</li><li><strong>Verify Time:</strong> <strong>~1.8 – 4.0 ms</strong>.</li></ul>
+<h3 id="24-honest-comparison-plonky3-080-vs-winterfell-0131">2.4 Honest Comparison: <code>Plonky3</code> (<code>=0.8.0</code>) vs <code>Winterfell</code> (<code>0.13.1</code>)</h3>
+<div class="table-scroll"><table><thead><tr><th>Criterion</th><th><code>Plonky3</code> (<code>=0.8.0</code> pinned)</th><th><code>Winterfell</code> (<code>0.13.1</code>)</th><th>Winner</th></tr></thead><tbody><tr><td><strong>API Stability</strong></td><td>Fast-moving; <code>0.9.0-rc</code> already deprecated <code>p3-poseidon2-air</code> (must pin <code>=0.8.0</code>).</td><td>Very stable, cohesive <code>Air</code> + <code>Prover</code> + <code>verify()</code> API (MSRV <code>1.87</code>).</td><td><strong><code>Winterfell</code></strong></td></tr>
+<tr><td><strong>128-bit Extension over 64-bit Field</strong></td><td><code>Goldilocks</code> only ships $D=2$ (~118-bit); <code>BabyBear</code> ships $D=5$ (<code>154.5</code>-bit) upstream.</td><td><code>winter-math</code> <code>f64</code> (Goldilocks) ships <code>FieldExtension::Cubic</code> (<code>192</code>-bit) + 256-bit 4-felt digests natively.</td><td><strong><code>Winterfell</code></strong></td></tr>
+<tr><td><strong>Audited In-Circuit Hash AIR</strong></td><td><strong>Ships <code>p3-poseidon2-air = &quot;=0.8.0&quot;</code></strong> (Least-Authority-audited ecosystem).</td><td><strong>None in <code>winterfell</code></strong> — requires hand-writing ~350 lines of Poseidon2/RPO round constraints (high under-constraint risk) or pulling <code>miden-air</code> (requires Rust <code>1.93+</code>).</td><td><strong><code>Plonky3</code> (Decisive)</strong></td></tr>
+<tr><td><strong>True Zero-Knowledge (Witness Hiding)</strong></td><td><strong>Ships <code>HidingFriPcs</code> + <code>MerkleTreeHidingMmcs</code></strong> upstream.</td><td><strong>Deterministic / non-ZK by default</strong> in <code>0.13.1</code> — requires hand-rolling randomizer columns and proving custom hiding bounds.</td><td><strong><code>Plonky3</code> (Decisive)</strong></td></tr></tbody></table></div>
+<p><strong>Recommendation:</strong> <strong>Ship <code>Plonky3</code> pinned to <code>=0.8.0</code>.</strong> Hand-rolling Poseidon2 AIR constraints and custom ZK trace blinding in <code>Winterfell</code> introduces unacceptable soundness/privacy risk for a minimal launch, whereas <code>p3-poseidon2-air</code> + <code>HidingFriPcs</code> solves both upstream. Isolating <code>Plonky3</code> behind <code>PrivateProofVerifier</code> (§3) lets us swap the backend anytime without touching <code>mastercoin-ledger-core</code>.</p>
+<hr />
+<h2 id="3-clean-extension-hook-into-mastercoin-ledger-core-748">3. Clean Extension Hook into <code>mastercoin-ledger-core</code> (<code>#748</code>)</h2>
+<p>To keep <code>mastercoin-ledger-core</code> <strong>100% <code>std</code>-only</strong> and keep all 35+ Slice A/B tests and the 4 frozen <code>&quot;MCL1STATE1&quot;</code> SHA-256 vectors in <code>commitment.rs</code> passing untouched:</p>
+<h3 id="31-minimal-types-verifier-trait-typesrs">3.1 Minimal Types &amp; Verifier Trait (<code>types.rs</code>)</h3>
+<div class="doc-code-wrap"><div class="doc-code-lang">rust</div><pre><code>pub const MESSAGE_TAG_SHIELD: u8 = 0x04;
+pub const MAX_HISTORICAL_MERKLE_ROOTS: usize = 128;
+pub const MAX_STARK_PROOF_BYTES: usize = 262_144; // 256 KiB DoS ceiling (raised from 131_072 per Antony approval t794s2755, 9:15 AM ET 22 Dec 2026)
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PrivateDeltaMode {
+    Transfer = 0x00, // delta_amount == 0, account == None
+    Shield   = 0x01, // +delta_amount from account (requires SignedShield auth + nonce)
+    Unshield = 0x02, // -delta_amount to account (bound in STARK public inputs)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShieldAuth {
+    pub from: AccountId,
+    pub nonce: Nonce,
+    pub signature: Signature, // covers &quot;MCL1&quot; || net || 0x04 || from || asset || amount || nonce || cm_0 || cm_1
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrivateTransferStatement {
+    pub asset: AssetId,
+    pub mode: PrivateDeltaMode,
+    pub delta_amount: Amount,
+    pub bound_account: Option&lt;AccountId&gt;,
+    pub merkle_root: [u8; 32],
+    pub nullifiers: [[u8; 32]; 2],
+    pub new_commitments: [[u8; 32]; 2],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrivateTransfer {
+    pub statement: PrivateTransferStatement,
+    pub shield_auth: Option&lt;ShieldAuth&gt;,
+    pub stark_proof: Vec&lt;u8&gt;,              // verified live, NOT stored in state commitment or L1
+    pub encrypted_memos: Vec&lt;u8&gt;,          // &lt;= 512 B pure-hash SHAKE256+HMAC notes for DA layer
+}
+
+pub trait PrivateProofVerifier {
+    fn empty_merkle_root(&amp;self, network: LedgerNetwork) -&gt; [u8; 32];
+    fn hash_merkle_node(
+        &amp;self,
+        network: LedgerNetwork,
+        level: u8,
+        left: &amp;[u8; 32],
+        right: &amp;[u8; 32],
+    ) -&gt; Result&lt;[u8; 32], LedgerError&gt;;
+    fn verify_private_transfer(
+        &amp;self,
+        network: LedgerNetwork,
+        statement: &amp;PrivateTransferStatement,
+        stark_proof: &amp;[u8],
+    ) -&gt; Result&lt;(), LedgerError&gt;;
+}</code></pre></div>
+<h3 id="32-transition-walrecord-0x09-statecommitment-and-l1-anchor">3.2 <code>Transition</code>, <code>WalRecord</code> (<code>0x09</code>), <code>state_commitment</code>, and L1 Anchor</h3>
+<ul><li><strong>Backward-Compatible Boundary (<code>state.rs</code>):</strong> Keep <code>apply_transition(...)</code> intact (passing <code>&amp;RejectPrivateProofs</code>) and add <code>apply_transition_with_private(&amp;mut self, ..., private: &amp;dyn PrivateProofVerifier, wal: &amp;mut dyn WalSink)</code> handling <code>Transition::PrivateTransfer(PrivateTransfer)</code>.</li><li><strong>Single-Record Atomic WAL (<code>wal.rs</code>, Tag <code>0x09</code>):</strong></li><li>Allocate <code>TAG_PRIVATE_TRANSFER_APPLIED: u8 = 0x09</code> (<code>0x07</code> stays reserved-dead, <code>0x08</code> is <code>L1ExitImported</code>).</li><li>Stores compact fixed-width validated effect (<code>statement</code> fields + <code>shield_nonce</code> when <code>mode == Shield</code> + <code>new_merkle_root: [u8; 32]</code> + <code>proof_sha256: [u8; 32]</code>), never the 60 KB proof blob. Validate everything $\to$ compute <code>new_merkle_root</code> across the 20-entry frontier $\to$ single <code>append_wal</code> $\to$ infallible state mutation.</li><li><strong>State Commitment Versioning (<code>commitment.rs</code>):</strong></li><li>While <code>note_count == 0 &amp;&amp; nullifiers.is_empty()</code>, emit exact <code>&quot;MCL1STATE1&quot;</code> (preserving all 4 frozen Slice B vectors).</li><li>Once any private note lands (<code>note_count &gt; 0</code>, irreversible append-only), emit <code>&quot;MCL1STATE2&quot;</code>, appending <code>shielded_reserve_entries || note_count(u64 BE) || current_note_merkle_root(32) || SHA256(&quot;MCL1NF1&quot; || nf_count || sorted_nullifiers)</code> to the preimage.</li><li><strong>Epoch L1 Anchoring (<code>OP_RETURN</code>) vs DA Layer:</strong></li><li>Bitcoin L1 carries <strong>only</strong> one standard 79-byte <code>OP_RETURN</code> push (<code>81</code> B <code>scriptPubKey &lt;= 83</code> B Bitcoin Core relay default): <code>&quot;MCL1A&quot; (5B) || 0x01 (1B) || network (1B) || epoch (8B BE) || state_commitment (32B) || payload_commitment (32B)</code>.</li><li>The ~60 KB STARK proofs and <code>encrypted_memos</code> live strictly off-chain in the epoch DA bundle committed by <code>payload_commitment = SHA256(&quot;MCL1DA1&quot; || epoch || tx_merkle_root)</code>.</li></ul>
+<hr />
+<h2 id="4-adversarial-attack-matrix-slice-a-contract-14-red-team-tests">4. Adversarial Attack Matrix (Slice A Contract — 14 Red-Team Tests)</h2>
+<p>Following <code>#748</code> Slice A rules, every test pairs a valid liveness assertion with a concrete adversarial mutation and asserts exact <code>LedgerError</code> + zero state/WAL mutation (<code>I4</code>):</p>
+<div class="table-scroll"><table><thead><tr><th>#</th><th>Frozen Slice A Test Name</th><th>Concrete Attack Vector</th><th>Expected Refusal &amp; Invariant</th></tr></thead><tbody><tr><td>1</td><td><code>attack_double_spend_nullifier_same_tx_and_cross_epoch_refused</code></td><td>Spend note <code>cm</code>, anchor epoch, then replay <code>nf_0</code> in a new proof OR set <code>nf_0 == nf_1</code> inside one 2-in tx.</td><td><code>Err(NullifierAlreadySpent)</code> / <code>Err(DuplicateNullifierInTx)</code></td></tr>
+<tr><td>2</td><td><code>attack_noncanonical_field_limb_nullifier_aliasing_refused</code></td><td>Add <code>p</code> (<code>0x7800_0001</code>) to one 4-byte limb of <code>nf_0</code> so <code>[u8; 32]</code> is fresh in <code>BTreeSet</code> while congruent mod $p$.</td><td><code>Err(NonCanonicalFieldEncoding)</code> before STARK verify</td></tr>
+<tr><td>3</td><td><code>attack_conservation_u64_and_mod_p_wrap_mint_refused</code></td><td>Witness <code>out_0 = in_0 + p</code> (mod-$p$ wrap), <code>out_0 + out_1 = 2^64 + in_0</code> (<code>u64</code> wrap), or <code>Unshield</code> exceeding <code>shielded_pool_supply[asset]</code>.</td><td><code>Err(InvalidStarkProof)</code> / <code>Err(AmountOverflow)</code> / <code>Err(ShieldedTurnstileExceeded)</code></td></tr>
+<tr><td>4</td><td><code>attack_cross_asset_note_mix_refused</code></td><td>Spend input note committed to <code>asset_id = 2</code> while declaring public <code>statement.asset = 1</code>.</td><td><code>Err(InvalidStarkProof)</code> (<code>cm_in</code> mismatch)</td></tr>
+<tr><td>5</td><td><code>attack_forged_or_evicted_merkle_root_refused</code></td><td>Prove valid note membership against an attacker-built Merkle root never produced by <code>LedgerState</code> (or evicted past <code>128</code>-root window).</td><td><code>Err(UnknownMerkleRoot)</code></td></tr>
+<tr><td>6</td><td><code>attack_malformed_truncated_mutated_and_oversized_fri_proof_refused</code></td><td>Flip 1 bit in FRI query opening, OOD evaluation, or PoW nonce; truncate bytes; or send <code>262_145</code>-byte proof blob (<code>MAX_STARK_PROOF_BYTES + 1</code>; was <code>131_073</code> before the 256 KiB cap raise per Antony approval t794s2755, 9:15 AM ET 22 Dec 2026).</td><td><code>Err(InvalidStarkProof)</code> / <code>Err(ProofTooLarge)</code></td></tr>
+<tr><td>7</td><td><code>attack_cross_network_and_chain_id_proof_replay_refused</code></td><td>Replay a valid Signet (<code>0x02</code>, <code>0x4D53_4302</code>) <code>PrivateTransfer</code> or <code>Unshield</code> proof on Mainnet (<code>0x00</code>) or Testnet (<code>0x01</code>).</td><td><code>Err(InvalidStarkProof)</code> / <code>Err(UnknownMerkleRoot)</code></td></tr>
+<tr><td>8</td><td><code>attack_reorg_unwind_and_wal_replay_never_resurrect_nullifier</code></td><td>Spend <code>nf_0</code>, anchor epoch $E$, apply <code>UnwindEpoch { epoch: E }</code>, replay WAL from bytes, and re-submit <code>nf_0</code>.</td><td><code>Err(NullifierAlreadySpent)</code> (<code>I9</code>: unwind never rolls back transitions)</td></tr>
+<tr><td>9</td><td><code>attack_unshield_recipient_substitution_malleability_refused</code></td><td>Intercept valid <code>Unshield</code> proof for David's <code>AccountId</code> and replace <code>bound_account</code> with attacker's <code>AccountId</code>.</td><td><code>Err(InvalidStarkProof)</code> (17-limb <code>account_binding</code> public input fails)</td></tr>
+<tr><td>10</td><td><code>attack_shield_pegin_commitment_frontrun_refused</code></td><td>Reuse Antony's <code>ShieldAuth</code> signature (<code>tag 0x04</code>) with attacker's <code>(cm_out_0, cm_out_1)</code> and attacker's STARK proof, or replay a <code>Transfer</code> (<code>0x01</code>) sig as <code>Shield</code>.</td><td><code>Err(BadSignature)</code></td></tr>
+<tr><td>11</td><td><code>attack_duplicate_or_zero_output_commitment_fund_lock_refused</code></td><td>Submit <code>[0u8; 32]</code> (<code>EMPTY_LEAF</code>), <code>cm_out_0 == cm_out_1</code>, or a <code>cm_out</code> already committed in a prior tx (which would collide nullifiers and lock reserve).</td><td><code>Err(InvalidNoteCommitment)</code> / <code>Err(DuplicateNoteCommitment)</code></td></tr>
+<tr><td>12</td><td><code>attack_dummy_input_nonzero_amount_inflation_refused</code></td><td>Set witness <code>is_dummy_0 = 1</code> (skipping Merkle root check) with witness <code>amount_0 = 500</code> on an empty tree.</td><td><code>Err(InvalidStarkProof)</code> (<code>is_dummy * amount == 0</code> violated)</td></tr>
+<tr><td>13</td><td><code>attack_zk_blinding_randomization_and_witness_nonleakage</code></td><td>Prove identical witness twice; assert proof bytes differ (<code>HidingFriPcs</code> active) and raw 32-byte <code>sk</code> / <code>salt</code> / <code>amount</code> patterns never appear in <code>stark_proof</code>.</td><td>Passes statistical/structural hiding check</td></tr>
+<tr><td>14</td><td><code>attack_withheld_da_unshield_and_l1_force_exit_race_safe</code></td><td>Under <code>PayloadStatus::WithheldEscalated</code>, execute <code>Unshield</code> to pre-committed account + racing <code>Exit</code> vs <code>ImportL1Exit</code> in both orders.</td><td><code>Unshield</code> succeeds (<code>I8</code>); second exit leg refused (<code>I5</code>)</td></tr></tbody></table></div>
+<hr />
+<h2 id="5-ux-spec-for-the-antony-david-demo-zero-friction-cli">5. UX Spec for the Antony &lt;-&gt; David Demo (Zero-Friction CLI)</h2>
+<p>To preserve <strong>100% hash-only Tier-3 security</strong> with <strong>zero ECDH and zero lattices</strong>, note openings travel either inside a one-time pure-hash invoice AEAD (<code>SHAKE256</code> stream + <code>HMAC-SHA256</code> tag over a 256-bit one-time key <code>otk</code> embedded in David's invoice string <code>mscpinv1...</code>) or as a self-contained portable note packet (<code>.pctx</code>) for static <code>mscp1...</code> addresses. Secret files enforce <code>0600</code>/user-only ACLs, reject secrets on CLI <code>argv</code> (reading passphrases via env/TTY), zeroize on <code>Drop</code>, and bind one distinct network HRP per <code>LedgerNetwork</code> (<code>mscp1</code> mainnet, <code>tmscp1</code> testnet, <code>smscp1</code> signet, <code>rmscp1</code> regtest; an address minted for any other network — including another test network — must refuse to decode, because <code>H_pk</code> domain-separates on <code>network_tag</code>/<code>chain_id</code> so a foreign <code>pk_hash</code> has no spendable key on the presented network).</p>
+<h3 id="51-minimal-command-surface-mastercoin-cli-mastercoin-send-private-alias">5.1 Minimal Command Surface (<code>mastercoin</code> CLI + <code>mastercoin send --private</code> Alias)</h3>
+<ol><li><strong><code>mastercoin pq-shielded-keygen --network &lt;signet|mainnet&gt; --wallet &lt;path&gt;</code></strong> - Generates 32-byte OS CSPRNG master seed, derives <code>sk</code> + static <code>pk_hash</code>, writes encrypted wallet (<code>0600</code>), prints static Bech32m address (<code>tmscp1...</code> / <code>mscp1...</code>).</li><li><strong><code>mastercoin pq-shielded-receive --network &lt;signet|mainnet&gt; --wallet &lt;path&gt; [--amount &lt;dec&gt;] [--asset &lt;id&gt;]</code></strong> - Prints both David's static reusable address (<code>mscp1...</code>) and a <strong>one-time PQ invoice</strong> (<code>mscpinv1...</code>, embedding <code>network || pk_hash(32B) || otk(32B)</code> + Bech32m checksum) so Antony's encrypted memo auto-decrypts on David's wallet with zero extra file transfer.</li><li><strong><code>mastercoin pq-shielded-send</code> (aliased as <code>mastercoin send --private</code>)</strong> - Flags: <code>--network &lt;signet|mainnet&gt; --wallet &lt;path&gt; --to &lt;mscp1...|mscpinv1...&gt; --asset &lt;id&gt; --amount &lt;dec&gt; [--shield-from &lt;acct_keyfile&gt;] [--unshield-to &lt;acct_pubkey_hex&gt;] [--out &lt;packet.pctx&gt;]</code> - Selects 1–2 unspent notes (or auto-shields from <code>#748</code> account when <code>--shield-from</code> is passed), builds recipient + self-change notes, proves the <code>Plonky3</code> STARK in ~0.1 s, applies/submits <code>Transition::PrivateTransfer</code>, encrypts memo with <code>SHAKE256+HMAC-SHA256</code>, and writes <code>&lt;packet.pctx&gt;</code> receipt.</li><li><strong><code>mastercoin pq-shielded-verify --network &lt;signet|mainnet&gt; --packet &lt;packet.pctx&gt; [--wallet &lt;path&gt;]</code></strong> - Verifies canonical field limbs, <code>Plonky3</code> FRI STARK proof (~2.5 ms), and ledger Merkle/nullifier inclusion; when <code>--wallet</code> is provided, decrypts/verifies <code>(asset_id, amount, salt)</code> against <code>cm_out</code>, checks <code>!nullifier_spent</code>, and imports the spendable note into the recipient's local wallet.</li></ol>
+<h3 id="52-end-to-end-antony-david-demo-walkthrough-mainnet-signet">5.2 End-to-End Antony &lt;-&gt; David Demo Walkthrough (Mainnet / Signet)</h3>
+<div class="doc-code-wrap"><div class="doc-code-lang">sh</div><pre><code># 1. David generates his quantum-safe wallet &amp; creates a receive invoice for 10 MSC (asset 1)
+mastercoin pq-shielded-keygen  --network mainnet --wallet ~/.mastercoin/david-pq.wallet
+mastercoin pq-shielded-receive --network mainnet --wallet ~/.mastercoin/david-pq.wallet --asset 1 --amount 10.00000000
+# -&gt; Static PQ Address:  mscp1q9x7... (safe to publish anywhere)
+# -&gt; One-Time PQ Invoice: mscpinv1q8f4... (David sends this string to Antony)
+
+# 2. Antony sends 10 MSC privately to David (proves Plonky3 STARK locally in ~90 ms; alias: `mastercoin send --private`)
+mastercoin pq-shielded-send --network mainnet --wallet ~/.mastercoin/antony-pq.wallet \
+  --to mscpinv1q8f4... --asset 1 --amount 10.00000000 --out ./antony-to-david.pctx
+# -&gt; Proved 2-in/2-out Plonky3 STARK (61.4 KiB, 88 ms, 144-bit PQ FRI, SHA-256 outer PCS)
+# -&gt; Submitted epoch 42 tx; exported receipt ./antony-to-david.pctx
+
+# 3. David verifies the STARK proof (~2.4 ms), confirms 10 MSC credited, and sends 4 MSC privately back to Antony
+mastercoin pq-shielded-verify --network mainnet --packet ./antony-to-david.pctx --wallet ~/.mastercoin/david-pq.wallet
+# -&gt; STARK VALID (2.4 ms) | Merkle Root anchored | Note credited: +10.00000000 MSC (unspent)
+
+mastercoin send --private --network mainnet --wallet ~/.mastercoin/david-pq.wallet \
+  --to &lt;antony_mscpinv1...&gt; --asset 1 --amount 4.00000000 --out ./david-to-antony.pctx</code></pre></div>
+<hr />
+<h2 id="6-seance-handoff-record">6. Seance Handoff Record</h2>
+<ul><li><strong>Done (with evidence):</strong></li><li>Audited actual <code>#748</code> <code>mastercoin-ledger-core</code> source (<code>LEDGER-CORE-SPEC.md</code>, <code>types.rs</code>, <code>state.rs</code>, <code>commitment.rs</code>, <code>wal.rs</code>, <code>error.rs</code>), <code>#741</code> (<code>mastercoin-pqsb.rs</code>), <code>HASH-ONLY-CRYPTO-RESILIENCE.md</code>, and CI (<code>rust-crates.yml</code>).</li><li>Produced complete 5-part implementable specification: SAFE domain-separated <code>Poseidon2BabyBear&lt;24&gt;</code> note/nullifier/Merkle model (<code>DEPTH = 20</code>), unified 2-in/2-out <code>Plonky3</code> <code>=0.8.0</code> AIR with <code>HidingFriPcs</code> + <code>SHA-256</code> outer FRI (<code>144</code>-bit PQ conjectured soundness), zero-dependency <code>PrivateProofVerifier</code> + <code>WalRecord</code> <code>0x09</code> + <code>&quot;MCL1STATE2&quot;</code> hook preserving all 35+ <code>#748</code> Slice B tests, 14-test Slice A attack matrix, and 4-command pure-hash CLI UX.</li><li><strong>In-flight (real state):</strong></li><li><code>#741</code> (<code>#65</code> PQSB-SegWit) and <code>#748</code> (<code>mastercoin-ledger-core</code>) CI/QA finishing in Muse Fast Lane (<code>20261221-1008-mcb-fix-748-747-741-ci</code>). No repo branches modified by this spec run.</li><li><strong>Blocked (unblocker):</strong></li><li><code>None</code> for this specification deliverable; code execution of Step 3 waits strictly behind landing <code>#741</code> and <code>#748</code> on <code>main</code> per Antony's 3-step chain.</li><li><strong>Exact next step:</strong></li><li>Once <code>#748</code> lands on <code>main</code>, Muse dispatches <strong>STARK Private Transfer Slice A</strong> (<code>muse-wonder-full-1.0</code> / <code>high</code>): commit <code>doc/mastercoin/design/STARK-PRIVATE-TRANSFER-SPEC.md</code>, the <code>PrivateProofVerifier</code> hook + <code>mastercoin-stark</code> skeleton returning <code>NotImplemented</code>, and the 14 red-team attack tests failing on their security assertions before Slice B implements the <code>Plonky3</code> <code>=0.8.0</code> prover/verifier and CLI.</li><li><strong>Do-not-redo:</strong></li><li>Do not stack on quarantined <code>SR-3..6</code> pool PRs (<code>#700/#706/#707/#708/#710/#736/#740</code>).</li><li>Do not attempt <code>BinomialExtensionField&lt;Goldilocks, 5&gt;</code> in downstream crates (blocked by Rust <code>E0117</code> orphan rule in <code>p3-goldilocks = 0.8.0</code>, while <code>&lt;Goldilocks, 2&gt;</code> caps below 128-bit soundness); use <code>BabyBear</code> + <code>BinomialExtensionField&lt;BabyBear, 5&gt;</code> (<code>154.5</code>-bit) implemented upstream in <code>p3-baby-bear = &quot;=0.8.0&quot;</code>.</li><li><strong>Traps hit:</strong></li><li><strong>Plonky3 <code>0.9.0-rc</code> churn:</strong> <code>0.9.0-rc</code> deprecates <code>p3-poseidon2-air</code>; pin all <code>p3-*</code> crates strictly to <code>&quot;=0.8.0&quot;</code>.</li><li><strong>Non-ZK default in <code>TwoAdicFriPcs</code> &amp; <code>Winterfell</code>:</strong> Using <code>TwoAdicFriPcs</code> without <code>HidingFriPcs</code> + dual <code>MerkleTreeHidingMmcs</code> leaks private witness trace evaluations on FRI queries.</li><li><strong>Mod-$p$ limb aliasing &amp; wrap:</strong> Because $p &lt; 2^{32}$ (<code>0x7800_0001</code>), public <code>[u8; 32]</code> digests must reject limbs $\ge p$ before verification, and <code>u64</code> conservation must use 4-limb base-$2^{16}$ carry-ripple addition with top carry $c_3 = 0$.</li></ul>
+<p>Model used: gemini-4-carbon (effort high), via Antigravity CLI (agy --print) on vo-lenovo.</p>
+          </div>
+<nav class="doc-pager" aria-label="Adjacent documents">
+      <a class="doc-pager-link" href="/docs/privacy-foundation.html"><span class="doc-pager-label">← Previous</span><span class="doc-pager-title">Privacy Foundation</span></a>
+      <a class="doc-pager-link doc-pager-next" href="/docs/qsb-adoption.html"><span class="doc-pager-label">Next →</span><span class="doc-pager-title">Quantum-Safe Bitcoin (QSB) Adoption</span></a>
+    </nav>
+        </article>
+<aside class="doc-toc" aria-label="On this page"><p class="doc-toc-title">On this page</p><ul><li><a href="#1-minimal-note-commitment-model-100-hash-based">1. Minimal Note &amp; Commitment Model (100% Hash-Based)</a></li>
+<li><a href="#11-field-canonical-bijection-integer-decomposition" class="doc-toc-h3">1.1 Field, Canonical Bijection &amp; Integer Decomposition</a></li>
+<li><a href="#12-safe-sponge-domain-separation-mcl1-stark-v1-ledgernetwork-chainid" class="doc-toc-h3">1.2 SAFE Sponge Domain Separation (MCL1-STARK-v1, LedgerNetwork, chainid)</a></li>
+<li><a href="#13-peg-in-shield-peg-out-unshield-748-reserve-conservation" class="doc-toc-h3">1.3 Peg-In (Shield), Peg-Out (Unshield) &amp; #748 Reserve Conservation</a></li>
+<li><a href="#2-minimal-plonky3-air-circuit-2-in-2-out-unified-transfer">2. Minimal Plonky3 AIR Circuit (2-in / 2-out Unified Transfer)</a></li>
+<li><a href="#21-exact-public-inputs-69-babybear-elements" class="doc-toc-h3">2.1 Exact Public Inputs (69 BabyBear Elements)</a></li>
+<li><a href="#22-private-witnesses-air-constraints" class="doc-toc-h3">2.2 Private Witnesses &amp; AIR Constraints</a></li>
+<li><a href="#23-exact-crate-pins-security-parameters-benchmarks" class="doc-toc-h3">2.3 Exact Crate Pins, Security Parameters &amp; Benchmarks</a></li>
+<li><a href="#24-honest-comparison-plonky3-080-vs-winterfell-0131" class="doc-toc-h3">2.4 Honest Comparison: Plonky3 (=0.8.0) vs Winterfell (0.13.1)</a></li>
+<li><a href="#3-clean-extension-hook-into-mastercoin-ledger-core-748">3. Clean Extension Hook into mastercoin-ledger-core (#748)</a></li>
+<li><a href="#31-minimal-types-verifier-trait-typesrs" class="doc-toc-h3">3.1 Minimal Types &amp; Verifier Trait (types.rs)</a></li>
+<li><a href="#32-transition-walrecord-0x09-statecommitment-and-l1-anchor" class="doc-toc-h3">3.2 Transition, WalRecord (0x09), statecommitment, and L1 Anchor</a></li>
+<li><a href="#4-adversarial-attack-matrix-slice-a-contract-14-red-team-tests">4. Adversarial Attack Matrix (Slice A Contract — 14 Red-Team Tests)</a></li>
+<li><a href="#5-ux-spec-for-the-antony-david-demo-zero-friction-cli">5. UX Spec for the Antony &lt;-&gt; David Demo (Zero-Friction CLI)</a></li>
+<li><a href="#51-minimal-command-surface-mastercoin-cli-mastercoin-send-private-alias" class="doc-toc-h3">5.1 Minimal Command Surface (mastercoin CLI + mastercoin send --private Alias)</a></li>
+<li><a href="#52-end-to-end-antony-david-demo-walkthrough-mainnet-signet" class="doc-toc-h3">5.2 End-to-End Antony &lt;-&gt; David Demo Walkthrough (Mainnet / Signet)</a></li>
+<li><a href="#6-seance-handoff-record">6. Seance Handoff Record</a></li></ul></aside>
+      </div>
+    </div>
+  </main>
+<footer>
+    <div class="container">
+      <div class="footer-grid">
+        <div>
+          <div class="brand footer-brand">
+            <span class="brand-mark"><img src="/logo.svg" alt="Mastercoin emblem" width="28" height="28" /></span>
+            <span>Mastercoin</span>
+          </div>
+          <p class="footer-copy">
+            Bitcoin's original token protocol (founded 2013, formerly Omni Layer). Maintained in the open with MIT-licensed C++ consensus and zero-dependency Rust tooling.
+          </p>
+          <div class="footer-social">
+            <a class="footer-social-link" href="https://github.com/mastercoin-MSC" target="_blank" rel="noopener" aria-label="Mastercoin on GitHub">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M12 .5a12 12 0 0 0-3.79 23.39c.6.11.82-.26.82-.58v-2.04c-3.34.73-4.04-1.61-4.04-1.61-.55-1.39-1.34-1.76-1.34-1.76-1.09-.75.08-.73.08-.73 1.2.09 1.84 1.24 1.84 1.24 1.07 1.84 2.81 1.31 3.5 1 .11-.78.42-1.31.76-1.61-2.66-.3-5.47-1.33-5.47-5.93 0-1.31.47-2.38 1.24-3.22-.13-.3-.54-1.52.12-3.18 0 0 1.01-.32 3.3 1.23a11.5 11.5 0 0 1 6 0c2.29-1.55 3.3-1.23 3.3-1.23.66 1.66.25 2.88.12 3.18.77.84 1.24 1.91 1.24 3.22 0 4.61-2.81 5.63-5.48 5.92.43.37.81 1.1.81 2.22v3.29c0 .32.22.7.82.58A12 12 0 0 0 12 .5z"/></svg>
+            </a>
+            <a class="footer-social-link" href="https://discord.gg/MDj3gHpMA9" target="_blank" rel="noopener" aria-label="Mastercoin Discord">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M20.32 4.37A19.8 19.8 0 0 0 15.43 2.85a.07.07 0 0 0-.08.04c-.21.38-.44.87-.61 1.25a18.3 18.3 0 0 0-5.49 0 12.6 12.6 0 0 0-.62-1.25.08.08 0 0 0-.08-.04A19.7 19.7 0 0 0 3.68 4.37a.07.07 0 0 0-.03.03C.53 9.05-.32 13.58.1 18.06a.08.08 0 0 0 .03.06 19.9 19.9 0 0 0 5.99 3.03.08.08 0 0 0 .08-.03c.46-.63.87-1.3 1.23-1.99a.08.08 0 0 0-.04-.11 13.1 13.1 0 0 1-1.87-.89.08.08 0 0 1-.01-.13c.13-.09.25-.19.37-.29a.07.07 0 0 1 .08-.01c3.93 1.79 8.18 1.79 12.06 0a.07.07 0 0 1 .08.01c.12.1.25.2.37.29a.08.08 0 0 1-.01.13c-.6.35-1.22.64-1.87.89a.08.08 0 0 0-.04.11c.36.7.77 1.36 1.22 1.99a.08.08 0 0 0 .08.03 19.8 19.8 0 0 0 6-3.03.08.08 0 0 0 .03-.06c.5-5.18-.84-9.68-3.55-13.66a.06.06 0 0 0-.03-.03zM8.02 15.33c-1.18 0-2.16-1.08-2.16-2.42 0-1.33.96-2.42 2.16-2.42 1.21 0 2.18 1.1 2.16 2.42 0 1.34-.96 2.42-2.16 2.42zm7.97 0c-1.18 0-2.16-1.08-2.16-2.42 0-1.33.96-2.42 2.16-2.42 1.21 0 2.18 1.1 2.16 2.42 0 1.34-.95 2.42-2.16 2.42z"/></svg>
+            </a>
+          </div>
+        </div>
+        <div class="footer-cols">
+          <div class="footer-col">
+            <h4>Site</h4>
+            <a href="/docs/">Docs &amp; Specs</a>
+            <a href="/updates/">Updates</a>
+            <a href="/download.html">Download</a>
+            <a href="/security.html">Security &amp; PGP</a>
+            <a href="/status.html">Live Status</a>
+          </div>
+          <div class="footer-col">
+            <h4>Build</h4>
+            <a href="/contribute.html">Contribute</a>
+            <a href="/integrate.html">Integrate</a>
+            <a href="/contributors.html">Hall of Contributors</a>
+            <a href="https://github.com/mastercoin-MSC/mastercoin-core" target="_blank" rel="noopener">GitHub</a>
+            <a href="https://github.com/mastercoin-MSC/mastercoin-core/releases" target="_blank" rel="noopener">Releases</a>
+          </div>
+          <div class="footer-col">
+            <h4>Live Apps</h4>
+            <a href="https://wallet.mastercoin.org/">Web Wallet</a>
+            <a href="https://signet.mastercoin.org/">Signet Verifier</a>
+            <a href="https://faucet.mastercoin.org/">Signet Faucet</a>
+            <a href="https://records-demo.mastercoin.org/">Records Demo</a>
+            <a href="/updates/feed.xml">Atom Feed</a>
+          </div>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span>© 2013–2027 Mastercoin Core contributors · MIT License · Zero analytics or trackers.</span>
+        <a href="#top">Back to top ↑</a>
+      </div>
+    </div>
+  </footer>
+  <script src="/updates/theme.js?v=20270102c"></script>
+  <script src="/ux.js?v=20270102c"></script>
+  <script src="/docs/docs.js?v=20270102c"></script>
+</body>
+</html>

@@ -458,5 +458,127 @@ class TestSignetVerifierAllTypesDecode(unittest.TestCase):
         self.assertEqual(parsed["delta"], "0.10000000")
 
 
+class TestFaucetAndFaviconHtml(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.v = _load_verifier()
+
+    def test_faucet_html_available_state(self) -> None:
+        from unittest import mock
+
+        with mock.patch.object(
+            self.v,
+            "faucet_status",
+            return_value={"available": True, "wallet_balance_sats": 48_210_000},
+        ):
+            doc = self.v.faucet_html()
+
+        self.assertIn('action="/claim"', doc)
+        self.assertIn('href="https://mastercoin.org/"', doc)
+        self.assertIn('href="https://wallet.mastercoin.org/"', doc)
+        self.assertIn('href="https://signet.mastercoin.org/"', doc)
+        self.assertIn('href="https://records-demo.mastercoin.org/"', doc)
+        self.assertIn("/favicon.svg", doc)
+        self.assertIn('id="btn-theme"', doc)
+        self.assertIn('id="btn-menu"', doc)
+        self.assertIn("tb1", doc)
+        self.assertIn("48,210,000 sats", doc)
+        self.assertIn(f"{self.v.DRIP_SATS:,} sats", doc)
+        self.assertIn(f"{self.v.DAILY_CAP_SATS:,} sats", doc)
+
+    def test_faucet_html_paused_state(self) -> None:
+        from unittest import mock
+
+        with mock.patch.object(
+            self.v,
+            "faucet_status",
+            return_value={"available": False, "wallet_balance_sats": 0},
+        ):
+            doc = self.v.faucet_html()
+
+        self.assertNotIn('action="/claim"', doc)
+        self.assertIn("Faucet temporarily paused", doc)
+        self.assertIn("https://signetfaucet.com/", doc)
+        self.assertIn("https://alt.signetfaucet.com/", doc)
+
+    def test_faucet_html_success_result(self) -> None:
+        from unittest import mock
+
+        txid = "a" * 64
+        with mock.patch.object(
+            self.v,
+            "faucet_status",
+            return_value={"available": True, "wallet_balance_sats": 48_000_000},
+        ):
+            doc = self.v.faucet_html(
+                result={
+                    "ok": True,
+                    "amount_sats": 100_000,
+                    "address": "tb1qexampleaddress0000000000000000000000000",
+                    "txid": txid,
+                    "explorer": f"https://signet.mastercoin.org/?q={txid}",
+                }
+            )
+
+        self.assertIn("Sent 100,000 Signet sats", doc)
+        self.assertIn(txid, doc)
+        self.assertIn(f"https://signet.mastercoin.org/?q={txid}", doc)
+        self.assertIn(f"https://mempool.space/signet/tx/{txid}", doc)
+
+    def test_faucet_html_error_and_xss_escaping(self) -> None:
+        from unittest import mock
+
+        txid = '"><script>alert(1)</script>'
+        with mock.patch.object(
+            self.v,
+            "faucet_status",
+            return_value={"available": True, "wallet_balance_sats": 10_000_000},
+        ):
+            doc_err = self.v.faucet_html(
+                result={
+                    "ok": False,
+                    "address": '<script>alert("x")</script>',
+                    "error": "<img onerror=1>",
+                }
+            )
+            doc_ok = self.v.faucet_html(
+                result={
+                    "ok": True,
+                    "amount_sats": 10_000,
+                    "address": '<script>alert("x")</script>',
+                    "txid": txid,
+                    "explorer": "https://signet.mastercoin.org/",
+                }
+            )
+
+        self.assertIn("Request refused:", doc_err)
+        self.assertIn("&lt;img onerror=1&gt;", doc_err)
+        self.assertNotIn("<img onerror", doc_err)
+        self.assertNotIn("<script>alert", doc_err)
+        self.assertIn("&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;", doc_ok)
+        self.assertNotIn("<script>alert", doc_ok)
+
+    def test_faucet_html_prefill_address_and_escaping(self) -> None:
+        from unittest import mock
+
+        with mock.patch.object(
+            self.v,
+            "faucet_status",
+            return_value={"available": True, "wallet_balance_sats": 10_000_000},
+        ):
+            doc = self.v.faucet_html(prefill_address="tb1qprefilltest0000000000000000000000000")
+            doc_xss = self.v.faucet_html(prefill_address='"><script>alert(1)</script>')
+
+        self.assertIn('value="tb1qprefilltest0000000000000000000000000"', doc)
+        self.assertIn('og:image" content="https://mastercoin.org/og/faucet.png"', doc)
+        self.assertNotIn("<script>alert", doc_xss)
+        self.assertIn("&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;", doc_xss)
+
+    def test_favicon_and_ui_html_hygiene(self) -> None:
+        self.assertTrue(self.v.FAVICON_SVG.lstrip().startswith("<svg"))
+        self.assertIn("/favicon.svg", self.v.UI_HTML)
+        self.assertNotIn("style=", self.v.UI_HTML)
+
+
 if __name__ == "__main__":
     unittest.main()

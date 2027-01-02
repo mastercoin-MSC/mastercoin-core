@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Page Not Found — Mastercoin</title>
+  <meta name="description" content="That page could not be found on mastercoin.org. Jump to docs, updates, downloads, security, or live Signet apps." />
+  <meta name="theme-color" content="#005b99" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="referrer" content="no-referrer" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'" />
+  <script src="/theme-init.js"></script>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="/styles.css?v=20270102c" />
+</head>
+<body>
+  <header class="nav-wrap">
+    <div class="container">
+      <nav class="nav" aria-label="Primary navigation">
+        <a class="brand" href="/">
+          <span class="brand-mark"><img src="/logo.svg" alt="Mastercoin emblem" width="32" height="32" /></span>
+          <span>Mastercoin</span>
+        </a>
+        <div class="nav-links">
+          <a href="/docs/">Docs</a>
+          <a href="/updates/">Updates</a>
+          <a href="/download.html">Download</a>
+          <a href="/security.html">Security</a>
+          <a href="/contribute.html">Contribute</a>
+          <a href="https://signet.mastercoin.org/">Signet</a>
+        </div>
+        <div class="nav-actions">
+          <button type="button" class="icon-btn" id="btn-theme" aria-label="Switch color theme" title="Switch color theme">
+            <svg class="icon-sun" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4"></circle>
+              <path d="M12 2.5v2M12 19.5v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2.5 12h2M19.5 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+            </svg>
+            <svg class="icon-moon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true">
+              <path d="M15.2 3.2A8.8 8.8 0 1 0 20.8 15 7 7 0 0 1 15.2 3.2z"></path>
+            </svg>
+          </button>
+          <a class="btn btn-primary btn-wallet-nav" href="https://wallet.mastercoin.org/">Open Wallet</a>
+          <button type="button" class="icon-btn menu-toggle" id="btn-menu" aria-label="Toggle menu" aria-expanded="false" aria-controls="mobile-drawer">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+              <path d="M4 7h16M4 12h16M4 17h16"></path>
+            </svg>
+          </button>
+        </div>
+      </nav>
+    </div>
+    <div class="mobile-drawer" id="mobile-drawer">
+      <a href="/">Overview</a>
+      <a href="/docs/">Docs &amp; Specs</a>
+      <a href="/updates/">Updates</a>
+      <a href="/download.html">Download</a>
+      <a href="/security.html">Security &amp; PGP</a>
+      <a href="/integrate.html">Integrate</a>
+      <a href="/contribute.html">Contribute</a>
+      <a href="/contributors.html">Hall of Contributors</a>
+      <a href="/status.html">Live Status</a>
+      <span class="mobile-drawer-sep">Apps &amp; Live Networks</span>
+      <a href="https://wallet.mastercoin.org/">Web Wallet →</a>
+      <a href="https://faucet.mastercoin.org/">Signet Faucet →</a>
+      <a href="https://signet.mastercoin.org/">Signet Verifier →</a>
+      <a href="https://records-demo.mastercoin.org/">Record Vault Demo →</a>
+    </div>
+  </header>
+
+  <main id="top">
+    <div class="container">
+      <section class="error-hero">
+        <p class="error-code">HTTP 404 · Not Found</p>
+        <h1>That path isn't on mastercoin.org.</h1>
+        <p>The link may have moved or been mistyped. Jump straight to one of the main destinations or live Signet apps below.</p>
+        <div class="dl-actions">
+          <a class="btn btn-primary" href="/">Back to Home</a>
+          <a class="btn btn-ghost" href="/docs/">Browse Docs</a>
+        </div>
+        <div class="recovery-grid">
+          <a class="recovery-link" href="/docs/"><strong>Docs &amp; Specs</strong><span>19 rendered protocol specs</span></a>
+          <a class="recovery-link" href="/updates/"><strong>Updates</strong><span>Signed engineering dispatches</span></a>
+          <a class="recovery-link" href="/download.html"><strong>Download</strong><span>Mastercoin Core v24.1.0rc1</span></a>
+          <a class="recovery-link" href="/security.html"><strong>Security &amp; PGP</strong><span>Keys &amp; verification commands</span></a>
+          <a class="recovery-link" href="/status.html"><strong>Live Status</strong><span>Public Signet telemetry</span></a>
+          <a class="recovery-link" href="https://wallet.mastercoin.org/"><strong>Web Wallet</strong><span>Signet &amp; PQ browser PWA</span></a>
+          <a class="recovery-link" href="https://signet.mastercoin.org/"><strong>Signet Verifier</strong><span>Inspect live proofs</span></a>
+          <a class="recovery-link" href="https://faucet.mastercoin.org/"><strong>Signet Faucet</strong><span>Free Signet test sats</span></a>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <footer>
+    <div class="container">
+      <div class="footer-bottom">
+        <span>© 2013–2027 Mastercoin Core contributors · MIT License · Zero analytics or trackers.</span>
+        <a href="/">mastercoin.org</a>
+      </div>
+    </div>
+  </footer>
+  <script src="/updates/theme.js?v=20270102c"></script>
+  <script src="/ux.js?v=20270102c"></script>
+</body>
+</html>

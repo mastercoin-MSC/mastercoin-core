@@ -4,38 +4,82 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://giscus.app; style-src 'self'; img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src https://www.youtube-nocookie.com https://giscus.app">
-<script src="/updates/theme.js"></script>
+<script src="/updates/theme.js?v=20270102c"></script>
 <meta name="color-scheme" content="light dark">
-<meta name="theme-color" content="#002D69">
+<meta name="theme-color" content="#005b99">
 <meta name="referrer" content="no-referrer">
 <meta name="description" content="Why Mastercoin came back, what has shipped, what we are working on now, and what we hope to do in 2027.">
 <title>001: Mastercoin enters 2027 — Mastercoin</title>
-<link rel="canonical" href="https://mastercoin.org/updates/001-entering-2027.html">
 <link rel="alternate" type="application/atom+xml" title="Mastercoin Updates" href="/updates/feed.xml">
-<link rel="stylesheet" href="/styles.css?v=20261230g">
-<link rel="stylesheet" href="/updates/updates.css?v=20261231a">
+<link rel="stylesheet" href="/styles.css?v=20270102c">
+<link rel="stylesheet" href="/updates/updates.css?v=20270102c">
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="canonical" href="https://mastercoin.org/updates/001-entering-2027.html" />
+  <meta property="og:type" content="article" />
+  <meta property="og:site_name" content="Mastercoin" />
+  <meta property="og:title" content="Entering 2027 — Mastercoin Updates #001" />
+  <meta property="og:description" content="Mastercoin enters 2027 with Omni v0.12.0.1 parity, Rust tooling, Signet QSB/STARK proofs, and open community review." />
+  <meta property="og:url" content="https://mastercoin.org/updates/001-entering-2027.html" />
+  <meta property="og:image" content="https://mastercoin.org/og/updates.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Entering 2027 — Mastercoin Updates #001" />
+  <meta name="twitter:description" content="Mastercoin enters 2027 with Omni v0.12.0.1 parity, Rust tooling, Signet QSB/STARK proofs, and open community review." />
+  <meta name="twitter:image" content="https://mastercoin.org/og/updates.png" />
 </head>
 <body>
 <header class="nav-wrap">
-<div class="container">
-<nav class="nav" aria-label="Primary navigation">
-<a class="brand" href="/"><span class="brand-mark"><img src="/logo.svg" alt="Mastercoin emblem" width="34" height="34"></span><span>Mastercoin</span></a>
-<div class="nav-links updates-nav">
-<a href="/">Overview</a>
-<a href="/updates/">Updates</a>
-<a href="/contribute.html">Contribute</a>
-<a href="/contributors.html">Contributors</a>
-<a href="https://github.com/mastercoin-MSC/mastercoin-core">GitHub</a>
-</div>
-<div class="nav-actions">
-<button type="button" class="icon-btn" id="btn-theme" aria-label="Switch color theme" title="Switch color theme">
-<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2.5v2M12 19.5v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2.5 12h2M19.5 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path></svg>
-</button>
-</div>
-</nav>
-</div>
-</header>
+    <div class="container">
+      <nav class="nav" aria-label="Primary navigation">
+        <a class="brand" href="/">
+          <span class="brand-mark"><img src="/logo.svg" alt="Mastercoin emblem" width="32" height="32" /></span>
+          <span>Mastercoin</span>
+        </a>
+        <div class="nav-links">
+          <a href="/docs/">Docs</a>
+          <a href="/updates/" aria-current="page">Updates</a>
+          <a href="/download.html">Download</a>
+          <a href="/security.html">Security</a>
+          <a href="/contribute.html">Contribute</a>
+          <a href="https://signet.mastercoin.org/">Signet</a>
+        </div>
+        <div class="nav-actions">
+          <button type="button" class="icon-btn" id="btn-theme" aria-label="Switch color theme" title="Switch color theme">
+            <svg class="icon-sun" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4"></circle>
+              <path d="M12 2.5v2M12 19.5v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2.5 12h2M19.5 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+            </svg>
+            <svg class="icon-moon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true">
+              <path d="M15.2 3.2A8.8 8.8 0 1 0 20.8 15 7 7 0 0 1 15.2 3.2z"></path>
+            </svg>
+          </button>
+          <a class="btn btn-primary btn-wallet-nav" href="https://wallet.mastercoin.org/">Open Wallet</a>
+          <button type="button" class="icon-btn menu-toggle" id="btn-menu" aria-label="Toggle menu" aria-expanded="false" aria-controls="mobile-drawer">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+              <path d="M4 7h16M4 12h16M4 17h16"></path>
+            </svg>
+          </button>
+        </div>
+      </nav>
+    </div>
+    <div class="mobile-drawer" id="mobile-drawer">
+      <a href="/">Overview</a>
+      <a href="/docs/">Docs &amp; Specs</a>
+      <a href="/updates/">Updates</a>
+      <a href="/download.html">Download</a>
+      <a href="/security.html">Security &amp; PGP</a>
+      <a href="/integrate.html">Integrate</a>
+      <a href="/contribute.html">Contribute</a>
+      <a href="/contributors.html">Hall of Contributors</a>
+      <a href="/status.html">Live Status</a>
+      <span class="mobile-drawer-sep">Apps &amp; Live Networks</span>
+      <a href="https://wallet.mastercoin.org/">Web Wallet →</a>
+      <a href="https://faucet.mastercoin.org/">Signet Faucet →</a>
+      <a href="https://signet.mastercoin.org/">Signet Verifier →</a>
+      <a href="https://records-demo.mastercoin.org/">Record Vault Demo →</a>
+    </div>
+  </header>
 <main class="container">
 <div class="updates-wrap">
 <article class="updates">
@@ -101,11 +145,29 @@
 <p>If you want to help, there is room for you in this: start with the <a href="/contribute.html">contributing page</a> or the <a href="https://github.com/mastercoin-MSC/mastercoin-core/labels/good%20first%20issue">good first issues</a>.</p>
 <p>And whether you have been here since 2013 or you arrived today — thank you. This protocol is still here because people kept showing up for it. We intend to give you more to show up for. Happy New Year.</p>
 </section>
-<p class="page-actions"><a href="/updates/">← All updates</a></p>
+<nav class="issue-pager" aria-label="Issue navigation">
+<a class="issue-pager-card" href="/updates/">
+<span class="issue-pager-dir">← All updates</span>
+<strong>Updates archive</strong>
+<span class="issue-pager-meta">First published issue</span>
+</a>
+<a class="issue-pager-card issue-pager-next" href="/updates/002-phases-0-2-complete.html">
+<span class="issue-pager-dir">Next issue →</span>
+<strong>002: Phases 0–2 Complete</strong>
+<span class="issue-pager-meta">1 January 2027</span>
+</a>
+</nav>
 </article>
 <section class="comments" aria-labelledby="comments-h">
-<h2 id="comments-h">Comments</h2>
-<p>Comments are hosted in <a href="https://github.com/orgs/mastercoin-MSC/discussions/categories/updates-comments">GitHub Discussions</a> — sign in with GitHub to join in. The same thread appears here and there.</p>
+<div class="comments-head">
+<div>
+<p class="comments-kicker">GitHub Discussions</p>
+<h2 id="comments-h">Discussion</h2>
+</div>
+<a class="comments-ext" href="https://github.com/orgs/mastercoin-MSC/discussions/categories/updates-comments">Open on GitHub ↗</a>
+</div>
+<p class="comments-note">Comments are hosted in <a href="https://github.com/orgs/mastercoin-MSC/discussions/categories/updates-comments">GitHub Discussions</a> — sign in with GitHub to join in. The same thread appears here and there.</p>
+<div class="comments-box">
 <script src="https://giscus.app/client.js"
         data-repo="mastercoin-MSC/mastercoin-core"
         data-repo-id="R_kgDOVd752Q"
@@ -115,20 +177,22 @@
         data-strict="0"
         data-reactions-enabled="1"
         data-emit-metadata="0"
-        data-input-position="bottom"
+        data-input-position="top"
         data-theme="preferred_color_scheme"
         data-lang="en"
         crossorigin="anonymous"
         async>
 </script>
+</div>
 </section>
 </div>
 </main>
 <footer>
 <div class="container updates-footer">
 <p>Open-source MIT software. Maintained fork of Omni Core on Bitcoin.</p>
-<nav aria-label="Footer"><a href="/">Home</a><a href="/updates/">Updates</a><a href="/contribute.html">Contribute</a><a href="/updates/feed.xml">Atom feed</a><a href="/contributors.html">Hall of Contributors</a></nav>
+<nav aria-label="Footer"><a href="/">Home</a><a href="/updates/">Updates</a><a href="/contribute.html">Contribute</a><a href="/contributors.html">Hall of Contributors</a><a href="https://wallet.mastercoin.org/">Wallet</a><a href="https://signet.mastercoin.org/">Signet</a><a href="https://faucet.mastercoin.org/">Faucet</a><a href="/updates/feed.xml">Atom feed</a></nav>
 </div>
 </footer>
+  <script src="/ux.js?v=20270102c"></script>
 </body>
 </html>

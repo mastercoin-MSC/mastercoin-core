@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Fee Model &amp; Dust Physics — Mastercoin Docs</title>
+  <meta name="description" content="Bitcoin miner fees, dust lockups, Send-To-Owners fee behavior, and Phase 3 reduction design." />
+  <meta name="theme-color" content="#005b99" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="referrer" content="no-referrer" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'" />
+  <script src="/theme-init.js"></script>
+  <link rel="canonical" href="https://mastercoin.org/docs/fees.html" />
+  <meta property="og:type" content="article" />
+  <meta property="og:site_name" content="Mastercoin" />
+  <meta property="og:title" content="Fee Model &amp; Dust Physics — Mastercoin Docs" />
+  <meta property="og:description" content="Bitcoin miner fees, dust lockups, Send-To-Owners fee behavior, and Phase 3 reduction design." />
+  <meta property="og:url" content="https://mastercoin.org/docs/fees.html" />
+  <meta property="og:image" content="https://mastercoin.org/og/docs.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Fee Model &amp; Dust Physics — Mastercoin Docs" />
+  <meta name="twitter:description" content="Bitcoin miner fees, dust lockups, Send-To-Owners fee behavior, and Phase 3 reduction design." />
+  <meta name="twitter:image" content="https://mastercoin.org/og/docs.png" />
+  <link rel="apple-touch-icon" href="/logo-256.png" />
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="/styles.css?v=20270102c" />
+  <link rel="stylesheet" href="/docs/docs.css?v=20270102c" />
+</head>
+<body>
+<header class="nav-wrap">
+    <div class="container">
+      <nav class="nav" aria-label="Primary navigation">
+        <a class="brand" href="/">
+          <span class="brand-mark"><img src="/logo.svg" alt="Mastercoin emblem" width="32" height="32" /></span>
+          <span>Mastercoin</span>
+        </a>
+        <div class="nav-links">
+          <a href="/docs/" aria-current="page">Docs</a>
+          <a href="/updates/">Updates</a>
+          <a href="/download.html">Download</a>
+          <a href="/security.html">Security</a>
+          <a href="/contribute.html">Contribute</a>
+          <a href="https://signet.mastercoin.org/">Signet</a>
+        </div>
+        <div class="nav-actions">
+          <button type="button" class="icon-btn" id="btn-theme" aria-label="Switch color theme" title="Switch color theme">
+            <svg class="icon-sun" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4"></circle>
+              <path d="M12 2.5v2M12 19.5v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2.5 12h2M19.5 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+            </svg>
+            <svg class="icon-moon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true">
+              <path d="M15.2 3.2A8.8 8.8 0 1 0 20.8 15 7 7 0 0 1 15.2 3.2z"></path>
+            </svg>
+          </button>
+          <a class="btn btn-primary btn-wallet-nav" href="https://wallet.mastercoin.org/">Open Wallet</a>
+          <button type="button" class="icon-btn menu-toggle" id="btn-menu" aria-label="Toggle menu" aria-expanded="false" aria-controls="mobile-drawer">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+              <path d="M4 7h16M4 12h16M4 17h16"></path>
+            </svg>
+          </button>
+        </div>
+      </nav>
+    </div>
+    <div class="mobile-drawer" id="mobile-drawer">
+      <a href="/">Overview</a>
+      <a href="/docs/">Docs &amp; Specs</a>
+      <a href="/updates/">Updates</a>
+      <a href="/download.html">Download</a>
+      <a href="/security.html">Security &amp; PGP</a>
+      <a href="/integrate.html">Integrate</a>
+      <a href="/contribute.html">Contribute</a>
+      <a href="/contributors.html">Hall of Contributors</a>
+      <a href="/status.html">Live Status</a>
+      <span class="mobile-drawer-sep">Apps &amp; Live Networks</span>
+      <a href="https://wallet.mastercoin.org/">Web Wallet →</a>
+      <a href="https://faucet.mastercoin.org/">Signet Faucet →</a>
+      <a href="https://signet.mastercoin.org/">Signet Verifier →</a>
+      <a href="https://records-demo.mastercoin.org/">Record Vault Demo →</a>
+    </div>
+  </header>
+  <main id="top">
+    <div class="container">
+      <div class="doc-layout">
+        <article class="doc-article">
+          <nav class="doc-crumb" aria-label="Breadcrumb">
+            <a href="/">mastercoin.org</a><span>/</span><a href="/docs/">Docs</a><span>/</span><span>Protocol &amp; Consensus</span>
+          </nav>
+          <div class="doc-meta-bar">
+            <span><strong>Protocol &amp; Consensus</strong></span>
+            <span>~11 min read</span>
+            <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/FEES.md" target="_blank" rel="noopener">Source on GitHub →</a>
+          </div>
+          <div class="doc-body">
+<h1 id="fees">Fees</h1>
+<p>Miner fees below come from <code>contrib/mastercoin/size.py</code>. Run it again with:</p>
+<div class="doc-code-wrap"><pre><code>python3 contrib/mastercoin/size.py</code></pre></div>
+<p>The rest of this page is that command's output. Parenthesized numbers are an even split of one transaction fee. They are not a second fee paid to miners. Rows marked ESTIMATE depend on how many transfers share an anchor. The script's checks fix the simple-send OP_RETURN at 31 bytes and the 72-byte signature assumption.</p>
+<p>The model was checked, in the notes that supplied it, against two mainnet transactions: 320 vB modeled, 319 vB observed. A 71-byte DER signature instead of 72 makes a non-witness input 1 vB smaller. That is the same gap. Those two transactions are not identified here, and the table does not &quot;correct&quot; for them.</p>
+<p>Send-to-many of 7 receivers on a P2SH-P2WPKH input is 446 vB in this script. Seven separate simple sends of that input are 1,379 vB. An earlier one-liner of the same model printed about 445 vB for the batch, because it dropped one byte of the <code>OP_PUSHDATA1</code> header once the payload passed 75 bytes. The serialized output is 88 bytes, not 87. N=10 and N=50 do not fit this repository's 83-byte null-data script limit (<code>MAX_OP_RETURN_RELAY</code> in <code>src/script/standard.h</code>). Their rows are sizes only. Bitcoin Core 30.0 raised the default <code>-datacarriersize</code> to 100,000 (<a href="https://bitcoincore.org/en/releases/30.0/" target="_blank" rel="noopener">release notes</a>), which is above those scripts. Omni still has to activate send-to-many: on <code>develop</code> commit <code>9352212e8</code>, mainnet <code>MSC_SEND_TO_MANY_BLOCK</code> is 999,999.</p>
+<p>The two Mastercoin anchors are both 154 vB. A 32-byte OP_RETURN output serializes to 43 bytes, and a P2TR output is also 43 bytes, so a P2TR input plus that OP_RETURN plus a P2TR change weighs the same as a P2TR input and two P2TR outputs. The fees match. The privacy does not: the OP_RETURN commitment is visible, and the tapret commitment, as the RGB v0.12 note describes it, is not. Neither anchor is a measured RGB, Taproot Assets, or Ark transaction. Real witnesses can be larger, which would raise the estimate.</p>
+<p>Dust in the output is bitcoin that must be placed in a spendable output. It is not the miner fee. No euro figure is computed. A euro amount needs a BTC price, and this page does not pick one.</p>
+<h2 id="script-output">Script output</h2>
+<p>contrib/mastercoin/size.py Assumptions: 1 input, SIG=72 bytes, recipient output plus change, Class C simple send data = 20 bytes, OP_RETURN output = 31 bytes. Fees are vsize * sat/vB, in satoshis. A parenthesized number is the even split of that transaction fee across the transfers in the row. Splits are accounting, not a second miner fee. Estimates are marked.</p>
+<p>Today: Omni Class C simple send (one recipient)</p>
+<div class="table-scroll"><table><thead><tr><th>Case</th><th>Tx vB</th><th>Per transfer vB</th><th>2 sat/vB tx (split)</th><th>10 sat/vB tx (split)</th><th>20 sat/vB tx (split)</th><th>50 sat/vB tx (split)</th></tr></thead><tbody><tr><td>Simple send P2PKH</td><td>257</td><td>257</td><td>514</td><td>2570</td><td>5140</td><td>12850</td></tr>
+<tr><td>Simple send P2SH-P2PKH</td><td>279</td><td>279</td><td>558</td><td>2790</td><td>5580</td><td>13950</td></tr>
+<tr><td>Simple send P2SH-P2WPKH</td><td>197</td><td>197</td><td>394</td><td>1970</td><td>3940</td><td>9850</td></tr></tbody></table></div>
+<ul><li>Simple send P2PKH: Legacy 1… input. Allowed on mainnet today.</li><li>Simple send P2SH-P2PKH: P2SH wrapping a P2PKH redeem script (not wrapped SegWit). Output is a 3… script.</li><li>Simple send P2SH-P2WPKH: Wrapped SegWit, the usual 3… spend. Allowed on mainnet today as a P2SH input.</li></ul>
+<p>With SegWit and Taproot: same simple send, one input</p>
+<div class="table-scroll"><table><thead><tr><th>Case</th><th>Tx vB</th><th>Per transfer vB</th><th>2 sat/vB tx (split)</th><th>10 sat/vB tx (split)</th><th>20 sat/vB tx (split)</th><th>50 sat/vB tx (split)</th></tr></thead><tbody><tr><td>Simple send P2WPKH</td><td>172</td><td>172</td><td>344</td><td>1720</td><td>3440</td><td>8600</td></tr>
+<tr><td>Simple send P2TR</td><td>185</td><td>185</td><td>370</td><td>1850</td><td>3700</td><td>9250</td></tr></tbody></table></div>
+<ul><li>Simple send P2WPKH: Native SegWit. develop mainnet WITNESS_V0_BLOCK = 999999, so this input is not accepted on mainnet yet.</li><li>Simple send P2TR: Taproot key-path spend. develop mainnet WITNESS_V1_BLOCK = 999999, so this input is not accepted on mainnet yet.</li></ul>
+<p>Send-to-many (type 7): one Class C transaction, N recipient outputs + change</p>
+<div class="table-scroll"><table><thead><tr><th>Case</th><th>Tx vB</th><th>Per transfer vB</th><th>2 sat/vB tx (split)</th><th>10 sat/vB tx (split)</th><th>20 sat/vB tx (split)</th><th>50 sat/vB tx (split)</th></tr></thead><tbody><tr><td>Send-to-many P2PKH N=7</td><td>518</td><td>74</td><td>1036 (148)</td><td>5180 (740)</td><td>10360 (1480)</td><td>25900 (3700)</td></tr>
+<tr><td>Send-to-many P2PKH N=10</td><td>647</td><td>64.7</td><td>1294 (129.4)</td><td>6470 (647)</td><td>12940 (1294)</td><td>32350 (3235)</td></tr>
+<tr><td>Send-to-many P2PKH N=50</td><td>2370</td><td>47.4</td><td>4740 (94.8)</td><td>23700 (474)</td><td>47400 (948)</td><td>118500 (2370)</td></tr>
+<tr><td>Send-to-many P2SH-P2WPKH N=7</td><td>446</td><td>63.7143</td><td>892 (127.4286)</td><td>4460 (637.1429)</td><td>8920 (1274.2857)</td><td>22300 (3185.7143)</td></tr>
+<tr><td>Send-to-many P2SH-P2WPKH N=10</td><td>569</td><td>56.9</td><td>1138 (113.8)</td><td>5690 (569)</td><td>11380 (1138)</td><td>28450 (2845)</td></tr>
+<tr><td>Send-to-many P2SH-P2WPKH N=50</td><td>2212</td><td>44.24</td><td>4424 (88.48)</td><td>22120 (442.4)</td><td>44240 (884.8)</td><td>110600 (2212)</td></tr>
+<tr><td>Send-to-many P2WPKH N=7</td><td>415</td><td>59.2857</td><td>830 (118.5714)</td><td>4150 (592.8571)</td><td>8300 (1185.7143)</td><td>20750 (2964.2857)</td></tr>
+<tr><td>Send-to-many P2WPKH N=10</td><td>535</td><td>53.5</td><td>1070 (107)</td><td>5350 (535)</td><td>10700 (1070)</td><td>26750 (2675)</td></tr>
+<tr><td>Send-to-many P2WPKH N=50</td><td>2138</td><td>42.76</td><td>4276 (85.52)</td><td>21380 (427.6)</td><td>42760 (855.2)</td><td>106900 (2138)</td></tr></tbody></table></div>
+<ul><li>Send-to-many P2PKH N=7: Class C script is 79 bytes (data 76), within this repo's MAX_OP_RETURN_RELAY of 83. Send-to-many itself is not active on mainnet (develop MSC_SEND_TO_MANY_BLOCK = 999999). 7 separate simple sends of this input type are 1799 vB.</li><li>Send-to-many P2PKH N=10: DOES NOT FIT this repo's 83-byte null-data limit (script 106 bytes, data 103). Size only. Bitcoin Core 30's default -datacarriersize is 100,000, which is above this script; Omni still has to activate send-to-many. 10 separate simple sends of this input type are 2570 vB.</li><li>Send-to-many P2PKH N=50: DOES NOT FIT this repo's 83-byte null-data limit (script 467 bytes, data 463). Size only. Bitcoin Core 30's default -datacarriersize is 100,000, which is above this script; Omni still has to activate send-to-many. 50 separate simple sends of this input type are 12850 vB.</li><li>Send-to-many P2SH-P2WPKH N=7: Class C script is 79 bytes (data 76), within this repo's MAX_OP_RETURN_RELAY of 83. Send-to-many itself is not active on mainnet (develop MSC_SEND_TO_MANY_BLOCK = 999999). 7 separate simple sends of this input type are 1379 vB.</li><li>Send-to-many P2SH-P2WPKH N=10: DOES NOT FIT this repo's 83-byte null-data limit (script 106 bytes, data 103). Size only. Bitcoin Core 30's default -datacarriersize is 100,000, which is above this script; Omni still has to activate send-to-many. 10 separate simple sends of this input type are 1970 vB.</li><li>Send-to-many P2SH-P2WPKH N=50: DOES NOT FIT this repo's 83-byte null-data limit (script 467 bytes, data 463). Size only. Bitcoin Core 30's default -datacarriersize is 100,000, which is above this script; Omni still has to activate send-to-many. 50 separate simple sends of this input type are 9850 vB.</li><li>Send-to-many P2WPKH N=7: Class C script is 79 bytes (data 76), within this repo's MAX_OP_RETURN_RELAY of 83. Send-to-many itself is not active on mainnet (develop MSC_SEND_TO_MANY_BLOCK = 999999). 7 separate simple sends of this input type are 1204 vB.</li><li>Send-to-many P2WPKH N=10: DOES NOT FIT this repo's 83-byte null-data limit (script 106 bytes, data 103). Size only. Bitcoin Core 30's default -datacarriersize is 100,000, which is above this script; Omni still has to activate send-to-many. 10 separate simple sends of this input type are 1720 vB.</li><li>Send-to-many P2WPKH N=50: DOES NOT FIT this repo's 83-byte null-data limit (script 467 bytes, data 463). Size only. Bitcoin Core 30's default -datacarriersize is 100,000, which is above this script; Omni still has to activate send-to-many. 50 separate simple sends of this input type are 8600 vB.</li></ul>
+<p>Mastercoin layer: amortised anchor (estimates; the layer does not exist)</p>
+<div class="table-scroll"><table><thead><tr><th>Case</th><th>Tx vB</th><th>Per transfer vB</th><th>2 sat/vB tx (split)</th><th>10 sat/vB tx (split)</th><th>20 sat/vB tx (split)</th><th>50 sat/vB tx (split)</th></tr></thead><tbody><tr><td>ESTIMATE tapret anchor / 10</td><td>154</td><td>15.4</td><td>308 (30.8)</td><td>1540 (154)</td><td>3080 (308)</td><td>7700 (770)</td></tr>
+<tr><td>ESTIMATE 32-byte OP_RETURN anchor / 10</td><td>154</td><td>15.4</td><td>308 (30.8)</td><td>1540 (154)</td><td>3080 (308)</td><td>7700 (770)</td></tr>
+<tr><td>ESTIMATE tapret anchor / 100</td><td>154</td><td>1.54</td><td>308 (3.08)</td><td>1540 (15.4)</td><td>3080 (30.8)</td><td>7700 (77)</td></tr>
+<tr><td>ESTIMATE 32-byte OP_RETURN anchor / 100</td><td>154</td><td>1.54</td><td>308 (3.08)</td><td>1540 (15.4)</td><td>3080 (30.8)</td><td>7700 (77)</td></tr>
+<tr><td>ESTIMATE tapret anchor / 1000</td><td>154</td><td>0.154</td><td>308 (0.308)</td><td>1540 (1.54)</td><td>3080 (3.08)</td><td>7700 (7.7)</td></tr>
+<tr><td>ESTIMATE 32-byte OP_RETURN anchor / 1000</td><td>154</td><td>0.154</td><td>308 (0.308)</td><td>1540 (1.54)</td><td>3080 (3.08)</td><td>7700 (7.7)</td></tr></tbody></table></div>
+<ul><li>ESTIMATE tapret anchor / 10: Lower bound, not a measured RGB transaction. One ordinary P2TR 1-in-2-out (154 vB) is assumed to anchor 10 transfers because a tapret commitment adds no extra output. Real witnesses can be larger. Even split of 154 vB.</li><li>ESTIMATE 32-byte OP_RETURN anchor / 10: Estimate of the visible-commitment alternative: P2TR input, 32-byte OP_RETURN, P2TR change (154 vB), split across 10 transfers. Not a measured transaction.</li><li>ESTIMATE tapret anchor / 100: Lower bound, not a measured RGB transaction. One ordinary P2TR 1-in-2-out (154 vB) is assumed to anchor 100 transfers because a tapret commitment adds no extra output. Real witnesses can be larger. Even split of 154 vB.</li><li>ESTIMATE 32-byte OP_RETURN anchor / 100: Estimate of the visible-commitment alternative: P2TR input, 32-byte OP_RETURN, P2TR change (154 vB), split across 100 transfers. Not a measured transaction.</li><li>ESTIMATE tapret anchor / 1000: Lower bound, not a measured RGB transaction. One ordinary P2TR 1-in-2-out (154 vB) is assumed to anchor 1000 transfers because a tapret commitment adds no extra output. Real witnesses can be larger. Even split of 154 vB.</li><li>ESTIMATE 32-byte OP_RETURN anchor / 1000: Estimate of the visible-commitment alternative: P2TR input, 32-byte OP_RETURN, P2TR change (154 vB), split across 1000 transfers. Not a measured transaction.</li></ul>
+<p>The tapret anchor and the 32-byte OP_RETURN anchor are both 154 vB. A 32-byte OP_RETURN output is 43 bytes, the same serialized size as a P2TR output (43 bytes), so the byte cost matches. The OP_RETURN commitment is visible to a chain observer. The tapret commitment is not.</p>
+<p>Session estimate (not a measurement)</p>
+<p>Assumption: one P2WPKH peg-in, one P2WPKH peg-out, and 20 in-layer transfers. Each in-layer transfer is an even 1/100 share of one 154 vB tapret anchor. Peg transactions are not shared. In-layer operator premiums are not included, because none are specified.</p>
+<div class="table-scroll"><table><thead><tr><th>sat/vB</th><th>Peg-in</th><th>Peg-out</th><th>20 x 1/100 anchor</th><th>Session total</th><th>Per transfer in the session</th></tr></thead><tbody><tr><td>2</td><td>344</td><td>344</td><td>61.6</td><td>749.6</td><td>37.48</td></tr>
+<tr><td>10</td><td>1720</td><td>1720</td><td>308</td><td>3748</td><td>187.4</td></tr>
+<tr><td>20</td><td>3440</td><td>3440</td><td>616</td><td>7496</td><td>374.8</td></tr>
+<tr><td>50</td><td>8600</td><td>8600</td><td>1540</td><td>18740</td><td>937</td></tr></tbody></table></div>
+<p>Dust locked in one spendable output, in satoshis. Not a miner fee. Omni multiplies Bitcoin Core's dust threshold by 3 (script.cpp). Rate 1000 sat/kvB is DEFAULT_MIN_RELAY_TX_FEE on this branch (validation.h). Rate 3000 sat/kvB is DUST_RELAY_TX_FEE. On develop, omnicore.cpp sets minRelayTxFee to that 3000 sat/kvB value before the extra factor of 3.</p>
+<div class="table-scroll"><table><thead><tr><th>Output</th><th>Dust at 1000 sat/kvB, x3</th><th>Dust at 3000 sat/kvB, x3</th></tr></thead><tbody><tr><td>P2PKH</td><td>546</td><td>1638</td></tr>
+<tr><td>P2SH-P2WPKH</td><td>540</td><td>1620</td></tr>
+<tr><td>P2WPKH</td><td>294</td><td>882</td></tr>
+<tr><td>P2TR</td><td>330</td><td>990</td></tr></tbody></table></div>
+<p>Plain bitcoin 1-in-2-out vB, for scale: P2PKH 226, P2SH-P2WPKH 166, P2WPKH 141, P2TR 154</p>
+<p>Layer-note inputs (2 and 20 sat/vB)</p>
+<p>Shared-anchor rows divide one 154 vB tapret transaction by 100. That 100 is an assumption, so those per-transfer fees are estimates. The 154 vB and the carrier vB below are this script's serialization. Shielded Bitcoin (Shikhelman, Komarov, Moskvin, 24 Sep 2026), Appendix A: cited 610-byte envelope, cited 625-byte OP_RETURN output (script also gets 625). Carrier modeled here: one P2TR input, that output, one P2TR change = 736 vB. Paper Table 4 witness alternative: prepay 154 vB (matches tapret) + reveal 284 vB = 438 vB. The reveal transaction is their figure. This script does not rebuild the tapscript. A federated pool that does not publish each transfer has no per-transfer Bitcoin transaction. 0 vB is that assumption, not a measurement.</p>
+<div class="table-scroll"><table><thead><tr><th>Item</th><th>vB</th><th>2 sat/vB</th><th>20 sat/vB</th><th>How the number was got</th></tr></thead><tbody><tr><td>Tapret anchor, whole tx</td><td>154</td><td>308</td><td>3080</td><td>script serialization</td></tr>
+<tr><td>ESTIMATE tapret / 100 transfers</td><td>1.54</td><td>3.08</td><td>30.8</td><td>script vB, split by assumed 100</td></tr>
+<tr><td>Shielded Bitcoin OP_RETURN carrier tx</td><td>736</td><td>1472</td><td>14720</td><td>script, using the paper's 610-byte envelope</td></tr>
+<tr><td>Shielded Bitcoin witness pair (cited)</td><td>438</td><td>876</td><td>8760</td><td>paper Table 4, 154+284; 154 matches this script</td></tr>
+<tr><td>ESTIMATE federated pool, in-pool transfer</td><td>0</td><td>0</td><td>0</td><td>assumption: no Bitcoin tx per transfer</td></tr>
+<tr><td>P2WPKH Omni simple-send peg</td><td>172</td><td>344</td><td>3440</td><td>script serialization</td></tr></tbody></table></div>
+          </div>
+<nav class="doc-pager" aria-label="Adjacent documents">
+      <a class="doc-pager-link" href="/docs/unified-msc1.html"><span class="doc-pager-label">← Previous</span><span class="doc-pager-title">Unified msc1 Address Spec</span></a>
+      <a class="doc-pager-link doc-pager-next" href="/docs/whitepaper-audit.html"><span class="doc-pager-label">Next →</span><span class="doc-pager-title">Whitepaper Audit</span></a>
+    </nav>
+        </article>
+<aside class="doc-toc" aria-label="On this page"><p class="doc-toc-title">On this page</p><ul><li><a href="#script-output">Script output</a></li></ul></aside>
+      </div>
+    </div>
+  </main>
+<footer>
+    <div class="container">
+      <div class="footer-grid">
+        <div>
+          <div class="brand footer-brand">
+            <span class="brand-mark"><img src="/logo.svg" alt="Mastercoin emblem" width="28" height="28" /></span>
+            <span>Mastercoin</span>
+          </div>
+          <p class="footer-copy">
+            Bitcoin's original token protocol (founded 2013, formerly Omni Layer). Maintained in the open with MIT-licensed C++ consensus and zero-dependency Rust tooling.
+          </p>
+          <div class="footer-social">
+            <a class="footer-social-link" href="https://github.com/mastercoin-MSC" target="_blank" rel="noopener" aria-label="Mastercoin on GitHub">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M12 .5a12 12 0 0 0-3.79 23.39c.6.11.82-.26.82-.58v-2.04c-3.34.73-4.04-1.61-4.04-1.61-.55-1.39-1.34-1.76-1.34-1.76-1.09-.75.08-.73.08-.73 1.2.09 1.84 1.24 1.84 1.24 1.07 1.84 2.81 1.31 3.5 1 .11-.78.42-1.31.76-1.61-2.66-.3-5.47-1.33-5.47-5.93 0-1.31.47-2.38 1.24-3.22-.13-.3-.54-1.52.12-3.18 0 0 1.01-.32 3.3 1.23a11.5 11.5 0 0 1 6 0c2.29-1.55 3.3-1.23 3.3-1.23.66 1.66.25 2.88.12 3.18.77.84 1.24 1.91 1.24 3.22 0 4.61-2.81 5.63-5.48 5.92.43.37.81 1.1.81 2.22v3.29c0 .32.22.7.82.58A12 12 0 0 0 12 .5z"/></svg>
+            </a>
+            <a class="footer-social-link" href="https://discord.gg/MDj3gHpMA9" target="_blank" rel="noopener" aria-label="Mastercoin Discord">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M20.32 4.37A19.8 19.8 0 0 0 15.43 2.85a.07.07 0 0 0-.08.04c-.21.38-.44.87-.61 1.25a18.3 18.3 0 0 0-5.49 0 12.6 12.6 0 0 0-.62-1.25.08.08 0 0 0-.08-.04A19.7 19.7 0 0 0 3.68 4.37a.07.07 0 0 0-.03.03C.53 9.05-.32 13.58.1 18.06a.08.08 0 0 0 .03.06 19.9 19.9 0 0 0 5.99 3.03.08.08 0 0 0 .08-.03c.46-.63.87-1.3 1.23-1.99a.08.08 0 0 0-.04-.11 13.1 13.1 0 0 1-1.87-.89.08.08 0 0 1-.01-.13c.13-.09.25-.19.37-.29a.07.07 0 0 1 .08-.01c3.93 1.79 8.18 1.79 12.06 0a.07.07 0 0 1 .08.01c.12.1.25.2.37.29a.08.08 0 0 1-.01.13c-.6.35-1.22.64-1.87.89a.08.08 0 0 0-.04.11c.36.7.77 1.36 1.22 1.99a.08.08 0 0 0 .08.03 19.8 19.8 0 0 0 6-3.03.08.08 0 0 0 .03-.06c.5-5.18-.84-9.68-3.55-13.66a.06.06 0 0 0-.03-.03zM8.02 15.33c-1.18 0-2.16-1.08-2.16-2.42 0-1.33.96-2.42 2.16-2.42 1.21 0 2.18 1.1 2.16 2.42 0 1.34-.96 2.42-2.16 2.42zm7.97 0c-1.18 0-2.16-1.08-2.16-2.42 0-1.33.96-2.42 2.16-2.42 1.21 0 2.18 1.1 2.16 2.42 0 1.34-.95 2.42-2.16 2.42z"/></svg>
+            </a>
+          </div>
+        </div>
+        <div class="footer-cols">
+          <div class="footer-col">
+            <h4>Site</h4>
+            <a href="/docs/">Docs &amp; Specs</a>
+            <a href="/updates/">Updates</a>
+            <a href="/download.html">Download</a>
+            <a href="/security.html">Security &amp; PGP</a>
+            <a href="/status.html">Live Status</a>
+          </div>
+          <div class="footer-col">
+            <h4>Build</h4>
+            <a href="/contribute.html">Contribute</a>
+            <a href="/integrate.html">Integrate</a>
+            <a href="/contributors.html">Hall of Contributors</a>
+            <a href="https://github.com/mastercoin-MSC/mastercoin-core" target="_blank" rel="noopener">GitHub</a>
+            <a href="https://github.com/mastercoin-MSC/mastercoin-core/releases" target="_blank" rel="noopener">Releases</a>
+          </div>
+          <div class="footer-col">
+            <h4>Live Apps</h4>
+            <a href="https://wallet.mastercoin.org/">Web Wallet</a>
+            <a href="https://signet.mastercoin.org/">Signet Verifier</a>
+            <a href="https://faucet.mastercoin.org/">Signet Faucet</a>
+            <a href="https://records-demo.mastercoin.org/">Records Demo</a>
+            <a href="/updates/feed.xml">Atom Feed</a>
+          </div>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span>© 2013–2027 Mastercoin Core contributors · MIT License · Zero analytics or trackers.</span>
+        <a href="#top">Back to top ↑</a>
+      </div>
+    </div>
+  </footer>
+  <script src="/updates/theme.js?v=20270102c"></script>
+  <script src="/ux.js?v=20270102c"></script>
+  <script src="/docs/docs.js?v=20270102c"></script>
+</body>
+</html>

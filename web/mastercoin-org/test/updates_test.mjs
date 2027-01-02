@@ -212,8 +212,8 @@ test("updates pages use strict CSP and the current site theme", () => {
       }
       assert.match(script[1], /^\s+src="\/[^"]+"\s*$/, name);
     }
-    assert.ok(html.includes('<link rel="stylesheet" href="/styles.css?v=20261230g">'), name);
-    assert.ok(html.includes('<link rel="stylesheet" href="/updates/updates.css?v=20261231a">'), name);
+    assert.ok(html.includes('<link rel="stylesheet" href="/styles.css?v=20270102c">'), name);
+    assert.ok(html.includes('<link rel="stylesheet" href="/updates/updates.css?v=20270102c">'), name);
     assert.doesNotMatch(html, /<main[\s\S]*\[[^\]\n]+\]\([^)\n]+\)/, name + ": unrendered Markdown link");
     const main = html.match(/<main\b[^>]*>([\s\S]*?)<\/main>/i);
     assert.ok(main, name + ": missing main");
@@ -286,4 +286,25 @@ test("updates pages have working local links and fragments", () => {
       }
     }
   }
+});
+
+test("custom Giscus Sapphire theme stylesheets exist without external imports or URLs", () => {
+  for (const [file, primary] of [
+    ["updates/giscus-light.css", "#005b99"],
+    ["updates/giscus-dark.css", "#0073be"],
+  ]) {
+    const css = read(file);
+    assert.ok(css.includes(primary), file + ": missing Sapphire primary color " + primary);
+    assert.doesNotMatch(css, /@import\b|url\(\s*['"]?https?:/i, file + ": must not reference external imports or URLs");
+  }
+});
+
+test("Issues 001 and 002 include previous/next issue pager cross-links", () => {
+  const issue1 = read("updates/001-entering-2027.html");
+  const issue2 = read("updates/002-phases-0-2-complete.html");
+  assert.ok(issue1.includes('class="issue-pager"'), "Issue 001 missing .issue-pager");
+  assert.ok(issue1.includes('href="/updates/002-phases-0-2-complete.html"'), "Issue 001 pager must link to Issue 002");
+  assert.ok(issue2.includes('class="issue-pager"'), "Issue 002 missing .issue-pager");
+  assert.ok(issue2.includes('href="/updates/001-entering-2027.html"'), "Issue 002 pager must link to Issue 001");
+  assert.ok(issue2.includes('href="https://github.com/OmniLayer/omnicore/issues/1348"'), "Issue 002 must preserve OmniLayer#1348 link");
 });

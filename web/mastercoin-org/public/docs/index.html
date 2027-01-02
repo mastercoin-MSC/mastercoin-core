@@ -1,0 +1,256 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Docs &amp; Specifications — Mastercoin</title>
+  <meta name="description" content="Rendered Mastercoin protocol specifications, msc1 address formats, Plonky3 STARKs, QSB adoption, and builder guides." />
+  <meta name="theme-color" content="#005b99" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="referrer" content="no-referrer" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'" />
+  <script src="/theme-init.js"></script>
+  <link rel="canonical" href="https://mastercoin.org/docs/" />
+  <meta property="og:type" content="article" />
+  <meta property="og:site_name" content="Mastercoin" />
+  <meta property="og:title" content="Docs &amp; Specifications — Mastercoin" />
+  <meta property="og:description" content="Rendered Mastercoin protocol specifications, msc1 address formats, Plonky3 STARKs, QSB adoption, and builder guides." />
+  <meta property="og:url" content="https://mastercoin.org/docs/" />
+  <meta property="og:image" content="https://mastercoin.org/og/docs.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Docs &amp; Specifications — Mastercoin" />
+  <meta name="twitter:description" content="Rendered Mastercoin protocol specifications, msc1 address formats, Plonky3 STARKs, QSB adoption, and builder guides." />
+  <meta name="twitter:image" content="https://mastercoin.org/og/docs.png" />
+  <link rel="apple-touch-icon" href="/logo-256.png" />
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="/styles.css?v=20270102c" />
+  <link rel="stylesheet" href="/docs/docs.css?v=20270102c" />
+</head>
+<body>
+<header class="nav-wrap">
+    <div class="container">
+      <nav class="nav" aria-label="Primary navigation">
+        <a class="brand" href="/">
+          <span class="brand-mark"><img src="/logo.svg" alt="Mastercoin emblem" width="32" height="32" /></span>
+          <span>Mastercoin</span>
+        </a>
+        <div class="nav-links">
+          <a href="/docs/" aria-current="page">Docs</a>
+          <a href="/updates/">Updates</a>
+          <a href="/download.html">Download</a>
+          <a href="/security.html">Security</a>
+          <a href="/contribute.html">Contribute</a>
+          <a href="https://signet.mastercoin.org/">Signet</a>
+        </div>
+        <div class="nav-actions">
+          <button type="button" class="icon-btn" id="btn-theme" aria-label="Switch color theme" title="Switch color theme">
+            <svg class="icon-sun" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4"></circle>
+              <path d="M12 2.5v2M12 19.5v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2.5 12h2M19.5 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+            </svg>
+            <svg class="icon-moon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true">
+              <path d="M15.2 3.2A8.8 8.8 0 1 0 20.8 15 7 7 0 0 1 15.2 3.2z"></path>
+            </svg>
+          </button>
+          <a class="btn btn-primary btn-wallet-nav" href="https://wallet.mastercoin.org/">Open Wallet</a>
+          <button type="button" class="icon-btn menu-toggle" id="btn-menu" aria-label="Toggle menu" aria-expanded="false" aria-controls="mobile-drawer">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+              <path d="M4 7h16M4 12h16M4 17h16"></path>
+            </svg>
+          </button>
+        </div>
+      </nav>
+    </div>
+    <div class="mobile-drawer" id="mobile-drawer">
+      <a href="/">Overview</a>
+      <a href="/docs/">Docs &amp; Specs</a>
+      <a href="/updates/">Updates</a>
+      <a href="/download.html">Download</a>
+      <a href="/security.html">Security &amp; PGP</a>
+      <a href="/integrate.html">Integrate</a>
+      <a href="/contribute.html">Contribute</a>
+      <a href="/contributors.html">Hall of Contributors</a>
+      <a href="/status.html">Live Status</a>
+      <span class="mobile-drawer-sep">Apps &amp; Live Networks</span>
+      <a href="https://wallet.mastercoin.org/">Web Wallet →</a>
+      <a href="https://faucet.mastercoin.org/">Signet Faucet →</a>
+      <a href="https://signet.mastercoin.org/">Signet Verifier →</a>
+      <a href="https://records-demo.mastercoin.org/">Record Vault Demo →</a>
+    </div>
+  </header>
+  <main id="top">
+    <section class="page-hero">
+      <div class="container">
+        <p class="kicker">Protocol Documentation · 19 Rendered Specs</p>
+        <h1>Mastercoin Docs &amp; Specifications</h1>
+        <p class="page-hero-lede">
+          Core specifications, post-quantum cryptography designs, roadmap records, and builder guides rendered directly from <code>doc/mastercoin/</code> on GitHub.
+        </p>
+        <div class="docs-search-wrap">
+          <label class="sr-only" for="docs-filter">Filter specifications and guides</label>
+          <input class="docs-search" id="docs-filter" type="search" placeholder="Filter docs (e.g. STARK, QSB, msc1, fees, issuer)…" autocomplete="off" />
+        </div>
+      </div>
+    </section>
+    <div class="container">
+<section class="docs-cat"><h2>Protocol &amp; Consensus</h2><div class="docs-grid"><a class="doc-card" href="/docs/mastercoin-spec.html">
+          <h3>Mastercoin Protocol Specification</h3>
+          <p>Consolidated wire format, Class C encoding, Omni v0.12.0.1 consensus rules, and transaction semantics.</p>
+          <div class="doc-card-meta"><span>MASTERCOIN-SPEC.md</span><span>~27 min</span></div>
+        </a>
+<a class="doc-card" href="/docs/address-formats.html">
+          <h3>Address Formats</h3>
+          <p>Legacy Bitcoin addresses, Taproot, QSB, and Mastercoin-specific address encoding reference.</p>
+          <div class="doc-card-meta"><span>ADDRESS-FORMATS.md</span><span>~5 min</span></div>
+        </a>
+<a class="doc-card" href="/docs/unified-msc1.html">
+          <h3>Unified msc1 Address Spec</h3>
+          <p>Single human-friendly address envelope supporting public, private, and post-quantum rails.</p>
+          <div class="doc-card-meta"><span>UNIFIED-MSC1-ADDRESS-SPEC.md</span><span>~26 min</span></div>
+        </a>
+<a class="doc-card" href="/docs/fees.html">
+          <h3>Fee Model &amp; Dust Physics</h3>
+          <p>Bitcoin miner fees, dust lockups, Send-To-Owners fee behavior, and Phase 3 reduction design.</p>
+          <div class="doc-card-meta"><span>FEES.md</span><span>~11 min</span></div>
+        </a>
+<a class="doc-card" href="/docs/whitepaper-audit.html">
+          <h3>Whitepaper Audit</h3>
+          <p>Line-by-line comparison of the original Second Bitcoin Whitepaper against live protocol state.</p>
+          <div class="doc-card-meta"><span>WHITEPAPER-AUDIT.md</span><span>~11 min</span></div>
+        </a></div></section>
+<section class="docs-cat"><h2>Privacy &amp; Post-Quantum</h2><div class="docs-grid"><a class="doc-card" href="/docs/privacy-foundation.html">
+          <h3>Privacy Foundation</h3>
+          <p>Threat model, cryptographic choices, viewing keys, and design principles for shielded Mastercoin.</p>
+          <div class="doc-card-meta"><span>PRIVACY-FOUNDATION.md</span><span>~23 min</span></div>
+        </a>
+<a class="doc-card" href="/docs/stark-private-transfer.html">
+          <h3>Plonky3 STARK Private Transfers</h3>
+          <p>Zero-trusted-setup hash-only STARK shielded pool (MCPT) design and Signet verification format.</p>
+          <div class="doc-card-meta"><span>STARK-PRIVATE-TRANSFER-SPEC.md</span><span>~19 min</span></div>
+        </a>
+<a class="doc-card" href="/docs/qsb-adoption.html">
+          <h3>Quantum-Safe Bitcoin (QSB) Adoption</h3>
+          <p>Hash-based post-quantum spending on unmodified Bitcoin L1 using QSB Config A.</p>
+          <div class="doc-card-meta"><span>QSB-ADOPTION.md</span><span>~11 min</span></div>
+        </a>
+<a class="doc-card" href="/docs/pqsb-segwit.html">
+          <h3>PQSB-SegWit Design</h3>
+          <p>SegWit witness design for hash-based post-quantum authorization and Signet testing.</p>
+          <div class="doc-card-meta"><span>PQSB-SEGWIT-DESIGN.md</span><span>~19 min</span></div>
+        </a></div></section>
+<section class="docs-cat"><h2>Roadmap, Pegs &amp; Commerce</h2><div class="docs-grid"><a class="doc-card" href="/docs/revival-roadmap.html">
+          <h3>Revival Roadmap</h3>
+          <p>Phased plan from Omni v0.12.0.1 consensus parity through Rust layers, pegs, and privacy.</p>
+          <div class="doc-card-meta"><span>REVIVAL-ROADMAP.md</span><span>~18 min</span></div>
+        </a>
+<a class="doc-card" href="/docs/commerce-primitives.html">
+          <h3>Commerce Primitives</h3>
+          <p>Non-custodial escrow, receipts, gasless sponsoring, and merchant settlement building blocks.</p>
+          <div class="doc-card-meta"><span>COMMERCE-PRIMITIVES.md</span><span>~21 min</span></div>
+        </a>
+<a class="doc-card" href="/docs/peg-design.html">
+          <h3>Pegged Currencies Design</h3>
+          <p>1:1 mBTC vaults and 120%-bonded mUSD stablecoins behind activation gates.</p>
+          <div class="doc-card-meta"><span>PEG-DESIGN.md</span><span>~45 min</span></div>
+        </a>
+<a class="doc-card" href="/docs/l1-anchor-spec.html">
+          <h3>L1 Anchor Specification</h3>
+          <p>Compact Bitcoin OP_RETURN anchor envelope for verifiable off-chain records and checkpoints.</p>
+          <div class="doc-card-meta"><span>L1-ANCHOR-SPEC.md</span><span>~5 min</span></div>
+        </a></div></section>
+<section class="docs-cat"><h2>Guides &amp; Security</h2><div class="docs-grid"><a class="doc-card" href="/docs/issuer-quickstart.html">
+          <h3>Issuer Quickstart</h3>
+          <p>Issue, manage, and verify tokens on regtest and Signet using zero-dependency Rust tooling.</p>
+          <div class="doc-card-meta"><span>ISSUER-QUICKSTART.md</span><span>~3 min</span></div>
+        </a>
+<a class="doc-card" href="/docs/explorer-integration.html">
+          <h3>Explorer Integration Guide</h3>
+          <p>Decode Class C payloads, MCPT proofs, and QSB spends for block explorers and indexers.</p>
+          <div class="doc-card-meta"><span>EXPLORER-INTEGRATION.md</span><span>~14 min</span></div>
+        </a>
+<a class="doc-card" href="/docs/signet-pq-try-it.html">
+          <h3>Try Post-Quantum Signet</h3>
+          <p>Step-by-step hands-on guide to testing QSB spends and shielded transfers on public Signet.</p>
+          <div class="doc-card-meta"><span>SIGNET-PQ-TRY-IT.md</span><span>~6 min</span></div>
+        </a>
+<a class="doc-card" href="/docs/verify-milestones.html">
+          <h3>Verify Milestones</h3>
+          <p>Independently reproduce mainnet QSB proofs, Signet sweeps, and test suites.</p>
+          <div class="doc-card-meta"><span>VERIFY-MILESTONES.md</span><span>~5 min</span></div>
+        </a>
+<a class="doc-card" href="/docs/security-review-checklist.html">
+          <h3>Security Review Checklist</h3>
+          <p>Adversarial checklist for reviewers auditing consensus, cryptographic, and wallet PRs.</p>
+          <div class="doc-card-meta"><span>SECURITY-REVIEW-CHECKLIST.md</span><span>~2 min</span></div>
+        </a>
+<a class="doc-card" href="/docs/first-pr.html">
+          <h3>Your First PR</h3>
+          <p>Practical onboarding guide to building, testing, and submitting a signed DCO pull request.</p>
+          <div class="doc-card-meta"><span>FIRST-PR.md</span><span>~2 min</span></div>
+        </a></div></section>
+      <p class="docs-empty" id="docs-empty" hidden>No documents match that filter. Clear the search box to see all 19 specifications.</p>
+      <div class="page-actions">
+        <a class="btn btn-ghost" href="https://github.com/mastercoin-MSC/mastercoin-core/tree/main/doc/mastercoin" target="_blank" rel="noopener">Browse full doc/mastercoin/ archive on GitHub →</a>
+      </div>
+    </div>
+  </main>
+<footer>
+    <div class="container">
+      <div class="footer-grid">
+        <div>
+          <div class="brand footer-brand">
+            <span class="brand-mark"><img src="/logo.svg" alt="Mastercoin emblem" width="28" height="28" /></span>
+            <span>Mastercoin</span>
+          </div>
+          <p class="footer-copy">
+            Bitcoin's original token protocol (founded 2013, formerly Omni Layer). Maintained in the open with MIT-licensed C++ consensus and zero-dependency Rust tooling.
+          </p>
+          <div class="footer-social">
+            <a class="footer-social-link" href="https://github.com/mastercoin-MSC" target="_blank" rel="noopener" aria-label="Mastercoin on GitHub">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M12 .5a12 12 0 0 0-3.79 23.39c.6.11.82-.26.82-.58v-2.04c-3.34.73-4.04-1.61-4.04-1.61-.55-1.39-1.34-1.76-1.34-1.76-1.09-.75.08-.73.08-.73 1.2.09 1.84 1.24 1.84 1.24 1.07 1.84 2.81 1.31 3.5 1 .11-.78.42-1.31.76-1.61-2.66-.3-5.47-1.33-5.47-5.93 0-1.31.47-2.38 1.24-3.22-.13-.3-.54-1.52.12-3.18 0 0 1.01-.32 3.3 1.23a11.5 11.5 0 0 1 6 0c2.29-1.55 3.3-1.23 3.3-1.23.66 1.66.25 2.88.12 3.18.77.84 1.24 1.91 1.24 3.22 0 4.61-2.81 5.63-5.48 5.92.43.37.81 1.1.81 2.22v3.29c0 .32.22.7.82.58A12 12 0 0 0 12 .5z"/></svg>
+            </a>
+            <a class="footer-social-link" href="https://discord.gg/MDj3gHpMA9" target="_blank" rel="noopener" aria-label="Mastercoin Discord">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M20.32 4.37A19.8 19.8 0 0 0 15.43 2.85a.07.07 0 0 0-.08.04c-.21.38-.44.87-.61 1.25a18.3 18.3 0 0 0-5.49 0 12.6 12.6 0 0 0-.62-1.25.08.08 0 0 0-.08-.04A19.7 19.7 0 0 0 3.68 4.37a.07.07 0 0 0-.03.03C.53 9.05-.32 13.58.1 18.06a.08.08 0 0 0 .03.06 19.9 19.9 0 0 0 5.99 3.03.08.08 0 0 0 .08-.03c.46-.63.87-1.3 1.23-1.99a.08.08 0 0 0-.04-.11 13.1 13.1 0 0 1-1.87-.89.08.08 0 0 1-.01-.13c.13-.09.25-.19.37-.29a.07.07 0 0 1 .08-.01c3.93 1.79 8.18 1.79 12.06 0a.07.07 0 0 1 .08.01c.12.1.25.2.37.29a.08.08 0 0 1-.01.13c-.6.35-1.22.64-1.87.89a.08.08 0 0 0-.04.11c.36.7.77 1.36 1.22 1.99a.08.08 0 0 0 .08.03 19.8 19.8 0 0 0 6-3.03.08.08 0 0 0 .03-.06c.5-5.18-.84-9.68-3.55-13.66a.06.06 0 0 0-.03-.03zM8.02 15.33c-1.18 0-2.16-1.08-2.16-2.42 0-1.33.96-2.42 2.16-2.42 1.21 0 2.18 1.1 2.16 2.42 0 1.34-.96 2.42-2.16 2.42zm7.97 0c-1.18 0-2.16-1.08-2.16-2.42 0-1.33.96-2.42 2.16-2.42 1.21 0 2.18 1.1 2.16 2.42 0 1.34-.95 2.42-2.16 2.42z"/></svg>
+            </a>
+          </div>
+        </div>
+        <div class="footer-cols">
+          <div class="footer-col">
+            <h4>Site</h4>
+            <a href="/docs/">Docs &amp; Specs</a>
+            <a href="/updates/">Updates</a>
+            <a href="/download.html">Download</a>
+            <a href="/security.html">Security &amp; PGP</a>
+            <a href="/status.html">Live Status</a>
+          </div>
+          <div class="footer-col">
+            <h4>Build</h4>
+            <a href="/contribute.html">Contribute</a>
+            <a href="/integrate.html">Integrate</a>
+            <a href="/contributors.html">Hall of Contributors</a>
+            <a href="https://github.com/mastercoin-MSC/mastercoin-core" target="_blank" rel="noopener">GitHub</a>
+            <a href="https://github.com/mastercoin-MSC/mastercoin-core/releases" target="_blank" rel="noopener">Releases</a>
+          </div>
+          <div class="footer-col">
+            <h4>Live Apps</h4>
+            <a href="https://wallet.mastercoin.org/">Web Wallet</a>
+            <a href="https://signet.mastercoin.org/">Signet Verifier</a>
+            <a href="https://faucet.mastercoin.org/">Signet Faucet</a>
+            <a href="https://records-demo.mastercoin.org/">Records Demo</a>
+            <a href="/updates/feed.xml">Atom Feed</a>
+          </div>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span>© 2013–2027 Mastercoin Core contributors · MIT License · Zero analytics or trackers.</span>
+        <a href="#top">Back to top ↑</a>
+      </div>
+    </div>
+  </footer>
+  <script src="/updates/theme.js?v=20270102c"></script>
+  <script src="/ux.js?v=20270102c"></script>
+  <script src="/docs/docs.js?v=20270102c"></script>
+</body>
+</html>

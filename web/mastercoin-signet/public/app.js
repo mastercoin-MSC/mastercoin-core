@@ -192,7 +192,7 @@
         </div>
         <div class="stat-card">
           <div class="stat-label">Shielded Supply (MSC #1)</div>
-          <div class="stat-value mono">${escapeHtml(supplyMsc)} <span style="font-size:0.85rem;font-weight:600;color:var(--muted)">MSC</span></div>
+          <div class="stat-value mono">${escapeHtml(supplyMsc)} <span class="stat-unit">MSC</span></div>
           <div class="stat-sub"><span class="badge">Property #1 Turnstile</span></div>
         </div>
       `;
@@ -317,7 +317,7 @@
 
     const musdCard = musdRows
       ? `
-        <div class="sheet" style="margin-bottom:0">
+        <div class="sheet">
           <div class="sheet-head">
             <h3 class="sheet-title">mUSD Stablecoin &amp; Proof-of-Reserve (MCPR1)</h3>
             <span class="badge badge-ok">Public Signet</span>
@@ -332,7 +332,7 @@
     const featuredEl = document.getElementById("featured-grid");
     if (featuredEl) {
       featuredEl.innerHTML = `
-        <div class="sheet" style="margin-bottom:0">
+        <div class="sheet">
           <div class="sheet-head">
             <h3 class="sheet-title">#767 Plonky3 STARK Shielded MSC Lifecycle</h3>
             <span class="badge badge-brand">Public Signet</span>
@@ -342,7 +342,7 @@
           </div>
           ${renderDocFoot(shieldedDocs)}
         </div>
-        <div class="sheet" style="margin-bottom:0">
+        <div class="sheet">
           <div class="sheet-head">
             <h3 class="sheet-title">QSB (PQSB-SegWit) &amp; Test Addresses</h3>
             <span class="badge badge-ok">Hash-Based PQ</span>
@@ -432,7 +432,7 @@
           <span class="badge ${verdictClass}">${escapeHtml(verdict)}</span>
         </div>
         <div class="sheet-body">
-          ${summaryText ? `<p style="margin:0 0 14px;color:var(--muted)">${escapeHtml(summaryText)}</p>` : ""}
+          ${summaryText ? `<p class="summary-note">${escapeHtml(summaryText)}</p>` : ""}
           ${renderKvGrid([
             ["Mode", escapeHtml(carrier.mode_name || carrier.mode)],
             ["Property ID", `#${escapeHtml(carrier.property)}`],
@@ -570,7 +570,7 @@
       <div class="sheet">
         <div class="sheet-head">
           <h2 class="sheet-title">Verified Signet Transaction</h2>
-          <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px">
+          <div class="flex-badges">
             ${confBadge}
             ${txCrossUrl ? `<a class="btn btn-secondary btn-sm" target="_blank" rel="noopener" href="${escapeHtml(txCrossUrl)}">Cross-check on mempool.space &nearr;</a>` : ""}
           </div>
@@ -605,7 +605,7 @@
             ${omni ? `<span class="badge ${omni.valid ? "badge-ok" : "badge-err"}">${omni.valid ? "Valid" : "Invalid"}</span>` : `<span class="badge">Class C Decoded</span>`}
           </div>
           <div class="sheet-body">
-            ${mc.summary ? `<p style="margin:0 0 14px;color:var(--muted)">${escapeHtml(mc.summary)}</p>` : ""}
+            ${mc.summary ? `<p class="summary-note">${escapeHtml(mc.summary)}</p>` : ""}
             ${
               omni
                 ? renderKvGrid([
@@ -618,7 +618,7 @@
                   ])
                 : ""
             }
-            ${(mc.omni_class_c_payloads || []).length ? `<pre class="code-block" style="margin-top:12px;border-radius:10px">${escapeHtml(JSON.stringify(mc.omni_class_c_payloads, null, 2))}</pre>` : ""}
+            ${(mc.omni_class_c_payloads || []).length ? `<pre class="code-block code-block-spaced">${escapeHtml(JSON.stringify(mc.omni_class_c_payloads, null, 2))}</pre>` : ""}
           </div>
         </div>
       `;
@@ -639,7 +639,7 @@
             <span class="badge badge-ok">Hash-Based PQ Detected</span>
           </div>
           <div class="sheet-body">
-            <pre class="code-block" style="border-radius:10px">${escapeHtml(JSON.stringify(d.pqsb.detail || d.pqsb, null, 2))}</pre>
+            <pre class="code-block code-block-rounded">${escapeHtml(JSON.stringify(d.pqsb.detail || d.pqsb, null, 2))}</pre>
           </div>
         </div>
       `;
@@ -677,14 +677,14 @@
           <h3 class="sheet-title">Inputs (${(d.inputs || []).length}) &amp; Outputs (${(d.outputs || []).length})</h3>
         </div>
         <div class="sheet-body">
-          <div class="kv-key" style="margin-bottom:8px">Inputs</div>
-          <div class="table-wrap" style="margin-bottom:20px">
+          <div class="kv-key table-heading">Inputs</div>
+          <div class="table-wrap table-wrap-spaced">
             <table>
               <thead><tr><th>#</th><th>Prevout</th><th>Address</th><th>Type</th><th>Sats</th><th>Witness</th></tr></thead>
               <tbody>${inputRows}</tbody>
             </table>
           </div>
-          <div class="kv-key" style="margin-bottom:8px">Outputs</div>
+          <div class="kv-key table-heading">Outputs</div>
           <div class="table-wrap">
             <table>
               <thead><tr><th>#</th><th>Value</th><th>Type</th><th>Address</th></tr></thead>
@@ -736,7 +736,7 @@
               <span>${escapeHtml(d.address)}</span>
               ${copyBtn(d.address, "Copy Address")}
             </div>
-            <p style="margin:0;color:var(--muted)">${escapeHtml(d.note || "Wallet-side private address.")}</p>
+            <p class="summary-note-tight">${escapeHtml(d.note || "Wallet-side private address.")}</p>
           </div>
         </div>
       `;
@@ -799,7 +799,7 @@
             <span class="badge badge-brand">Omni / MSC</span>
           </div>
           <div class="sheet-body">
-            <pre class="code-block" style="border-radius:10px">${escapeHtml(JSON.stringify(d.mastercoin_balances, null, 2))}</pre>
+            <pre class="code-block code-block-rounded">${escapeHtml(JSON.stringify(d.mastercoin_balances, null, 2))}</pre>
           </div>
         </div>
       `;
@@ -811,14 +811,14 @@
           <h3 class="sheet-title">Unspent Outputs (${(d.utxos || []).length}) &amp; Recent History (${(d.transactions || []).length})</h3>
         </div>
         <div class="sheet-body">
-          <div class="kv-key" style="margin-bottom:8px">Unspent Outputs (UTXOs)</div>
-          <div class="table-wrap" style="margin-bottom:20px">
+          <div class="kv-key table-heading">Unspent Outputs (UTXOs)</div>
+          <div class="table-wrap table-wrap-spaced">
             <table>
               <thead><tr><th>Outpoint</th><th>Value</th><th>Local Node Verification</th></tr></thead>
               <tbody>${utxoRows || '<tr><td colspan="3" class="section-sub">No unspent outputs</td></tr>'}</tbody>
             </table>
           </div>
-          <div class="kv-key" style="margin-bottom:8px">Recent Transactions</div>
+          <div class="kv-key table-heading">Recent Transactions</div>
           <div class="table-wrap">
             <table>
               <thead><tr><th>TXID</th><th>Block</th><th>Local Node</th><th>Received (sats)</th><th>Spent (sats)</th><th>Notes</th></tr></thead>
@@ -994,11 +994,21 @@
 
   function route() {
     const h = location.hash || "";
+    const qp = new URLSearchParams(location.search || "").get("q");
+    const q = qp ? qp.trim() : "";
     let m;
     if ((m = h.match(/^#\/tx\/([0-9a-fA-F]{64})/))) {
       showTx(m[1]);
     } else if ((m = h.match(/^#\/address\/([a-zA-Z0-9]+)/))) {
       showAddress(m[1]);
+    } else if (q && /^[0-9a-fA-F]{64}$/.test(q)) {
+      const input = document.getElementById("q");
+      if (input) input.value = q;
+      showTx(q);
+    } else if (q && /^[a-zA-Z0-9]{14,120}$/.test(q)) {
+      const input = document.getElementById("q");
+      if (input) input.value = q;
+      showAddress(q);
     } else {
       currentTarget = "";
       highlightActiveFeatured();
@@ -1031,6 +1041,28 @@
         if (location.hash.startsWith("#/")) {
           ev.preventDefault();
           location.hash = "";
+        }
+      });
+    }
+
+    const menuBtn = document.getElementById("btn-menu");
+    const drawer = document.getElementById("mobile-drawer");
+    if (menuBtn && drawer) {
+      menuBtn.addEventListener("click", () => {
+        const open = drawer.classList.toggle("open");
+        menuBtn.setAttribute("aria-expanded", String(open));
+      });
+      drawer.querySelectorAll("a").forEach((link) => {
+        link.addEventListener("click", () => {
+          drawer.classList.remove("open");
+          menuBtn.setAttribute("aria-expanded", "false");
+        });
+      });
+      document.addEventListener("keydown", (ev) => {
+        if (ev.key === "Escape" && drawer.classList.contains("open")) {
+          drawer.classList.remove("open");
+          menuBtn.setAttribute("aria-expanded", "false");
+          menuBtn.focus();
         }
       });
     }

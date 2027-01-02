@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Your First PR — Mastercoin Docs</title>
+  <meta name="description" content="Practical onboarding guide to building, testing, and submitting a signed DCO pull request." />
+  <meta name="theme-color" content="#005b99" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="referrer" content="no-referrer" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'" />
+  <script src="/theme-init.js"></script>
+  <link rel="canonical" href="https://mastercoin.org/docs/first-pr.html" />
+  <meta property="og:type" content="article" />
+  <meta property="og:site_name" content="Mastercoin" />
+  <meta property="og:title" content="Your First PR — Mastercoin Docs" />
+  <meta property="og:description" content="Practical onboarding guide to building, testing, and submitting a signed DCO pull request." />
+  <meta property="og:url" content="https://mastercoin.org/docs/first-pr.html" />
+  <meta property="og:image" content="https://mastercoin.org/og/docs.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Your First PR — Mastercoin Docs" />
+  <meta name="twitter:description" content="Practical onboarding guide to building, testing, and submitting a signed DCO pull request." />
+  <meta name="twitter:image" content="https://mastercoin.org/og/docs.png" />
+  <link rel="apple-touch-icon" href="/logo-256.png" />
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="/styles.css?v=20270102c" />
+  <link rel="stylesheet" href="/docs/docs.css?v=20270102c" />
+</head>
+<body>
+<header class="nav-wrap">
+    <div class="container">
+      <nav class="nav" aria-label="Primary navigation">
+        <a class="brand" href="/">
+          <span class="brand-mark"><img src="/logo.svg" alt="Mastercoin emblem" width="32" height="32" /></span>
+          <span>Mastercoin</span>
+        </a>
+        <div class="nav-links">
+          <a href="/docs/" aria-current="page">Docs</a>
+          <a href="/updates/">Updates</a>
+          <a href="/download.html">Download</a>
+          <a href="/security.html">Security</a>
+          <a href="/contribute.html">Contribute</a>
+          <a href="https://signet.mastercoin.org/">Signet</a>
+        </div>
+        <div class="nav-actions">
+          <button type="button" class="icon-btn" id="btn-theme" aria-label="Switch color theme" title="Switch color theme">
+            <svg class="icon-sun" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4"></circle>
+              <path d="M12 2.5v2M12 19.5v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2.5 12h2M19.5 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+            </svg>
+            <svg class="icon-moon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true">
+              <path d="M15.2 3.2A8.8 8.8 0 1 0 20.8 15 7 7 0 0 1 15.2 3.2z"></path>
+            </svg>
+          </button>
+          <a class="btn btn-primary btn-wallet-nav" href="https://wallet.mastercoin.org/">Open Wallet</a>
+          <button type="button" class="icon-btn menu-toggle" id="btn-menu" aria-label="Toggle menu" aria-expanded="false" aria-controls="mobile-drawer">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+              <path d="M4 7h16M4 12h16M4 17h16"></path>
+            </svg>
+          </button>
+        </div>
+      </nav>
+    </div>
+    <div class="mobile-drawer" id="mobile-drawer">
+      <a href="/">Overview</a>
+      <a href="/docs/">Docs &amp; Specs</a>
+      <a href="/updates/">Updates</a>
+      <a href="/download.html">Download</a>
+      <a href="/security.html">Security &amp; PGP</a>
+      <a href="/integrate.html">Integrate</a>
+      <a href="/contribute.html">Contribute</a>
+      <a href="/contributors.html">Hall of Contributors</a>
+      <a href="/status.html">Live Status</a>
+      <span class="mobile-drawer-sep">Apps &amp; Live Networks</span>
+      <a href="https://wallet.mastercoin.org/">Web Wallet →</a>
+      <a href="https://faucet.mastercoin.org/">Signet Faucet →</a>
+      <a href="https://signet.mastercoin.org/">Signet Verifier →</a>
+      <a href="https://records-demo.mastercoin.org/">Record Vault Demo →</a>
+    </div>
+  </header>
+  <main id="top">
+    <div class="container">
+      <div class="doc-layout">
+        <article class="doc-article">
+          <nav class="doc-crumb" aria-label="Breadcrumb">
+            <a href="/">mastercoin.org</a><span>/</span><a href="/docs/">Docs</a><span>/</span><span>Guides &amp; Security</span>
+          </nav>
+          <div class="doc-meta-bar">
+            <span><strong>Guides &amp; Security</strong></span>
+            <span>~2 min read</span>
+            <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/FIRST-PR.md" target="_blank" rel="noopener">Source on GitHub →</a>
+          </div>
+          <div class="doc-body">
+<p>Your first PR in 30 minutes</p>
+<hr />
+<p>A short path from a fresh clone to an open pull request. It uses the <code>std</code>-only Rust workspace, so you do <strong>not</strong> need to build the C++ daemon or Mastercoin-Qt. Read <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener">undefined</a> for the full rules; this page is the quick route through them.</p>
+<p>You need: <code>git</code>, a GitHub account, and a current stable Rust toolchain (<code>rustc</code> / <code>cargo</code>, from https://rustup.rs).</p>
+<ol><li>Clone (about 2 minutes)</li></ol>
+<hr />
+<div class="doc-code-wrap"><div class="doc-code-lang">sh</div><pre><code>git clone https://github.com/&lt;your-username&gt;/mastercoin-core.git
+cd mastercoin-core
+git remote add upstream https://github.com/mastercoin-MSC/mastercoin-core.git
+git fetch upstream
+git switch -c my-first-pr upstream/main</code></pre></div>
+<p>If you have not forked yet, fork <a href="https://github.com/mastercoin-MSC/mastercoin-core" target="_blank" rel="noopener">undefined</a> on GitHub first, then clone your fork.</p>
+<ol><li>Build and test the Rust workspace (about 5-10 minutes)</li></ol>
+<hr />
+<div class="doc-code-wrap"><div class="doc-code-lang">sh</div><pre><code>cargo test --release --manifest-path rust/Cargo.toml</code></pre></div>
+<p>The workspace has zero external <code>crates.io</code> dependencies, so this works offline after the clone. Always pass <code>--release</code>: the pure-Rust big-integer crypto is much slower in a debug build. If this passes on unmodified <code>main</code>, your setup is ready.</p>
+<ol><li>Pick a good first issue (about 5 minutes)</li></ol>
+<hr />
+<p>Browse the open issues labeled <a href="https://github.com/mastercoin-MSC/mastercoin-core/labels/good%20first%20issue" target="_blank" rel="noopener">undefined</a>. Prefer one that touches <code>rust/</code>, tests, or documentation, since those do not need the C++ build. Check the issue's comments and open pull requests first so you don't duplicate work in progress. No need to claim an issue. Open a PR when it's ready; the first good PR gets reviewed. Want to team up? Coordinate in the issue thread or Discussions before submitting. See <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener">undefined</a>.</p>
+<ol><li>Make the change and verify it (about 10 minutes)</li></ol>
+<hr />
+<p>Keep the change scoped to the issue. Run the verification command the issue names, or, for Rust workspace work:</p>
+<div class="doc-code-wrap"><div class="doc-code-lang">sh</div><pre><code>cargo test --release --manifest-path rust/Cargo.toml</code></pre></div>
+<p>Note the exact pass/fail/skip counts; you will paste them into the PR.</p>
+<ol><li>Commit with DCO sign-off</li></ol>
+<hr />
+<div class="doc-code-wrap"><div class="doc-code-lang">sh</div><pre><code>git add -A
+git commit -s -m &quot;mastercoin-wire: add &lt;what changed&gt; (#&lt;issue&gt;)&quot;</code></pre></div>
+<p><code>-s</code> adds the <code>Signed-off-by:</code> line required by the Developer Certificate of Origin (https://developercertificate.org/). There is no CLA. If you used an AI agent or tool, say so in the PR, as described in <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/CONTRIBUTING.md#ai-assisted-contributions" target="_blank" rel="noopener">undefined</a>.</p>
+<ol><li>Open the pull request</li></ol>
+<hr />
+<div class="doc-code-wrap"><div class="doc-code-lang">sh</div><pre><code>git push -u origin my-first-pr</code></pre></div>
+<p>Open the PR against <code>main</code> in <code>mastercoin-MSC/mastercoin-core</code> and fill in the pull request template: summary, related issue (<code>Closes #&lt;issue&gt;</code>), and your test counts. Questions are welcome in <a href="https://github.com/mastercoin-MSC/mastercoin-core/discussions" target="_blank" rel="noopener">GitHub Discussions</a>.</p>
+<p>If CI shows a failure, compare it with <code>main</code> first: a failure that already exists on <code>main</code> is not caused by your change. Say so in the PR (&quot;zero new failures versus <code>main</code> baseline at <code>&lt;sha&gt;</code>&quot;).</p>
+          </div>
+<nav class="doc-pager" aria-label="Adjacent documents">
+      <a class="doc-pager-link" href="/docs/security-review-checklist.html"><span class="doc-pager-label">← Previous</span><span class="doc-pager-title">Security Review Checklist</span></a>
+      <span></span>
+    </nav>
+        </article>
+
+      </div>
+    </div>
+  </main>
+<footer>
+    <div class="container">
+      <div class="footer-grid">
+        <div>
+          <div class="brand footer-brand">
+            <span class="brand-mark"><img src="/logo.svg" alt="Mastercoin emblem" width="28" height="28" /></span>
+            <span>Mastercoin</span>
+          </div>
+          <p class="footer-copy">
+            Bitcoin's original token protocol (founded 2013, formerly Omni Layer). Maintained in the open with MIT-licensed C++ consensus and zero-dependency Rust tooling.
+          </p>
+          <div class="footer-social">
+            <a class="footer-social-link" href="https://github.com/mastercoin-MSC" target="_blank" rel="noopener" aria-label="Mastercoin on GitHub">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M12 .5a12 12 0 0 0-3.79 23.39c.6.11.82-.26.82-.58v-2.04c-3.34.73-4.04-1.61-4.04-1.61-.55-1.39-1.34-1.76-1.34-1.76-1.09-.75.08-.73.08-.73 1.2.09 1.84 1.24 1.84 1.24 1.07 1.84 2.81 1.31 3.5 1 .11-.78.42-1.31.76-1.61-2.66-.3-5.47-1.33-5.47-5.93 0-1.31.47-2.38 1.24-3.22-.13-.3-.54-1.52.12-3.18 0 0 1.01-.32 3.3 1.23a11.5 11.5 0 0 1 6 0c2.29-1.55 3.3-1.23 3.3-1.23.66 1.66.25 2.88.12 3.18.77.84 1.24 1.91 1.24 3.22 0 4.61-2.81 5.63-5.48 5.92.43.37.81 1.1.81 2.22v3.29c0 .32.22.7.82.58A12 12 0 0 0 12 .5z"/></svg>
+            </a>
+            <a class="footer-social-link" href="https://discord.gg/MDj3gHpMA9" target="_blank" rel="noopener" aria-label="Mastercoin Discord">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M20.32 4.37A19.8 19.8 0 0 0 15.43 2.85a.07.07 0 0 0-.08.04c-.21.38-.44.87-.61 1.25a18.3 18.3 0 0 0-5.49 0 12.6 12.6 0 0 0-.62-1.25.08.08 0 0 0-.08-.04A19.7 19.7 0 0 0 3.68 4.37a.07.07 0 0 0-.03.03C.53 9.05-.32 13.58.1 18.06a.08.08 0 0 0 .03.06 19.9 19.9 0 0 0 5.99 3.03.08.08 0 0 0 .08-.03c.46-.63.87-1.3 1.23-1.99a.08.08 0 0 0-.04-.11 13.1 13.1 0 0 1-1.87-.89.08.08 0 0 1-.01-.13c.13-.09.25-.19.37-.29a.07.07 0 0 1 .08-.01c3.93 1.79 8.18 1.79 12.06 0a.07.07 0 0 1 .08.01c.12.1.25.2.37.29a.08.08 0 0 1-.01.13c-.6.35-1.22.64-1.87.89a.08.08 0 0 0-.04.11c.36.7.77 1.36 1.22 1.99a.08.08 0 0 0 .08.03 19.8 19.8 0 0 0 6-3.03.08.08 0 0 0 .03-.06c.5-5.18-.84-9.68-3.55-13.66a.06.06 0 0 0-.03-.03zM8.02 15.33c-1.18 0-2.16-1.08-2.16-2.42 0-1.33.96-2.42 2.16-2.42 1.21 0 2.18 1.1 2.16 2.42 0 1.34-.96 2.42-2.16 2.42zm7.97 0c-1.18 0-2.16-1.08-2.16-2.42 0-1.33.96-2.42 2.16-2.42 1.21 0 2.18 1.1 2.16 2.42 0 1.34-.95 2.42-2.16 2.42z"/></svg>
+            </a>
+          </div>
+        </div>
+        <div class="footer-cols">
+          <div class="footer-col">
+            <h4>Site</h4>
+            <a href="/docs/">Docs &amp; Specs</a>
+            <a href="/updates/">Updates</a>
+            <a href="/download.html">Download</a>
+            <a href="/security.html">Security &amp; PGP</a>
+            <a href="/status.html">Live Status</a>
+          </div>
+          <div class="footer-col">
+            <h4>Build</h4>
+            <a href="/contribute.html">Contribute</a>
+            <a href="/integrate.html">Integrate</a>
+            <a href="/contributors.html">Hall of Contributors</a>
+            <a href="https://github.com/mastercoin-MSC/mastercoin-core" target="_blank" rel="noopener">GitHub</a>
+            <a href="https://github.com/mastercoin-MSC/mastercoin-core/releases" target="_blank" rel="noopener">Releases</a>
+          </div>
+          <div class="footer-col">
+            <h4>Live Apps</h4>
+            <a href="https://wallet.mastercoin.org/">Web Wallet</a>
+            <a href="https://signet.mastercoin.org/">Signet Verifier</a>
+            <a href="https://faucet.mastercoin.org/">Signet Faucet</a>
+            <a href="https://records-demo.mastercoin.org/">Records Demo</a>
+            <a href="/updates/feed.xml">Atom Feed</a>
+          </div>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span>© 2013–2027 Mastercoin Core contributors · MIT License · Zero analytics or trackers.</span>
+        <a href="#top">Back to top ↑</a>
+      </div>
+    </div>
+  </footer>
+  <script src="/updates/theme.js?v=20270102c"></script>
+  <script src="/ux.js?v=20270102c"></script>
+  <script src="/docs/docs.js?v=20270102c"></script>
+</body>
+</html>

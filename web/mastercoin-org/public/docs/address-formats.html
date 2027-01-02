@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Address Formats — Mastercoin Docs</title>
+  <meta name="description" content="Legacy Bitcoin addresses, Taproot, QSB, and Mastercoin-specific address encoding reference." />
+  <meta name="theme-color" content="#005b99" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="referrer" content="no-referrer" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'" />
+  <script src="/theme-init.js"></script>
+  <link rel="canonical" href="https://mastercoin.org/docs/address-formats.html" />
+  <meta property="og:type" content="article" />
+  <meta property="og:site_name" content="Mastercoin" />
+  <meta property="og:title" content="Address Formats — Mastercoin Docs" />
+  <meta property="og:description" content="Legacy Bitcoin addresses, Taproot, QSB, and Mastercoin-specific address encoding reference." />
+  <meta property="og:url" content="https://mastercoin.org/docs/address-formats.html" />
+  <meta property="og:image" content="https://mastercoin.org/og/docs.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Address Formats — Mastercoin Docs" />
+  <meta name="twitter:description" content="Legacy Bitcoin addresses, Taproot, QSB, and Mastercoin-specific address encoding reference." />
+  <meta name="twitter:image" content="https://mastercoin.org/og/docs.png" />
+  <link rel="apple-touch-icon" href="/logo-256.png" />
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="/styles.css?v=20270102c" />
+  <link rel="stylesheet" href="/docs/docs.css?v=20270102c" />
+</head>
+<body>
+<header class="nav-wrap">
+    <div class="container">
+      <nav class="nav" aria-label="Primary navigation">
+        <a class="brand" href="/">
+          <span class="brand-mark"><img src="/logo.svg" alt="Mastercoin emblem" width="32" height="32" /></span>
+          <span>Mastercoin</span>
+        </a>
+        <div class="nav-links">
+          <a href="/docs/" aria-current="page">Docs</a>
+          <a href="/updates/">Updates</a>
+          <a href="/download.html">Download</a>
+          <a href="/security.html">Security</a>
+          <a href="/contribute.html">Contribute</a>
+          <a href="https://signet.mastercoin.org/">Signet</a>
+        </div>
+        <div class="nav-actions">
+          <button type="button" class="icon-btn" id="btn-theme" aria-label="Switch color theme" title="Switch color theme">
+            <svg class="icon-sun" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4"></circle>
+              <path d="M12 2.5v2M12 19.5v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2.5 12h2M19.5 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+            </svg>
+            <svg class="icon-moon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true">
+              <path d="M15.2 3.2A8.8 8.8 0 1 0 20.8 15 7 7 0 0 1 15.2 3.2z"></path>
+            </svg>
+          </button>
+          <a class="btn btn-primary btn-wallet-nav" href="https://wallet.mastercoin.org/">Open Wallet</a>
+          <button type="button" class="icon-btn menu-toggle" id="btn-menu" aria-label="Toggle menu" aria-expanded="false" aria-controls="mobile-drawer">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+              <path d="M4 7h16M4 12h16M4 17h16"></path>
+            </svg>
+          </button>
+        </div>
+      </nav>
+    </div>
+    <div class="mobile-drawer" id="mobile-drawer">
+      <a href="/">Overview</a>
+      <a href="/docs/">Docs &amp; Specs</a>
+      <a href="/updates/">Updates</a>
+      <a href="/download.html">Download</a>
+      <a href="/security.html">Security &amp; PGP</a>
+      <a href="/integrate.html">Integrate</a>
+      <a href="/contribute.html">Contribute</a>
+      <a href="/contributors.html">Hall of Contributors</a>
+      <a href="/status.html">Live Status</a>
+      <span class="mobile-drawer-sep">Apps &amp; Live Networks</span>
+      <a href="https://wallet.mastercoin.org/">Web Wallet →</a>
+      <a href="https://faucet.mastercoin.org/">Signet Faucet →</a>
+      <a href="https://signet.mastercoin.org/">Signet Verifier →</a>
+      <a href="https://records-demo.mastercoin.org/">Record Vault Demo →</a>
+    </div>
+  </header>
+  <main id="top">
+    <div class="container">
+      <div class="doc-layout">
+        <article class="doc-article">
+          <nav class="doc-crumb" aria-label="Breadcrumb">
+            <a href="/">mastercoin.org</a><span>/</span><a href="/docs/">Docs</a><span>/</span><span>Protocol &amp; Consensus</span>
+          </nav>
+          <div class="doc-meta-bar">
+            <span><strong>Protocol &amp; Consensus</strong></span>
+            <span>~5 min read</span>
+            <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/ADDRESS-FORMATS.md" target="_blank" rel="noopener">Source on GitHub →</a>
+          </div>
+          <div class="doc-body">
+<h1 id="mastercoin-address-formats-when-to-use-each-one">Mastercoin Address Formats &amp; When to Use Each One</h1>
+<p>Mastercoin Core is <strong>one protocol layer anchored to Bitcoin L1</strong> with trustless atomic-swap and STARK bridges outward to other chains. Users only need <strong>one simple rule</strong> across the entire stack:</p>
+<blockquote><p><strong>One Simple Rule:</strong><br />- <strong>Public Bitcoin / Omni L1:</strong> classical Bitcoin <strong><code>1...</code> / <code>3...</code></strong> (Signet: <code>m...</code>, <code>n...</code>, <code>2...</code>).<br />- <strong>L1 Quantum-Safe Vault (#65 PQSB):</strong> Bitcoin P2SH-P2WSH <strong><code>3...</code></strong> (Signet: <code>2...</code>) — grinding applies only at this L1 vault door.<br />- <strong>Everyday Private, Quantum-Safe Mastercoin Transfers (#751 Plonky3 STARK):</strong> unified Bech32m <strong><code>msc1...</code></strong> (Signet: <strong><code>smsc1...</code></strong>, Testnet: <strong><code>tmsc1...</code></strong>, Regtest: <strong><code>rmsc1...</code></strong>) — compact (63–64 chars <code>v0</code>; 116–117 chars <code>v1</code> with <code>#271</code> MCQR), zero grinding, zero central pool server.</p></blockquote>
+<p>For the normative Bech32m wire format, payload versions (<code>v0</code> / <code>v1</code>), and test vectors, see <strong><a href="/docs/unified-msc1.html">UNIFIED-MSC1-ADDRESS-SPEC.md</a></strong>.</p>
+<hr />
+<h2 id="quick-reference-matrix">Quick Reference Matrix</h2>
+<div class="table-scroll"><table><thead><tr><th>Layer / Rail</th><th>Mainnet</th><th>Signet</th><th>Testnet</th><th>Regtest</th><th>Typical Length</th><th>Central Pool Needed?</th><th>Milestone / Tooling</th></tr></thead><tbody><tr><td><strong>Public L1 Bitcoin &amp; Omni/MSC</strong> <em>(Class C <code>OP_RETURN</code>)</em></td><td><code>1...</code>, <code>3...</code> <em>(prefer classical for Omni recipients)</em>; <code>bc1...</code> for BTC</td><td><code>m...</code>, <code>n...</code>, <code>2...</code>; <code>tb1...</code> for sBTC</td><td><code>m...</code>, <code>n...</code>, <code>2...</code>; <code>tb1...</code></td><td><code>m...</code>, <code>n...</code>, <code>2...</code>; <code>bcrt1...</code></td><td>26–62 chars</td><td>No (on-chain L1)</td><td><code>omnicored</code> / <code>Mastercoin-Qt</code> / <code>mastercoin-tx</code></td></tr>
+<tr><td><strong>L1 Quantum-Safe Vault (PQSB-SegWit)</strong></td><td><code>3...</code> <em>(P2SH-P2WSH lock)</em></td><td><code>2...</code> <em>(P2SH-P2WSH lock)</em></td><td><code>2...</code></td><td><code>2...</code></td><td>34–35 chars</td><td>No (on-chain L1, standard relay)</td><td><strong>Issue #65</strong> · <code>mastercoin-pqsb</code> (<code>bits80</code> / <code>bits96</code>)</td></tr>
+<tr><td><strong>Everyday Private, Quantum-Safe Mastercoin</strong> <em>(pool-less Plonky3 STARK + optional MCQR)</em></td><td><strong><code>msc1...</code></strong> <em>(parked behind <code>#306</code> / activation gate)</em></td><td><strong><code>smsc1...</code></strong></td><td><strong><code>tmsc1...</code></strong></td><td><strong><code>rmsc1...</code></strong></td><td><strong>63–64 chars (<code>v0</code>)</strong> / <strong>116–117 chars (<code>v1</code>)</strong></td><td><strong>No</strong> (Taproot commit/reveal verified by <code>omnicored</code> consensus via #767)</td><td><strong>Issue #751</strong> · <code>mastercoin-private-sender</code> · <code>mastercoin-wire::unified_addr</code></td></tr>
+<tr><td><strong>L1 Config A QSB (bare-script, gated)</strong></td><td><code>qs1...</code></td><td><code>qst1...</code></td><td><code>qst1...</code></td><td><code>qsrt1...</code></td><td>~42–62 chars</td><td>No (gated behind <code>QSB_BLOCK</code>)</td><td><code>omnicored</code> QSB RPCs (<code>NEVER_ACTIVATED_BLOCK</code> on mainnet)</td></tr></tbody></table></div>
+<blockquote><p><strong>Pre-Mainnet Naming Cleanup (27 Dec 2026):</strong><br />- Separate <code>mscp1...</code> / <code>smscp1...</code> / <code>tmscp1...</code> / <code>rmscp1...</code> and <code>mscq1...</code> prefixes are <strong>retired and removed</strong>. Mastercoin exposes <strong>one</strong> user-facing <code>msc1...</code> prefix family (<code>msc1</code> / <code>smsc1</code> / <code>tmsc1</code> / <code>rmsc1</code>) with an explicit payload version byte (<code>v0</code> = compact <code>#751</code> Plonky3 STARK; <code>v1</code> = unified <code>#751</code> STARK + <code>#271</code> MCQR).<br />- The legacy/deferred ~2,050-char off-chain federation-pool prototype (<code>rust/crates/mastercoin-shielded/src/subaddress.rs</code>) is <strong>moved off <code>msc1...</code></strong> to internal Phase-2-prototype prefixes (<code>mscpool1...</code> / <code>smscpool1...</code> / <code>tmscpool1...</code> / <code>rmscpool1...</code>) so users never confuse a ~2,050-char prototype pool string with an everyday <code>msc1...</code> address.</p></blockquote>
+<hr />
+<h2 id="which-address-do-i-give-someone">Which Address Do I Give Someone?</h2>
+<ol><li><strong>Sending or receiving ordinary public L1 MSC / Omni tokens?</strong> Give a <strong>classical Bitcoin address</strong> (<code>1...</code> or <code>3...</code> on Mainnet; <code>m...</code>, <code>n...</code>, or <code>2...</code> on Signet). On L1, Omni Class C tokens ride on top of standard Bitcoin transactions — your Bitcoin address <em>is</em> your public Mastercoin address. - <em>Class C pitfall:</em> Mainnet Omni <code>v0.12.0.1</code> ignores SegWit/Taproot (<code>bc1q...</code> / <code>bc1p...</code>) reference outputs, picks the <strong>highest-<code>vout</code></strong> spendable output as recipient, and explicitly skips <code>ExodusAddress</code> (<code>1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P</code> / <code>mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv</code>).</li><li><strong>Locking BTC / MSC in a #65 Quantum-Safe L1 Vault (<code>mastercoin-pqsb</code>)?</strong> Use <strong>Bitcoin P2SH (<code>3...</code> Mainnet / <code>2...</code> Signet)</strong> — <strong>never</strong> <code>msc1...</code> or <code>smsc1...</code>. - <strong>How standard BTC becomes quantum-safe:</strong> Bitcoin coins are only as safe as the script locking them. Locking ordinary BTC (and optional ceremonial Property 1 MSC) into a PQSB-SegWit <code>3...</code> vault locks it behind a 2,526-byte hash-based Bitcoin Script (~150-bit quantum security at rest, <code>bits80</code> / <code>bits96</code> hash-grind protection in flight) with <strong>no Bitcoin soft fork required</strong>. - <strong>One-time-use rule:</strong> Every PQSB lock retires on its first spend attempt (burn before grind). Wait for <strong>≥ 1 confirmation</strong> on funding before grinding, and never reuse a spent lock address.</li><li><strong>Sending or receiving everyday private, quantum-safe Mastercoin transfers (#751)?</strong> Give your unified <strong><code>msc1...</code></strong> address (Mainnet, once activated) or <strong><code>smsc1...</code></strong> address (Signet rehearsal, live today via <code>mastercoin-private-sender pq-shielded-receive</code>). - <strong>Zero central pool server:</strong> Verified natively by any synced Signet <code>omnicored</code> node running <code>main</code> (#767) via standard Taproot <code>commit_tx</code> + <code>reveal_tx</code>. - <strong>Strict network isolation:</strong> <code>msc1...</code> (Mainnet), <code>smsc1...</code> (Signet), <code>tmsc1...</code> (Testnet), and <code>rmsc1...</code> (Regtest) are mutually incompatible — a Signet address will never decode on Mainnet, Testnet, or Regtest. - <strong>Compact &amp; QR-friendly:</strong> <code>v0</code> (<code>0x00 || pk_hash</code>) is 63–64 chars (fits a small single-frame QR code); <code>v1</code> (<code>0x01 || pk_hash || mcqr_scheme || mcqr_pq_root</code>) is 116–117 chars and is accepted transparently by all <code>#751</code> senders. - Because transfers are private on-chain, the sender passes the recipient the <code>--out</code> note packet file so the receiver can import it via <code>pq-shielded-import-note</code>.</li></ol>
+<hr />
+<h2 id="cross-rail-auto-shield-routing-into-msc1">Cross-Rail Auto-Shield Routing into <code>msc1...</code></h2>
+<blockquote><p><strong>Proposed design only.</strong> The URI codec in <code>mastercoin-wire</code> (<code>parse_mastercoin_uri</code> / <code>encode_mastercoin_uri</code>) exists. <code>wallet.mastercoin.org</code>, <code>Mastercoin-Qt</code>, and <code>mastercoin-tx</code> do <strong>not</strong> implement the routing paths below. Treat this section as a design target, not current wallet behaviour.</p></blockquote>
+<p>The design goal is for <code>msc1...</code> (Signet: <code>smsc1...</code>, Testnet: <code>tmsc1...</code>, Regtest: <code>rmsc1...</code>) to become the <strong>single universal destination</strong> across rails. Normative routing, URI grammar, and fail-closed invariants live in <strong><a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/CROSS-RAIL-MSC1-ROUTING-SPEC.md" target="_blank" rel="noopener">CROSS-RAIL-MSC1-ROUTING-SPEC.md</a></strong>.</p>
+<ul><li><strong>Intended Mastercoin-aware wallet flow</strong> (not implemented): a future wallet would accept a pasted <code>msc1...</code>.</li><li>From L1 BTC/MSC: a direct shield deposit into the recipient's <code>msc1...</code> note.</li><li>From cross-chain rails such as XMR, EVM/USDT, or Lightning: an RFQ maker would settle into the recipient's <code>msc1...</code> note. This spec does <strong>not</strong> define an atomic lock-to-note mechanism, so that path is not trustless.</li><li><strong>Intended legacy fallback</strong> (not implemented in wallets): publish <code>mastercoin:msc1...?fallback=&lt;3.../1...&gt;</code>. Outside wallets that reject <code>msc1...</code> would pay a classical P2PKH/P2SH L1 address. Native witness fallbacks (<code>bc1...</code> / <code>tb1...</code> / <code>bcrt1...</code>) are forbidden because Mainnet Omni <code>v0.12.0.1</code> ignores SegWit/Taproot reference outputs. The codec checks network match and address type only; it does <strong>not</strong> bind the fallback address to the <code>msc1...</code> recipient.</li></ul>
+<hr />
+<h2 id="internal-deferred-phase-2-pool-prototype-not-for-everyday-users">Internal / Deferred Phase-2 Pool Prototype (Not for Everyday Users)</h2>
+<div class="table-scroll"><table><thead><tr><th>Internal Prototype Format</th><th>Prefixes</th><th>Length</th><th>Status</th></tr></thead><tbody><tr><td><strong>Off-Chain Hybrid-PQ Pool Prototype</strong> (<code>mastercoin-shielded</code>, ML-KEM-768 + secp256k1)</td><td><code>mscpool1...</code> (Mainnet, internal) · <code>smscpool1...</code> (Signet) · <code>tmscpool1...</code> (Testnet) · <code>rmscpool1...</code> (Regtest)</td><td>~2,015–2,017 chars</td><td><strong>Internal / Deferred Phase-2 Prototype only.</strong> Requires a shared <code>mastercoin-shielded-pool</code> server (e.g., over Tor <code>.onion</code>) and uses 4-byte SHA-256d/SHA3-256 checksums. Moved off <code>msc1...</code> per <a href="/docs/unified-msc1.html">UNIFIED-MSC1-ADDRESS-SPEC.md</a> so <code>msc1...</code> belongs solely to the pool-less <code>#751</code> rail.</td></tr></tbody></table></div>
+<hr />
+<h2 id="related-specifications">Related Specifications</h2>
+<ul><li><a href="/docs/unified-msc1.html">UNIFIED-MSC1-ADDRESS-SPEC.md</a> — Normative <code>msc1</code> / <code>smsc1</code> / <code>tmsc1</code> / <code>rmsc1</code> Bech32m spec, payload registry, deprecation plan &amp; 41 verified test vectors</li><li><a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/CROSS-RAIL-MSC1-ROUTING-SPEC.md" target="_blank" rel="noopener">CROSS-RAIL-MSC1-ROUTING-SPEC.md</a> — Cross-rail auto-shield routing into <code>msc1...</code>, unified <code>mastercoin:</code> payment URI grammar, and fail-closed network matching</li><li><a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/PQSB-SIGNET-REHEARSAL-65.md" target="_blank" rel="noopener">PQSB-SIGNET-REHEARSAL-65.md</a> — #65 PQSB-SegWit L1 vault (<code>3...</code> / <code>2...</code>) &amp; mainnet guardrails</li><li><a href="/docs/stark-private-transfer.html">STARK-PRIVATE-TRANSFER-SPEC.md</a> — #751 pool-less Plonky3 STARK private transfer protocol</li><li><a href="/docs/privacy-foundation.html">PRIVACY-FOUNDATION.md</a> — Deferred Phase-2 <code>mastercoin-shielded</code> pool architecture</li><li><a href="/docs/qsb-adoption.html">QSB-ADOPTION.md</a> — Config A QSB (<code>qs1...</code> / <code>qsb1...</code>) design</li></ul>
+          </div>
+<nav class="doc-pager" aria-label="Adjacent documents">
+      <a class="doc-pager-link" href="/docs/mastercoin-spec.html"><span class="doc-pager-label">← Previous</span><span class="doc-pager-title">Mastercoin Protocol Specification</span></a>
+      <a class="doc-pager-link doc-pager-next" href="/docs/unified-msc1.html"><span class="doc-pager-label">Next →</span><span class="doc-pager-title">Unified msc1 Address Spec</span></a>
+    </nav>
+        </article>
+<aside class="doc-toc" aria-label="On this page"><p class="doc-toc-title">On this page</p><ul><li><a href="#quick-reference-matrix">Quick Reference Matrix</a></li>
+<li><a href="#which-address-do-i-give-someone">Which Address Do I Give Someone?</a></li>
+<li><a href="#cross-rail-auto-shield-routing-into-msc1">Cross-Rail Auto-Shield Routing into msc1...</a></li>
+<li><a href="#internal-deferred-phase-2-pool-prototype-not-for-everyday-users">Internal / Deferred Phase-2 Pool Prototype (Not for Everyday Users)</a></li>
+<li><a href="#related-specifications">Related Specifications</a></li></ul></aside>
+      </div>
+    </div>
+  </main>
+<footer>
+    <div class="container">
+      <div class="footer-grid">
+        <div>
+          <div class="brand footer-brand">
+            <span class="brand-mark"><img src="/logo.svg" alt="Mastercoin emblem" width="28" height="28" /></span>
+            <span>Mastercoin</span>
+          </div>
+          <p class="footer-copy">
+            Bitcoin's original token protocol (founded 2013, formerly Omni Layer). Maintained in the open with MIT-licensed C++ consensus and zero-dependency Rust tooling.
+          </p>
+          <div class="footer-social">
+            <a class="footer-social-link" href="https://github.com/mastercoin-MSC" target="_blank" rel="noopener" aria-label="Mastercoin on GitHub">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M12 .5a12 12 0 0 0-3.79 23.39c.6.11.82-.26.82-.58v-2.04c-3.34.73-4.04-1.61-4.04-1.61-.55-1.39-1.34-1.76-1.34-1.76-1.09-.75.08-.73.08-.73 1.2.09 1.84 1.24 1.84 1.24 1.07 1.84 2.81 1.31 3.5 1 .11-.78.42-1.31.76-1.61-2.66-.3-5.47-1.33-5.47-5.93 0-1.31.47-2.38 1.24-3.22-.13-.3-.54-1.52.12-3.18 0 0 1.01-.32 3.3 1.23a11.5 11.5 0 0 1 6 0c2.29-1.55 3.3-1.23 3.3-1.23.66 1.66.25 2.88.12 3.18.77.84 1.24 1.91 1.24 3.22 0 4.61-2.81 5.63-5.48 5.92.43.37.81 1.1.81 2.22v3.29c0 .32.22.7.82.58A12 12 0 0 0 12 .5z"/></svg>
+            </a>
+            <a class="footer-social-link" href="https://discord.gg/MDj3gHpMA9" target="_blank" rel="noopener" aria-label="Mastercoin Discord">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M20.32 4.37A19.8 19.8 0 0 0 15.43 2.85a.07.07 0 0 0-.08.04c-.21.38-.44.87-.61 1.25a18.3 18.3 0 0 0-5.49 0 12.6 12.6 0 0 0-.62-1.25.08.08 0 0 0-.08-.04A19.7 19.7 0 0 0 3.68 4.37a.07.07 0 0 0-.03.03C.53 9.05-.32 13.58.1 18.06a.08.08 0 0 0 .03.06 19.9 19.9 0 0 0 5.99 3.03.08.08 0 0 0 .08-.03c.46-.63.87-1.3 1.23-1.99a.08.08 0 0 0-.04-.11 13.1 13.1 0 0 1-1.87-.89.08.08 0 0 1-.01-.13c.13-.09.25-.19.37-.29a.07.07 0 0 1 .08-.01c3.93 1.79 8.18 1.79 12.06 0a.07.07 0 0 1 .08.01c.12.1.25.2.37.29a.08.08 0 0 1-.01.13c-.6.35-1.22.64-1.87.89a.08.08 0 0 0-.04.11c.36.7.77 1.36 1.22 1.99a.08.08 0 0 0 .08.03 19.8 19.8 0 0 0 6-3.03.08.08 0 0 0 .03-.06c.5-5.18-.84-9.68-3.55-13.66a.06.06 0 0 0-.03-.03zM8.02 15.33c-1.18 0-2.16-1.08-2.16-2.42 0-1.33.96-2.42 2.16-2.42 1.21 0 2.18 1.1 2.16 2.42 0 1.34-.96 2.42-2.16 2.42zm7.97 0c-1.18 0-2.16-1.08-2.16-2.42 0-1.33.96-2.42 2.16-2.42 1.21 0 2.18 1.1 2.16 2.42 0 1.34-.95 2.42-2.16 2.42z"/></svg>
+            </a>
+          </div>
+        </div>
+        <div class="footer-cols">
+          <div class="footer-col">
+            <h4>Site</h4>
+            <a href="/docs/">Docs &amp; Specs</a>
+            <a href="/updates/">Updates</a>
+            <a href="/download.html">Download</a>
+            <a href="/security.html">Security &amp; PGP</a>
+            <a href="/status.html">Live Status</a>
+          </div>
+          <div class="footer-col">
+            <h4>Build</h4>
+            <a href="/contribute.html">Contribute</a>
+            <a href="/integrate.html">Integrate</a>
+            <a href="/contributors.html">Hall of Contributors</a>
+            <a href="https://github.com/mastercoin-MSC/mastercoin-core" target="_blank" rel="noopener">GitHub</a>
+            <a href="https://github.com/mastercoin-MSC/mastercoin-core/releases" target="_blank" rel="noopener">Releases</a>
+          </div>
+          <div class="footer-col">
+            <h4>Live Apps</h4>
+            <a href="https://wallet.mastercoin.org/">Web Wallet</a>
+            <a href="https://signet.mastercoin.org/">Signet Verifier</a>
+            <a href="https://faucet.mastercoin.org/">Signet Faucet</a>
+            <a href="https://records-demo.mastercoin.org/">Records Demo</a>
+            <a href="/updates/feed.xml">Atom Feed</a>
+          </div>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span>© 2013–2027 Mastercoin Core contributors · MIT License · Zero analytics or trackers.</span>
+        <a href="#top">Back to top ↑</a>
+      </div>
+    </div>
+  </footer>
+  <script src="/updates/theme.js?v=20270102c"></script>
+  <script src="/ux.js?v=20270102c"></script>
+  <script src="/docs/docs.js?v=20270102c"></script>
+</body>
+</html>

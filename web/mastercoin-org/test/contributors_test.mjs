@@ -178,9 +178,109 @@ test("main website pages have existing local links and no inline styles", () => 
 test("GitHub Pages configuration keeps the mastercoin.org custom domain", () => {
   assert.equal(fs.readFileSync(path.join(PUBLIC_DIR, "CNAME"), "utf8"), "mastercoin.org\n");
   assert.ok(fs.existsSync(path.join(PUBLIC_DIR, ".nojekyll")));
-  assert.equal(fs.readFileSync(path.join(PUBLIC_DIR, "robots.txt"), "utf8"), "User-agent: *\nAllow: /\n");
-  assert.match(fs.readFileSync(path.join(PUBLIC_DIR, "download.html"), "utf8"),
-    /http-equiv="refresh" content="0; url=https:\/\/github\.com\/mastercoin-MSC\/mastercoin-core\/releases"/);
+  assert.equal(
+    fs.readFileSync(path.join(PUBLIC_DIR, "robots.txt"), "utf8"),
+    "User-agent: *\nAllow: /\nSitemap: https://mastercoin.org/sitemap.xml\n"
+  );
+  const dl = fs.readFileSync(path.join(PUBLIC_DIR, "download.html"), "utf8");
+  assert.match(dl, /https:\/\/github\.com\/mastercoin-MSC\/mastercoin-core\/releases\/download\/v24\.1\.0rc1\//);
+  assert.match(dl, /SHA256SUMS\.asc/);
+  assert.match(dl, /href="\/pgp-release\.asc"/);
+  assert.match(dl, /Content-Security-Policy/);
+});
+
+test("security, PGP keys, docs hub, fonts, OG cards, 404, status, and sitemap are present with zero symlinks", () => {
+  execFileSync(process.execPath, [path.join(SITE_DIR, "scripts", "build-docs.mjs"), "--check"], { stdio: "pipe" });
+
+  for (const rel of [
+    ".well-known/security.txt",
+    "pgp.asc",
+    "pgp-release.asc",
+    "pgp-updates.asc",
+    "security.html",
+    "download.html",
+    "status.html",
+    "status.js",
+    "404.html",
+    "sitemap.xml",
+    "docs/index.html",
+    "docs/docs.css",
+    "docs/docs.js",
+    "fonts/InterVariable.woff2",
+    "fonts/JetBrainsMono-Regular.woff2",
+    "fonts/JetBrainsMono-Medium.woff2",
+    "fonts/OFL-1.1-LICENSE.txt",
+    "og/default.png",
+    "og/updates.png",
+    "og/docs.png",
+    "og/download.png",
+    "og/security.png",
+    "og/status.png",
+    "og/contributors.png",
+    "og/wallet.png",
+    "og/signet.png",
+    "og/faucet.png",
+  ]) {
+    assert.ok(fs.existsSync(path.join(PUBLIC_DIR, rel)), "missing public/" + rel);
+  }
+
+  const secTxt = fs.readFileSync(path.join(PUBLIC_DIR, ".well-known/security.txt"), "utf8");
+  assert.match(secTxt, /Contact:\s*mailto:antonyvo@mastercoin\.org/);
+  assert.match(secTxt, /Encryption:\s*https:\/\/mastercoin\.org\/pgp\.asc/);
+  assert.match(secTxt, /Policy:\s*https:\/\/mastercoin\.org\/security\.html/);
+
+  const pgpAll = fs.readFileSync(path.join(PUBLIC_DIR, "pgp.asc"), "utf8");
+  assert.match(pgpAll, /BEGIN PGP PUBLIC KEY BLOCK/);
+  assert.ok(fs.readFileSync(path.join(PUBLIC_DIR, "pgp-release.asc"), "utf8").includes("BEGIN PGP PUBLIC KEY BLOCK"));
+  assert.ok(fs.readFileSync(path.join(PUBLIC_DIR, "pgp-updates.asc"), "utf8").includes("BEGIN PGP PUBLIC KEY BLOCK"));
+
+  function walkNoSymlinks(dir) {
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      assert.ok(!ent.isSymbolicLink(), "symlink forbidden in public/: " + path.join(dir, ent.name));
+      if (ent.isDirectory()) walkNoSymlinks(path.join(dir, ent.name));
+    }
+  }
+  walkNoSymlinks(PUBLIC_DIR);
+
+  const docsHtml = fs.readdirSync(path.join(PUBLIC_DIR, "docs")).filter((f) => f.endsWith(".html")).map((f) => "docs/" + f);
+  const allPages = [
+    "index.html",
+    "download.html",
+    "security.html",
+    "status.html",
+    "contribute.html",
+    "integrate.html",
+    "contributors.html",
+    "contributors/awards/2027-001-alexis/index.html",
+    "updates/index.html",
+    "updates/001-entering-2027.html",
+    "updates/002-phases-0-2-complete.html",
+    ...docsHtml,
+  ];
+  for (const rel of allPages) {
+    const content = fs.readFileSync(path.join(PUBLIC_DIR, rel), "utf8");
+    assert.doesNotMatch(content, /<style\b|\sstyle\s*=/i, rel + " must have zero inline styles");
+    assert.match(content, /<link rel="canonical" href="https:\/\/mastercoin\.org\//, rel + " missing canonical");
+    assert.match(content, /property="og:title"/, rel + " missing og:title");
+    assert.match(content, /property="og:image"/, rel + " missing og:image");
+    assert.match(content, /name="twitter:card" content="summary_large_image"/, rel + " missing twitter:card");
+    for (const [, href] of content.matchAll(/<(?:a|link|script|img)\b[^>]*?\s(?:href|src)="([^"]+)"/gi)) {
+      if (/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(href)) continue;
+      const [targetAndQuery, fragment] = href.split("#");
+      const target = targetAndQuery.split("?")[0];
+      let file = target === "/"
+        ? path.join(PUBLIC_DIR, "index.html")
+        : target.startsWith("/")
+          ? path.join(PUBLIC_DIR, target.slice(1))
+          : path.resolve(PUBLIC_DIR, path.dirname(rel), target || path.basename(rel));
+      if (fs.existsSync(file) && fs.statSync(file).isDirectory()) file = path.join(file, "index.html");
+      assert.ok(fs.existsSync(file), rel + ": missing local target " + href);
+      if (fragment && file.endsWith(".html")) {
+        const linked = fs.readFileSync(file, "utf8");
+        assert.ok(linked.includes('id="' + fragment + '"'), rel + ": missing fragment " + href);
+      }
+    }
+  }
 });
 
 test("shared footers include GitHub and Discord icon links", () => {
@@ -243,4 +343,33 @@ test("recorded award links to the original signed record and pending timestamp",
   assert.equal(createHash("sha256").update(record).digest("hex"), "7b715cca14127aabc232ac35fdf6ca57dd020a9d708a816c2af094677e47d4a9");
   assert.match(awards, /Promised/);
   assert.match(awards, /timestamped, Bitcoin confirmation pending/);
+});
+
+test("wow-upgrade assets, telemetry, local SHA verifier, same-tab doors, and drift baseline are wired", () => {
+  const uxJs = fs.readFileSync(path.join(PUBLIC_DIR, "ux.js"), "utf8");
+  const verifyJs = fs.readFileSync(path.join(PUBLIC_DIR, "verify-download.js"), "utf8");
+  const downloadHtml = fs.readFileSync(path.join(PUBLIC_DIR, "download.html"), "utf8");
+  const driftScript = fs.readFileSync(path.join(SITE_DIR, "scripts", "check-deploy-drift.mjs"), "utf8");
+
+  assert.doesNotMatch(uxJs, /\.innerHTML\s*=/);
+  assert.doesNotMatch(verifyJs, /\.innerHTML\s*=|fetch\(/);
+  assert.ok(downloadHtml.includes('id="sha-dropzone"'), "download.html missing #sha-dropzone");
+  assert.ok(downloadHtml.includes('src="/verify-download.js'), "download.html missing /verify-download.js");
+  assert.ok(indexHtml.includes('id="hero-telemetry"'), "index.html missing #hero-telemetry");
+  assert.ok(indexHtml.includes("LIVE TODAY · 2027"), "index.html #status must reflect 2027");
+  assert.doesNotMatch(indexHtml, /LIVE TODAY · 2026/, "stale 2026 status badge on index.html");
+  assert.ok(indexHtml.includes('data-mode="live"'), "index.html inspector missing Live on Signet tab");
+
+  const doors = indexHtml.match(/<section class="doors"[\s\S]*?<\/section>/)?.[0] || "";
+  assert.ok(doors, "index.html missing .doors section");
+  for (const [, attrs] of doors.matchAll(/<a\b([^>]*href="https:\/\/[^"]*\.mastercoin\.org[^"]*"[^>]*)>/gi)) {
+    assert.doesNotMatch(attrs, /target="_blank"/i, "same-origin *.mastercoin.org door must open same tab: " + attrs);
+  }
+
+  assert.ok(
+    driftScript.includes('APPROVED_BASELINE = "af0d3293eaef5b9b61925df3fa895cc5b44ea8d8"'),
+    "check-deploy-drift.mjs APPROVED_BASELINE must be bumped to af0d3293"
+  );
+  const walletCss = fs.readFileSync(path.join(SITE_DIR, "..", "mastercoin-wallet", "styles.css"), "utf8");
+  assert.match(walletCss, /\.brand-link[\s\S]*?text-decoration:\s*none/i, "wallet .brand-link must remove underline");
 });

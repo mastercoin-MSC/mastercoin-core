@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Verify Milestones — Mastercoin Docs</title>
+  <meta name="description" content="Independently reproduce mainnet QSB proofs, Signet sweeps, and test suites." />
+  <meta name="theme-color" content="#005b99" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="referrer" content="no-referrer" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'" />
+  <script src="/theme-init.js"></script>
+  <link rel="canonical" href="https://mastercoin.org/docs/verify-milestones.html" />
+  <meta property="og:type" content="article" />
+  <meta property="og:site_name" content="Mastercoin" />
+  <meta property="og:title" content="Verify Milestones — Mastercoin Docs" />
+  <meta property="og:description" content="Independently reproduce mainnet QSB proofs, Signet sweeps, and test suites." />
+  <meta property="og:url" content="https://mastercoin.org/docs/verify-milestones.html" />
+  <meta property="og:image" content="https://mastercoin.org/og/docs.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Verify Milestones — Mastercoin Docs" />
+  <meta name="twitter:description" content="Independently reproduce mainnet QSB proofs, Signet sweeps, and test suites." />
+  <meta name="twitter:image" content="https://mastercoin.org/og/docs.png" />
+  <link rel="apple-touch-icon" href="/logo-256.png" />
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="/styles.css?v=20270102c" />
+  <link rel="stylesheet" href="/docs/docs.css?v=20270102c" />
+</head>
+<body>
+<header class="nav-wrap">
+    <div class="container">
+      <nav class="nav" aria-label="Primary navigation">
+        <a class="brand" href="/">
+          <span class="brand-mark"><img src="/logo.svg" alt="Mastercoin emblem" width="32" height="32" /></span>
+          <span>Mastercoin</span>
+        </a>
+        <div class="nav-links">
+          <a href="/docs/" aria-current="page">Docs</a>
+          <a href="/updates/">Updates</a>
+          <a href="/download.html">Download</a>
+          <a href="/security.html">Security</a>
+          <a href="/contribute.html">Contribute</a>
+          <a href="https://signet.mastercoin.org/">Signet</a>
+        </div>
+        <div class="nav-actions">
+          <button type="button" class="icon-btn" id="btn-theme" aria-label="Switch color theme" title="Switch color theme">
+            <svg class="icon-sun" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4"></circle>
+              <path d="M12 2.5v2M12 19.5v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2.5 12h2M19.5 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+            </svg>
+            <svg class="icon-moon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true">
+              <path d="M15.2 3.2A8.8 8.8 0 1 0 20.8 15 7 7 0 0 1 15.2 3.2z"></path>
+            </svg>
+          </button>
+          <a class="btn btn-primary btn-wallet-nav" href="https://wallet.mastercoin.org/">Open Wallet</a>
+          <button type="button" class="icon-btn menu-toggle" id="btn-menu" aria-label="Toggle menu" aria-expanded="false" aria-controls="mobile-drawer">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+              <path d="M4 7h16M4 12h16M4 17h16"></path>
+            </svg>
+          </button>
+        </div>
+      </nav>
+    </div>
+    <div class="mobile-drawer" id="mobile-drawer">
+      <a href="/">Overview</a>
+      <a href="/docs/">Docs &amp; Specs</a>
+      <a href="/updates/">Updates</a>
+      <a href="/download.html">Download</a>
+      <a href="/security.html">Security &amp; PGP</a>
+      <a href="/integrate.html">Integrate</a>
+      <a href="/contribute.html">Contribute</a>
+      <a href="/contributors.html">Hall of Contributors</a>
+      <a href="/status.html">Live Status</a>
+      <span class="mobile-drawer-sep">Apps &amp; Live Networks</span>
+      <a href="https://wallet.mastercoin.org/">Web Wallet →</a>
+      <a href="https://faucet.mastercoin.org/">Signet Faucet →</a>
+      <a href="https://signet.mastercoin.org/">Signet Verifier →</a>
+      <a href="https://records-demo.mastercoin.org/">Record Vault Demo →</a>
+    </div>
+  </header>
+  <main id="top">
+    <div class="container">
+      <div class="doc-layout">
+        <article class="doc-article">
+          <nav class="doc-crumb" aria-label="Breadcrumb">
+            <a href="/">mastercoin.org</a><span>/</span><a href="/docs/">Docs</a><span>/</span><span>Guides &amp; Security</span>
+          </nav>
+          <div class="doc-meta-bar">
+            <span><strong>Guides &amp; Security</strong></span>
+            <span>~5 min read</span>
+            <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/VERIFY-MILESTONES.md" target="_blank" rel="noopener">Source on GitHub →</a>
+          </div>
+          <div class="doc-body">
+<h1 id="unified-2-minute-milestone-verification-pack-30-65-751">Unified 2-Minute Milestone Verification Pack (#30, #65, #751)</h1>
+<p>One self-contained, zero-dependency (Python 3.9+ stdlib) verification pack so anyone — without trusting screenshots or announcements — can independently verify all three Mastercoin milestones in a single command:</p>
+<ol><li><strong>#30 — BTC ↔ XMR Atomic Swap</strong> (Public Bitcoin Signet ↔ Monero Stagenet proof + local zero-dep Rust swap E2E suite)</li><li><strong>#65 — Mainnet &amp; Signet BTC-only QSB Spend</strong> (Confirmed Bitcoin Mainnet <code>bits80</code> spend in block <code>981,797</code> + Public Bitcoin Signet <code>rehearsal56</code> spend in block <code>336,864</code>, plus Gate 2 security-math derivation)</li><li><strong>#751 — Shielded Quantum-Safe Mastercoin Transfer</strong> (Wraps <a href="/docs/signet-pq-try-it.html">SIGNET-PQ-TRY-IT.md</a> / <code>contrib/mastercoin/tools/signet_pq_try_it.py</code> against <code>https://signet.mastercoin.org/</code> and <code>https://faucet.mastercoin.org/</code>)</li></ol>
+<hr />
+<h2 id="quick-start-one-command">Quick Start (One Command)</h2>
+<div class="doc-code-wrap"><div class="doc-code-lang">sh</div><pre><code># Live verification of all three milestones (#30, #65, #751) via read-only HTTPS:
+python3 contrib/mastercoin/tools/verify_milestones.py --live
+
+# Verify a single milestone:
+python3 contrib/mastercoin/tools/verify_milestones.py --only 30 --live
+python3 contrib/mastercoin/tools/verify_milestones.py --only 65 --live
+python3 contrib/mastercoin/tools/verify_milestones.py --only 751 --live
+
+# Offline-only verification (no network requests; verifies repo crates, proofs &amp; Gate 2 math):
+python3 contrib/mastercoin/tools/verify_milestones.py --offline
+
+# Machine-readable JSON output:
+python3 contrib/mastercoin/tools/verify_milestones.py --live --json
+
+# Also run local Rust tests (#30 mastercoin-swap E2E + #751 Plonky3 STARK / tmsc1 rehearsal):
+python3 contrib/mastercoin/tools/verify_milestones.py --live --with-cargo</code></pre></div>
+<blockquote><p><strong>Safety invariant:</strong> <code>verify_milestones.py</code> is strictly read-only. It refuses non-HTTPS URLs, caps HTTP responses at 2 MiB, rejects non-standard JSON (<code>NaN</code>/<code>Infinity</code>), never claims faucet funds, never broadcasts transactions, and never handles private keys or seeds.</p></blockquote>
+<hr />
+<h2 id="macos-prerequisites-system-python-vs-homebrew-python">macOS Prerequisites (System Python vs Homebrew Python)</h2>
+<p>macOS system Python (<code>/usr/bin/python3</code>, Python 3.9) links against <strong>LibreSSL 2.8.3</strong>, whose TLS stack predates modern TLS 1.3 and fails with <code>TLSv1_ALERT_PROTOCOL_VERSION</code> against <code>https://faucet.mastercoin.org/</code> and <code>https://signet.mastercoin.org/</code>. Homebrew Python (OpenSSL) works fine.</p>
+<p><code>verify_milestones.py</code> handles this automatically: when <code>urllib</code> fails with an SSL/TLS error — or when <code>ssl.OPENSSL_VERSION</code> is LibreSSL &lt; 3.x — it retries via system <code>/usr/bin/curl</code> (Apple SecureTransport, modern TLS), so <code>--live</code> works out-of-the-box with no extra setup. If both paths fail it prints an actionable hint. As an alternative you can install Homebrew Python (<code>brew install python</code>) and rerun with that <code>python3</code>.</p>
+<hr />
+<h2 id="honest-framing-read-first">Honest Framing (Read First)</h2>
+<div class="table-scroll"><table><thead><tr><th>Architecture Layer</th><th>Role</th><th>Security / Cost Profile</th><th>Live Status</th></tr></thead><tbody><tr><td><strong>Native Mastercoin-Layer PQ</strong> (<code>MCQR</code> hash-only L1 recovery + Plonky3 STARK shielded pool <code>smscp1...</code> / Hybrid-PQ <code>tmsc1...</code>)</td><td><strong>Everyday workhorse</strong> — private, post-quantum transfers inside the Mastercoin layer</td><td>Seconds on CPU (sub-second in <code>--release</code>), <strong>zero GPU grinding</strong>, ordinary Bitcoin fee</td><td><strong>Live on Public Bitcoin Signet</strong> (<a href="https://signet.mastercoin.org/" target="_blank" rel="noopener">signet.mastercoin.org</a>, <a href="https://faucet.mastercoin.org/" target="_blank" rel="noopener">faucet.mastercoin.org</a>); <strong>OFF on Mainnet</strong> (<code>NEVER_ACTIVATED_BLOCK</code>, gated on #306)</td></tr>
+<tr><td><strong>QSB / PQSB-SegWit / PQB (#65)</strong> (<code>3...</code> / <code>2...</code> P2SH-P2WSH)</td><td><strong>Bitcoin L1 UTXO vault complement</strong> — protects raw L1 UTXOs behind a hash-based Bitcoin Script</td><td>Hash-grinding applies <strong>only</strong> at the L1 vault boundary. Mainnet #65 used <strong><code>bits80</code></strong>: <strong>~80 bits classical in-flight</strong> during the mempool window (~40-bit Grover query bound) and <strong>~150 bits</strong> (<code>153.29</code> bits) <strong>at rest</strong>. Config A QSB remains the higher-assurance treasury line.</td><td><strong>Confirmed on Bitcoin Mainnet</strong> (block <code>981,797</code>) and <strong>Public Bitcoin Signet</strong> (block <code>336,864</code>)</td></tr>
+<tr><td><strong>Trustless BTC ↔ XMR Atomic Swaps (#30)</strong> (<code>mastercoin-swap</code>)</td><td><strong>Zero-custodian cross-chain settlement</strong> via BIP-340 Schnorr adaptors + 128-round <code>secp256k1 ↔ ed25519</code> DLEQ + BIP-68 CSV refund</td><td>Zero external <code>crates.io</code> dependencies; standard Taproot key-path claim + script-path timeout refund</td><td><strong>Verified &amp; CLOSED</strong> on Public Bitcoin Signet ↔ Monero Stagenet and Regtest ↔ Stagenet (PR #232)</td></tr></tbody></table></div>
+<hr />
+<h2 id="what-each-milestone-verifies">What Each Milestone Verifies</h2>
+<h3 id="milestone-30-btc-xmr-atomic-swap">Milestone #30 — BTC ↔ XMR Atomic Swap</h3>
+<ul><li><strong>Live Signet Proof (<code>--live</code>):</strong> Queries <code>https://mempool.space/signet/api</code> to verify:</li><li><strong>Signet P2TR Lock Tx:</strong> <a href="https://mempool.space/signet/tx/4f804166bffa4b7b5471fb5ce5733f43a91fd9579dfaecaaee3eba181302813e" target="_blank" rel="noopener">undefined</a> — confirmed in Signet block <code>335,944</code>, funding <code>20,000</code> sats to Taproot address <code>tb1p3uygclnky8qzu8rwvghts5525fg3y8areer5sc6h90l2e3zhjcnqpd86cu</code> (<code>vout 0</code>).</li><li><strong>Signet Taproot Schnorr Claim Tx:</strong> <a href="https://mempool.space/signet/tx/386bda9658123b6d64f6ebf3f993dbb0efb2eeeaf7fabf7a82126e74b7aabcac" target="_blank" rel="noopener">undefined</a> — confirmed in Signet block <code>335,945</code>, spending <code>vout 0</code> with a single 64-byte BIP-340 Schnorr witness signature (revealing the adaptor secret used to sweep the Monero Stagenet lock).</li><li><strong>Recorded Monero Stagenet Proof Links (PR #232 / <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/CLEARINGHOUSE-AND-PRIVATE-LINK.md" target="_blank" rel="noopener">CLEARINGHOUSE-AND-PRIVATE-LINK.md</a>):</strong></li><li>Stagenet lock: <a href="https://stagenet.xmrchain.net/tx/0e24d5e8ed2cb7e5f3954cd0be999431570504369de47dc3ea6b223c40e220d0" target="_blank" rel="noopener">undefined</a></li><li>Stagenet witness-extracted sweep: <a href="https://stagenet.xmrchain.net/tx/f874488cfd728b4469e31943b8fa0b4c6843144e84d8f7df968c1e54375eb8e0" target="_blank" rel="noopener">undefined</a></li><li><strong>Local Rust Swap Test Commands:</strong> ``<code>sh cargo test --manifest-path rust/Cargo.toml -p mastercoin-swap --test live_btc_xmr_swap_e2e cargo test --manifest-path rust/Cargo.toml -p mastercoin-swap --test stage_e_live_and_recovery </code>`<code> (Pass </code>--with-cargo<code> to </code>verify_milestones.py<code> to execute </code>live_btc_xmr_swap_e2e` automatically.)</li></ul>
+<h3 id="milestone-65-mainnet-signet-btc-only-qsb-spend-mastercoin-pqsb-spend-btc">Milestone #65 — Mainnet &amp; Signet BTC-only QSB Spend (<code>mastercoin-pqsb spend-btc</code>)</h3>
+<ul><li><strong>Bitcoin Mainnet Confirmed Spend (<code>bits80</code>, live via <code>https://mempool.space/api</code>):</strong></li><li><strong>Txid:</strong> <a href="https://mempool.space/tx/4164f23ff822136509cba0c4b0dd5d541c2c3d2040d6a549eb1d19ccff3db27a" target="_blank" rel="noopener">undefined</a></li><li><strong>Block:</strong> <code>981,797</code> (<code>00000000000000000001fedb5793bd05cda55c1e2f0e6323c084bf9c9d757335</code>)</li><li><strong>Input:</strong> <code>101,600</code> sats from one-time P2SH-P2WSH lock <code>3BsBWERe7x1LoiW7kDrBe13E3zPkYQv7tJ</code> (funding tx <code>e61aac926e14a14372b41d0ce947a9106bb376540128d77f44c3a1670f904739</code>, <code>vout 1</code>)</li><li><strong>Output:</strong> Single P2PKH output of <code>91,600</code> sats to <code>1K74q3yPqAa7uanr9NLPGBCFQXXvuCt45K</code></li><li><strong>Fee / Weight / Script:</strong> <code>10,000</code> sats fee, <code>4,708</code> WU (<code>1,177</code> vB), <code>45</code> witness items (<code>44</code> stack items + <code>2,526</code>-byte / <code>201</code>-op P2WSH witness script), <code>35</code>-byte P2SH <code>scriptSig</code>, <strong><code>0</code> <code>OP_RETURN</code> outputs</strong> (pure BTC-only)</li><li><strong>Grind Hit Parameters:</strong> <code>locktime = 1798324762</code>, <code>sequence = 3551041063</code>, <code>mu = 1</code></li><li><strong>Honest <code>bits80</code> Caveat:</strong> ~80 bits classical in-flight resistance during the mempool window (~40-bit Grover query bound), ~150 bits (<code>153.29</code> bits) at rest. Not Config A treasury strength.</li><li><strong>Public Bitcoin Signet Confirmed Rehearsal (<code>rehearsal56</code>, live via <code>https://mempool.space/signet/api</code>):</strong></li><li><strong>Txid:</strong> <a href="https://mempool.space/signet/tx/bd21b7c1cb17739dc79219deefd34b71049f0cb3f6c7cfdf3fb247f6fee4d855" target="_blank" rel="noopener">undefined</a></li><li><strong>Block:</strong> <code>336,864</code> (<code>0000000ffb323ff258a891212582e812778b4e5fe1dc1a3650eec5bcdb5dbc9d</code>)</li><li><strong>Input / Outputs / Fee / Weight:</strong> <code>10,000</code> sats from <code>2NG7m6bH7EnDWxANes3Zhf15jFnmGRzmWWv</code> → <code>8,000</code> sats across 2 P2PKH outputs (<code>7,454</code> + <code>546</code>), <code>2,000</code> sat fee, <code>4,847</code> WU (<code>1,212</code> vB), <code>45</code> witness items (<code>2,526</code>-byte script), <strong><code>0</code> <code>OP_RETURN</code> outputs</strong>.</li><li><strong>Offline Gate 2 Math Check:</strong> Automatically executes <code>contrib/mastercoin/tools/pqsb_gate2_math.py</code> (<code>GATE 2 DERIVATION OK</code>), independently reproducing the <code>153.29</code>-bit at-rest and <code>bits80</code>/<code>bits88</code>/<code>bits95</code>/<code>bits96</code> owner-trial derivations.</li></ul>
+<h3 id="milestone-751-shielded-quantum-safe-mastercoin-transfer-signet-rehearsal">Milestone #751 — Shielded Quantum-Safe Mastercoin Transfer (Signet Rehearsal)</h3>
+<ul><li><strong>Wraps <code>contrib/mastercoin/tools/signet_pq_try_it.py</code> (PR #867):</strong></li><li><strong>Live checks (<code>--live</code>):</strong> Read-only reachability check on <strong>https://faucet.mastercoin.org/</strong> (never auto-claims) + live consensus verification against <strong>https://signet.mastercoin.org/</strong> (<code>https://signet-api.mastercoin.org/summary</code> and <code>/tx/&lt;txid&gt;</code>) confirming the <code>#767</code> Signet <code>Shield -&gt; Private Transfer -&gt; Unshield</code> loop and cross-checking Signet tip height against <code>mempool.space/signet</code>.</li><li><strong>Custom Signet Txid Check:</strong> Pass <code>--verify-txid &lt;64_HEX_TXID&gt;</code> to query your own broadcast Signet reveal tx on <code>signet-api.mastercoin.org</code>.</li><li><strong>Local Rust Rehearsal (<code>--with-cargo</code>):</strong> Runs <code>signet_pq_try_it.py</code>'s local <code>tmsc1...</code> Hybrid-PQ address check, offline Plonky3 STARK <code>Shield -&gt; Transfer -&gt; Unshield</code> loop (<code>smscp1...</code>), and in-process <code>mastercoin-consensus-ffi::Pool</code> acceptance test.</li><li><strong>Mainnet Gate:</strong> Mainnet shielded activation remains parked at <code>NEVER_ACTIVATED_BLOCK</code> pending #306 (audit, canonical spent-registry repair, and guaranteed unilateral exit bar).</li></ul>
+<hr />
+<h2 id="running-the-unit-tests">Running the Unit Tests</h2>
+<div class="doc-code-wrap"><div class="doc-code-lang">sh</div><pre><code>python3 -m unittest contrib/mastercoin/tools/test_verify_milestones.py -v</code></pre></div>
+<p><em>(Also auto-discovered by CI under <code>contrib/mastercoin/tools/tests/</code>.)</em></p>
+<hr />
+<h2 id="related-documentation">Related Documentation</h2>
+<ul><li><a href="/docs/signet-pq-try-it.html">SIGNET-PQ-TRY-IT.md</a> — Detailed 2-minute Signet everyday PQ shielded walkthrough (#751)</li><li><a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/PQSB-SIGNET-REHEARSAL-65.md" target="_blank" rel="noopener">PQSB-SIGNET-REHEARSAL-65.md</a> — #65 PQSB-SegWit rehearsal report, vectors, and safety checklist</li><li><a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/CLEARINGHOUSE-AND-PRIVATE-LINK.md" target="_blank" rel="noopener">CLEARINGHOUSE-AND-PRIVATE-LINK.md</a> — #30 BTC ↔ XMR swap proofs and multi-rail clearinghouse guide</li><li><a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/HASH-ONLY-CRYPTO-RESILIENCE.md" target="_blank" rel="noopener">HASH-ONLY-CRYPTO-RESILIENCE.md</a> — Native <code>MCQR</code> hash-only L1 recovery architecture</li><li><a href="/docs/address-formats.html">ADDRESS-FORMATS.md</a> — Complete Mastercoin address prefix guide (<code>1...</code>/<code>3...</code>, <code>qs1...</code>, <code>smscp1...</code>, <code>tmsc1...</code>)</li></ul>
+          </div>
+<nav class="doc-pager" aria-label="Adjacent documents">
+      <a class="doc-pager-link" href="/docs/signet-pq-try-it.html"><span class="doc-pager-label">← Previous</span><span class="doc-pager-title">Try Post-Quantum Signet</span></a>
+      <a class="doc-pager-link doc-pager-next" href="/docs/security-review-checklist.html"><span class="doc-pager-label">Next →</span><span class="doc-pager-title">Security Review Checklist</span></a>
+    </nav>
+        </article>
+<aside class="doc-toc" aria-label="On this page"><p class="doc-toc-title">On this page</p><ul><li><a href="#quick-start-one-command">Quick Start (One Command)</a></li>
+<li><a href="#macos-prerequisites-system-python-vs-homebrew-python">macOS Prerequisites (System Python vs Homebrew Python)</a></li>
+<li><a href="#honest-framing-read-first">Honest Framing (Read First)</a></li>
+<li><a href="#what-each-milestone-verifies">What Each Milestone Verifies</a></li>
+<li><a href="#milestone-30-btc-xmr-atomic-swap" class="doc-toc-h3">Milestone #30 — BTC ↔ XMR Atomic Swap</a></li>
+<li><a href="#milestone-65-mainnet-signet-btc-only-qsb-spend-mastercoin-pqsb-spend-btc" class="doc-toc-h3">Milestone #65 — Mainnet &amp; Signet BTC-only QSB Spend (mastercoin-pqsb spend-btc)</a></li>
+<li><a href="#milestone-751-shielded-quantum-safe-mastercoin-transfer-signet-rehearsal" class="doc-toc-h3">Milestone #751 — Shielded Quantum-Safe Mastercoin Transfer (Signet Rehearsal)</a></li>
+<li><a href="#running-the-unit-tests">Running the Unit Tests</a></li>
+<li><a href="#related-documentation">Related Documentation</a></li></ul></aside>
+      </div>
+    </div>
+  </main>
+<footer>
+    <div class="container">
+      <div class="footer-grid">
+        <div>
+          <div class="brand footer-brand">
+            <span class="brand-mark"><img src="/logo.svg" alt="Mastercoin emblem" width="28" height="28" /></span>
+            <span>Mastercoin</span>
+          </div>
+          <p class="footer-copy">
+            Bitcoin's original token protocol (founded 2013, formerly Omni Layer). Maintained in the open with MIT-licensed C++ consensus and zero-dependency Rust tooling.
+          </p>
+          <div class="footer-social">
+            <a class="footer-social-link" href="https://github.com/mastercoin-MSC" target="_blank" rel="noopener" aria-label="Mastercoin on GitHub">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M12 .5a12 12 0 0 0-3.79 23.39c.6.11.82-.26.82-.58v-2.04c-3.34.73-4.04-1.61-4.04-1.61-.55-1.39-1.34-1.76-1.34-1.76-1.09-.75.08-.73.08-.73 1.2.09 1.84 1.24 1.84 1.24 1.07 1.84 2.81 1.31 3.5 1 .11-.78.42-1.31.76-1.61-2.66-.3-5.47-1.33-5.47-5.93 0-1.31.47-2.38 1.24-3.22-.13-.3-.54-1.52.12-3.18 0 0 1.01-.32 3.3 1.23a11.5 11.5 0 0 1 6 0c2.29-1.55 3.3-1.23 3.3-1.23.66 1.66.25 2.88.12 3.18.77.84 1.24 1.91 1.24 3.22 0 4.61-2.81 5.63-5.48 5.92.43.37.81 1.1.81 2.22v3.29c0 .32.22.7.82.58A12 12 0 0 0 12 .5z"/></svg>
+            </a>
+            <a class="footer-social-link" href="https://discord.gg/MDj3gHpMA9" target="_blank" rel="noopener" aria-label="Mastercoin Discord">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M20.32 4.37A19.8 19.8 0 0 0 15.43 2.85a.07.07 0 0 0-.08.04c-.21.38-.44.87-.61 1.25a18.3 18.3 0 0 0-5.49 0 12.6 12.6 0 0 0-.62-1.25.08.08 0 0 0-.08-.04A19.7 19.7 0 0 0 3.68 4.37a.07.07 0 0 0-.03.03C.53 9.05-.32 13.58.1 18.06a.08.08 0 0 0 .03.06 19.9 19.9 0 0 0 5.99 3.03.08.08 0 0 0 .08-.03c.46-.63.87-1.3 1.23-1.99a.08.08 0 0 0-.04-.11 13.1 13.1 0 0 1-1.87-.89.08.08 0 0 1-.01-.13c.13-.09.25-.19.37-.29a.07.07 0 0 1 .08-.01c3.93 1.79 8.18 1.79 12.06 0a.07.07 0 0 1 .08.01c.12.1.25.2.37.29a.08.08 0 0 1-.01.13c-.6.35-1.22.64-1.87.89a.08.08 0 0 0-.04.11c.36.7.77 1.36 1.22 1.99a.08.08 0 0 0 .08.03 19.8 19.8 0 0 0 6-3.03.08.08 0 0 0 .03-.06c.5-5.18-.84-9.68-3.55-13.66a.06.06 0 0 0-.03-.03zM8.02 15.33c-1.18 0-2.16-1.08-2.16-2.42 0-1.33.96-2.42 2.16-2.42 1.21 0 2.18 1.1 2.16 2.42 0 1.34-.96 2.42-2.16 2.42zm7.97 0c-1.18 0-2.16-1.08-2.16-2.42 0-1.33.96-2.42 2.16-2.42 1.21 0 2.18 1.1 2.16 2.42 0 1.34-.95 2.42-2.16 2.42z"/></svg>
+            </a>
+          </div>
+        </div>
+        <div class="footer-cols">
+          <div class="footer-col">
+            <h4>Site</h4>
+            <a href="/docs/">Docs &amp; Specs</a>
+            <a href="/updates/">Updates</a>
+            <a href="/download.html">Download</a>
+            <a href="/security.html">Security &amp; PGP</a>
+            <a href="/status.html">Live Status</a>
+          </div>
+          <div class="footer-col">
+            <h4>Build</h4>
+            <a href="/contribute.html">Contribute</a>
+            <a href="/integrate.html">Integrate</a>
+            <a href="/contributors.html">Hall of Contributors</a>
+            <a href="https://github.com/mastercoin-MSC/mastercoin-core" target="_blank" rel="noopener">GitHub</a>
+            <a href="https://github.com/mastercoin-MSC/mastercoin-core/releases" target="_blank" rel="noopener">Releases</a>
+          </div>
+          <div class="footer-col">
+            <h4>Live Apps</h4>
+            <a href="https://wallet.mastercoin.org/">Web Wallet</a>
+            <a href="https://signet.mastercoin.org/">Signet Verifier</a>
+            <a href="https://faucet.mastercoin.org/">Signet Faucet</a>
+            <a href="https://records-demo.mastercoin.org/">Records Demo</a>
+            <a href="/updates/feed.xml">Atom Feed</a>
+          </div>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span>© 2013–2027 Mastercoin Core contributors · MIT License · Zero analytics or trackers.</span>
+        <a href="#top">Back to top ↑</a>
+      </div>
+    </div>
+  </footer>
+  <script src="/updates/theme.js?v=20270102c"></script>
+  <script src="/ux.js?v=20270102c"></script>
+  <script src="/docs/docs.js?v=20270102c"></script>
+</body>
+</html>

@@ -7,6 +7,20 @@
   <meta name="referrer" content="no-referrer" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src https://api.omniexplorer.info https://mempool.space; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'" />
   <title>Look up a balance · Mastercoin</title>
+  <meta name="description" content="Read-only public Bitcoin and Mastercoin balance lookup isolated from the key-handling wallet page." />
+  <link rel="canonical" href="https://wallet.mastercoin.org/lookup.html" />
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="Mastercoin" />
+  <meta property="og:title" content="Look up a balance · Mastercoin" />
+  <meta property="og:description" content="Read-only public Bitcoin and Mastercoin balance lookup. No wallet, keys, or passphrase needed." />
+  <meta property="og:url" content="https://wallet.mastercoin.org/lookup.html" />
+  <meta property="og:image" content="https://mastercoin.org/og/wallet.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Look up a balance · Mastercoin" />
+  <meta name="twitter:description" content="Read-only public Bitcoin and Mastercoin balance lookup." />
+  <meta name="twitter:image" content="https://mastercoin.org/og/wallet.png" />
   <link rel="icon" href="./favicon.svg" type="image/svg+xml" />
   <link rel="stylesheet" href="./styles.css" />
 </head>
@@ -14,16 +28,24 @@
   <div class="app" id="app-lookup">
     <header class="topbar">
       <div class="brand">
-        <span class="logo-mark" aria-hidden="true">
-          <img src="./favicon.svg" alt="" width="32" height="32" />
-        </span>
+        <a class="brand-link" href="https://mastercoin.org/" aria-label="Mastercoin home">
+          <span class="logo-mark" aria-hidden="true">
+            <img src="./favicon.svg" alt="" width="30" height="30" />
+          </span>
+        </a>
         <div>
-          <h1>Mastercoin</h1>
-          <p class="brand-sub">Read-only balance lookup</p>
+          <a class="brand-link" href="https://mastercoin.org/"><h1>Mastercoin</h1></a>
+          <a class="brand-sub" href="./lookup.html">Read-only balance lookup</a>
         </div>
       </div>
+      <nav class="topbar-nav" aria-label="Ecosystem">
+        <a href="https://mastercoin.org/docs/">Docs</a>
+        <a href="https://faucet.mastercoin.org/">Faucet</a>
+        <a href="https://signet.mastercoin.org/">Signet</a>
+        <a href="https://records-demo.mastercoin.org/">Records</a>
+      </nav>
       <div class="topbar-actions">
-        <a class="text-btn" href="./index.html">Back to wallet</a>
+        <a class="btn secondary" href="./index.html">Back to wallet</a>
       </div>
     </header>
 
@@ -44,6 +66,19 @@
         <div id="lookup-results" class="lookup-results hidden"></div>
       </section>
     </main>
+    <footer class="wallet-footer">
+      <div class="wallet-footer-inner">
+        <span>Mastercoin · Read-only balance lookup</span>
+        <nav aria-label="Mastercoin network">
+          <a href="https://mastercoin.org/">mastercoin.org</a>
+          <a href="https://mastercoin.org/docs/">Docs</a>
+          <a href="./index.html">Web Wallet</a>
+          <a href="https://faucet.mastercoin.org/">Signet Faucet</a>
+          <a href="https://signet.mastercoin.org/">Signet Verifier</a>
+          <a href="https://records-demo.mastercoin.org/">Records Demo</a>
+        </nav>
+      </div>
+    </footer>
   </div>
   <script type="module" src="./lookup.js"></script>
 </body>

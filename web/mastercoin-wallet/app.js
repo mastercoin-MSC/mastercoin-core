@@ -834,6 +834,10 @@ export function renderSignetWalletAddresses() {
     if ($("send-addr-p2wpkh")) $("send-addr-p2wpkh").textContent = a.receive.p2wpkh.address;
     if ($("send-addr-change")) $("send-addr-change").textContent = a.change.p2pkh.address;
     if ($("send-addr-spk")) $("send-addr-spk").textContent = a.receive.p2wpkh.script_pubkey;
+    const faucetLink = $("link-send-faucet");
+    if (faucetLink) faucetLink.href = "https://faucet.mastercoin.org/?address=" + encodeURIComponent(a.receive.p2wpkh.address);
+    const verLink = $("link-send-verifier");
+    if (verLink) verLink.href = "https://signet.mastercoin.org/?q=" + encodeURIComponent(a.receive.p2wpkh.address);
     const changeInput = $("send-change");
     if (changeInput && !changeInput.value.trim()) changeInput.value = a.change.p2pkh.address;
   } catch (e) {
@@ -973,6 +977,8 @@ function scrubUnlockedDomAndLock() {
   invalidateSignetReview();
   for (const id of SIGNET_SEND_INPUT_IDS) { const el = $(id); if (el) el.value = id === "send-kind" ? "btc" : ""; }
   for (const id of ["send-addr-p2pkh", "send-addr-p2wpkh", "send-addr-change", "send-addr-spk"]) { const el = $(id); if (el) el.textContent = "—"; }
+  const fl = $("link-send-faucet"); if (fl) fl.href = "https://faucet.mastercoin.org/";
+  const vl = $("link-send-verifier"); if (vl) vl.href = "https://signet.mastercoin.org/";
   const srb = $("send-review-box"); if (srb) srb.classList.add("hidden");
   const sr = $("send-review"); if (sr) sr.textContent = "";
   const sh = $("send-signed-hex"); if (sh) sh.textContent = "";

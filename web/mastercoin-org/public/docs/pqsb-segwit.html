@@ -1,0 +1,281 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>PQSB-SegWit Design — Mastercoin Docs</title>
+  <meta name="description" content="SegWit witness design for hash-based post-quantum authorization and Signet testing." />
+  <meta name="theme-color" content="#005b99" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="referrer" content="no-referrer" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'" />
+  <script src="/theme-init.js"></script>
+  <link rel="canonical" href="https://mastercoin.org/docs/pqsb-segwit.html" />
+  <meta property="og:type" content="article" />
+  <meta property="og:site_name" content="Mastercoin" />
+  <meta property="og:title" content="PQSB-SegWit Design — Mastercoin Docs" />
+  <meta property="og:description" content="SegWit witness design for hash-based post-quantum authorization and Signet testing." />
+  <meta property="og:url" content="https://mastercoin.org/docs/pqsb-segwit.html" />
+  <meta property="og:image" content="https://mastercoin.org/og/docs.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="PQSB-SegWit Design — Mastercoin Docs" />
+  <meta name="twitter:description" content="SegWit witness design for hash-based post-quantum authorization and Signet testing." />
+  <meta name="twitter:image" content="https://mastercoin.org/og/docs.png" />
+  <link rel="apple-touch-icon" href="/logo-256.png" />
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="/styles.css?v=20270102c" />
+  <link rel="stylesheet" href="/docs/docs.css?v=20270102c" />
+</head>
+<body>
+<header class="nav-wrap">
+    <div class="container">
+      <nav class="nav" aria-label="Primary navigation">
+        <a class="brand" href="/">
+          <span class="brand-mark"><img src="/logo.svg" alt="Mastercoin emblem" width="32" height="32" /></span>
+          <span>Mastercoin</span>
+        </a>
+        <div class="nav-links">
+          <a href="/docs/" aria-current="page">Docs</a>
+          <a href="/updates/">Updates</a>
+          <a href="/download.html">Download</a>
+          <a href="/security.html">Security</a>
+          <a href="/contribute.html">Contribute</a>
+          <a href="https://signet.mastercoin.org/">Signet</a>
+        </div>
+        <div class="nav-actions">
+          <button type="button" class="icon-btn" id="btn-theme" aria-label="Switch color theme" title="Switch color theme">
+            <svg class="icon-sun" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4"></circle>
+              <path d="M12 2.5v2M12 19.5v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2.5 12h2M19.5 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+            </svg>
+            <svg class="icon-moon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true">
+              <path d="M15.2 3.2A8.8 8.8 0 1 0 20.8 15 7 7 0 0 1 15.2 3.2z"></path>
+            </svg>
+          </button>
+          <a class="btn btn-primary btn-wallet-nav" href="https://wallet.mastercoin.org/">Open Wallet</a>
+          <button type="button" class="icon-btn menu-toggle" id="btn-menu" aria-label="Toggle menu" aria-expanded="false" aria-controls="mobile-drawer">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+              <path d="M4 7h16M4 12h16M4 17h16"></path>
+            </svg>
+          </button>
+        </div>
+      </nav>
+    </div>
+    <div class="mobile-drawer" id="mobile-drawer">
+      <a href="/">Overview</a>
+      <a href="/docs/">Docs &amp; Specs</a>
+      <a href="/updates/">Updates</a>
+      <a href="/download.html">Download</a>
+      <a href="/security.html">Security &amp; PGP</a>
+      <a href="/integrate.html">Integrate</a>
+      <a href="/contribute.html">Contribute</a>
+      <a href="/contributors.html">Hall of Contributors</a>
+      <a href="/status.html">Live Status</a>
+      <span class="mobile-drawer-sep">Apps &amp; Live Networks</span>
+      <a href="https://wallet.mastercoin.org/">Web Wallet →</a>
+      <a href="https://faucet.mastercoin.org/">Signet Faucet →</a>
+      <a href="https://signet.mastercoin.org/">Signet Verifier →</a>
+      <a href="https://records-demo.mastercoin.org/">Record Vault Demo →</a>
+    </div>
+  </header>
+  <main id="top">
+    <div class="container">
+      <div class="doc-layout">
+        <article class="doc-article">
+          <nav class="doc-crumb" aria-label="Breadcrumb">
+            <a href="/">mastercoin.org</a><span>/</span><a href="/docs/">Docs</a><span>/</span><span>Privacy &amp; Post-Quantum</span>
+          </nav>
+          <div class="doc-meta-bar">
+            <span><strong>Privacy &amp; Post-Quantum</strong></span>
+            <span>~19 min read</span>
+            <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/PQSB-SEGWIT-DESIGN.md" target="_blank" rel="noopener">Source on GitHub →</a>
+          </div>
+          <div class="doc-body">
+<h1 id="pqsb-segwit-for-mastercoin-design-gate-2-security-profile-clean-room-plan">PQSB-SegWit for Mastercoin — Design, Gate 2 Security Profile, Clean-Room Plan</h1>
+<p>Status: <strong>prototype design + crate skeleton</strong> (issue #65 pivot, sub-job 1 of 3). Nothing in this document is consensus code, nothing here authorizes a mainnet spend, and no transaction has been created or broadcast because of this file. Sub-job 2 implements prover/verifier/grinder; sub-job 3 proves the Omni sender-attribution path on regtest (Gate 1). Tracking issue: <code>mastercoin-MSC/mastercoin-core#65</code>.</p>
+<blockquote><p>QSB designed and led by David Johnston (OmniLayer/Omni-QSB), implemented<br />by Bernardo, based on Config A from the QSB paper by Avihu Levy, MIT<br />licence, adopted into mastercoin-core with attribution. The Distance<br />Puzzle and the PQSB-segwit construction are from *Practical Quantum Safe<br />Bitcoin* (gets, Ben Fisch, Benedikt Bünz; Espresso Systems, Dec 2026) —<br />see &quot;Clean-room provenance&quot; below for exactly which published sources this<br />work is built from and what was <strong>not</strong> read.</p></blockquote>
+<h2 id="0-read-this-first-the-8096-bit-in-flight-window-and-config-a">0. READ THIS FIRST — the 80–96-bit in-flight window, and Config A</h2>
+<p><strong>PQSB-SegWit protects a spend at 80–96 bits of classical forgery resistance while that spend is unconfirmed in the mempool.</strong> That is the headline security fact about this construction, it is a deliberate trade-off, and every document, UI surface, and release note that describes PQSB-SegWit must state it up front, as this section does.</p>
+<ul><li><strong>At rest</strong> (funded, never spent from, nothing revealed): ~150-bit classical security. An attacker must find a preimage against one of the lock's 105 <code>HASH160</code> commitments. Derivation in §4 / Gate 2 below and in the reproducible script <code>contrib/mastercoin/tools/pqsb_gate2_math.py</code>.</li><li><strong>In flight</strong> (spend broadcast, not yet confirmed — roughly one block interval on average): the broadcast reveals 8 of the 105 committed openings. A forger who wants to redirect the coins must grind a <em>different</em> transaction whose digests satisfy all 8 distance predicates against that disclosed set. The cost of that grind is the configured target: <strong>80, 88, 95, or 96 bits</strong> depending on parameters. An 88-bit forgery costs on the order of 1,000 blocks' worth of the entire Bitcoin network's hashpower; 96 bits ~255,000 blocks (see §4.3). It is <em>not</em> 128-bit security, and it must never be sold as such.</li><li><strong>After confirmation</strong>: the question is moot for that spend; a forger would additionally need a reorg. The lock is one-time and must never be spent from twice — a second spend reveals more openings and voids the numbers above.</li></ul>
+<p><strong>Config A QSB remains Mastercoin's high-assurance treasury line, and this prototype does not supersede, demote, or remove it.</strong> The two constructions serve different operational needs:</p>
+<div class="table-scroll"><table><thead><tr><th></th><th>PQSB-SegWit (this document)</th><th>Config A QSB (existing, unchanged)</th></tr></thead><tbody><tr><td>Role</td><td>Relay-friendly <strong>operational</strong> spend</td><td><strong>High-assurance treasury</strong></td></tr>
+<tr><td>Output type</td><td>Standard P2SH-P2WSH (nested SegWit v0)</td><td>Bare ~9.8 kB legacy script</td></tr>
+<tr><td>Mempool relay</td><td>Standard — any node relays it</td><td>Nonstandard — needs miner handoff (e.g. Slipstream)</td></tr>
+<tr><td>Spend size</td><td>~1.1–1.2 k vB</td><td>~1.4–3.5 k vB spend; ~9.9 k vB funding</td></tr>
+<tr><td>Funding dust floor</td><td>~100–300 sat scale (P2SH output)</td><td>~29,826 sat (bare-script dust)</td></tr>
+<tr><td>Signing/grind</td><td>Seconds–minutes, one GPU or laptop</td><td>GPU-hours class (8-way recovery line)</td></tr>
+<tr><td>At-rest security</td><td>~150-bit classical (hash preimage)</td><td>High-assurance HORS margin, deep pool (see QSB docs)</td></tr>
+<tr><td><strong>In-flight security</strong></td><td><strong>80–96 bits classical</strong> (this trade-off is the design)</td><td>Deep margin by construction (pinned Stage 1 work preserved)</td></tr>
+<tr><td>Status in this repo</td><td>Prototype: design + skeleton here; impl + regtest to follow</td><td>Documented in <code>QSB-ADOPTION.md</code>, <code>QSB-MAINNET-RUN.md</code>, <code>QSB-V2-GRIND-REDUCTION.md</code>; Stage 1 pinning preserved as proof-of-concept, GPU grinding line paused</td></tr></tbody></table></div>
+<p>Rule of thumb for operators: value that must sit behind the deepest available margin for years belongs on the Config A treasury line. Value that needs to <em>move</em> through the ordinary mempool today, in a standard transaction, with a bounded and honestly-stated in-flight window, is what PQSB-SegWit is for. Neither line's parameters may be quoted as the other's.</p>
+<h2 id="1-the-construction-published-spec-summary">1. The construction (published-spec summary)</h2>
+<p>PQSB (Practical Quantum Safe Bitcoin) is a hash-based one-time signature realized inside existing Bitcoin Script — no soft fork, no new opcodes. Script cannot see the transaction it authorizes, so authorization is bound to the transaction indirectly (&quot;introspection signatures&quot;): <code>OP_CHECKSIG</code> <em>does</em> read a digest of the spending transaction, and the script forces a rare, checkable relation between those digests and hash-committed witness data. The signer searches off-chain for a transaction satisfying the relation; any node verifies it with stock Script execution.</p>
+<h3 id="11-the-distance-puzzle-pure-hash-integer-search">1.1 The Distance Puzzle (pure-hash / integer search)</h3>
+<p>Where QSB/PQB test each grind candidate with elliptic-curve arithmetic, the Distance Puzzle turns the search into modular integer comparisons:</p>
+<ol><li><strong>Key generation.</strong> Sample <code>N = 105</code> secret scalars <code>s_1..s_N</code> in the secp256k1 scalar field (order <code>q</code>), bucketed so the <code>2N</code> acceptance intervals <code>W_L ± s_j</code> (with <code>W_L = {-L..-1, 1..L}</code>) are pairwise disjoint. Each scalar defines an encoded low-<code>s</code> ECDSA signature value <code>Σ_j = (r, s_j)</code> for the fixed public point <code>R = κ·G</code>, <code>κ = 2⁻¹ mod q</code>, <code>r = x(R)</code>. The lock commits to <code>HASH160(Σ_j)</code> for all <code>j</code>; the 32-byte <code>SHA256(Σ_j)</code> is entry <code>j</code>'s <strong>tag</strong> (used by the pins, §1.2).</li><li><strong>Challenge.</strong> For a pair of transaction digests <code>(z_0, z_1)</code> (the two sighashes the script's paired <code>OP_CHECKSIG</code>s see across an <code>OP_CODESEPARATOR</code>), define <code>d = (z_0 − z_1)/κ = 2(z_0 − z_1) mod q</code>. The distance predicate for scalar <code>s_j</code> holds iff <code>d</code> lies within <code>L</code> of <code>+s_j</code> or <code>−s_j</code> on the cyclic group — i.e. the short ECDSA signature value forced by the script's checks equals the difference between <code>s_j</code> and <code>d</code>, with <code>1 ≤ t ≤ L</code>.</li><li><strong>Signer search (the grind).</strong> The owner holds all <code>N</code> scalars sorted, so one binary search per challenge tests all <code>N</code> at once — no EC math in the loop. Chaining <code>h+1 = 9</code> digests via <code>OP_CODESEPARATOR</code> yields <code>h = 8</code> independent differences that must <em>all</em> be caught by distinct scalars. On success the signer does the EC arithmetic <strong>once</strong> to assemble the witness keys (<code>A</code>, <code>B</code> per block) — no discrete logs are ever computed.</li><li><strong>Why Shor doesn't help a forger.</strong> The soundness lemma for the relaxed distance predicate is an unconditional counting bound on ECDSA verification equations: even with an instant discrete-log oracle, a forger's per-trial success probability does not improve. Security rests on hash preimage resistance (at rest) and on search cost (in flight); Grover gives at most the usual quadratic query speedup (quantified honestly in §4.4).</li></ol>
+<h3 id="12-the-segwit-v0-lock-and-multi-position-pins">1.2 The SegWit v0 lock and multi-position pins</h3>
+<p>BIP 143 removed legacy <code>FindAndDelete</code>, so all 8 positions share one nonce search. Opening 8 scalars from one pool would let a forger permute them (<code>8!</code> orderings), throwing away <code>log2(8!) ≈ 15.3</code> bits. The published PQSB-segwit lock restores unique ordering (<strong>μ = 1</strong>) inside standard P2WSH policy:</p>
+<ul><li>The 2,526-byte witness script pushes the <code>N = 105</code> 20-byte commitments as a stack <strong>pool</strong>, then removes and fully opens <code>h = 8</code> of them by witness-supplied pool depths <code>j_1..j_8</code>, checking each opening with <code>OP_HASH160</code> and running the 8 chained ECDSA distance blocks.</li><li>Along the way it fires <code>c = 3</code> asymmetric <strong>multi-position pins</strong>: pool depths derived deterministically from the selected <code>j</code>'s, whose entries are removed from the same pool and checked by tag only (<code>OP_RIPEMD160</code> over the 32-byte tag). The pins act as a tiny HORS-style signature over the <em>ordered selection itself</em>.</li><li>At signing time the prover checks all 40,320 permutations of its 8 opened entries and releases the spend only if exactly one ordering is valid (μ = 1; a μ ≤ 2 release is the published faster 95-bit option).</li><li>Published resource profile: 2,526 B script (≤ 3,600 B policy), exactly 201 counted ops (= policy cap), 44 witness items before the script (each ≤ 72 B ≤ 80 B cap), 33 ECDSA checks. Identical script for all four security targets — only <code>L</code> (hence grind difficulty) changes.</li></ul>
+<p><strong>Open spec gap for sub-job 2 (stated, not papered over):</strong> the sources cited below describe the pin mechanism and its security effect, but the exact pin-index arithmetic and the full stack schedule (the 26 fixed stack depths) live in the paper's §6.4 / appendix tables, which sub-job 2 must transcribe from the paper text (a published source) and re-derive against script execution on regtest. This skeleton therefore ships the interfaces, parameter validation, accounting, and fail-closed stubs — it does <strong>not</strong> ship a witness-script builder, because inventing the stack schedule from summaries would be fabrication, and reading it out of Espresso source code is forbidden by the clean-room rule (§6).</p>
+<h2 id="2-mastercoin-binding-p2sh-p2wsh-omni-class-c">2. Mastercoin binding: P2SH-P2WSH + Omni Class C</h2>
+<p>Native P2WSH is not, by itself, an Omni-classical address type. Two Mastercoin constraints shape the wrapper:</p>
+<ol><li><strong>Sender attribution.</strong> Omni attributes a spend to the address of <code>vin[0]</code>'s prevout. On mainnet Omni ignores witness output types for classical destinations and attribution (SECURITY-CHECKLIST item 2) — which is exactly why this prototype's Gate 1 (sub-job 3) must <em>prove</em> attribution on regtest instead of assuming it. Wrapping the witness program in P2SH (BIP 141 nested SegWit: redeemScript = <code>OP_0 &lt;32-byte witness program&gt;</code>, scriptPubKey = <code>OP_HASH160 HASH160(redeemScript) OP_EQUAL</code>) makes the funded prevout a classical <strong>P2SH</strong> output with a <code>3…</code>/<code>2…</code> address — the form Omni's existing solver and balance attribution already understand.</li><li><strong>The single OP_RETURN belongs to Omni.</strong> The published PQSB-segwit spends carry their grind nonce in a 43-byte OP_RETURN output. An Omni Class C transaction already spends its one standard OP_RETURN slot on the <code>omni</code> marker + payload, and a second OP_RETURN is nonstandard. This prototype therefore moves the grind nonce to fields BIP 143 already commits into every sighash: <strong><code>nLockTime</code> and <code>vin[0].nSequence</code></strong>.</li></ol>
+<h3 id="21-grind-nonce-placement-locktime-sequence">2.1 Grind-nonce placement (locktime / sequence)</h3>
+<p>BIP 143's sighash preimage includes <code>nLockTime</code> verbatim and <code>hashSequence</code> (over all inputs' sequences, under <code>SIGHASH_ALL</code> without <code>ANYONECANPAY</code>), so varying either field re-rolls all 9 chained digests <code>z_0..z_8</code> at once. The search space is constrained to values that keep the transaction immediately valid and semantically boring:</p>
+<ul><li><code>nLockTime</code>: Unix-timestamp form only — <code>500_000_000 ≤ nLockTime ≤</code> funding-block median-time-past at broadcast (already satisfied, so the locktime never actually locks anything). Block-height-form values are excluded so a grind result can never accidentally timelock the spend.</li><li><code>vin[0].nSequence</code>: BIP 68 disable flag always set (<code>nSequence ≥ 0x8000_0000</code>), so no relative-locktime semantics can engage regardless of the grind result. Note honestly: any value below <code>0xFFFF_FFFE</code> signals BIP 125 opt-in RBF. A replacement spend needs a fresh grind at the new fee, so RBF-by-grind is possible but never free; sub-job 2 must decide whether to restrict the high range further and document the fee-bump story. Jointly the two fields give well over 2^60 candidate nonces — three orders of magnitude beyond the 2^44.73 expected trials of the hardest (96-bit) profile.</li><li>All other inputs (if any) use fixed <code>0xFFFF_FFFF</code> sequences; the prototype spend is single-input by design, which also keeps Omni's <code>vin[0]</code> attribution unambiguous.</li></ul>
+<p>What this buys: the spend is a textbook Class C transaction — <code>vin[0]</code> = the P2SH-P2WSH PQSB lock, one classical recipient output (P2PKH or P2SH per checklist item 2, highest-<code>vout</code> spendable output per the Class C reference rule in AGENTS.md), one <code>OP_RETURN</code> carrying the Omni payload, optional classical change <strong>before</strong> the recipient output. No second OP_RETURN, no nonstandard output, standard relay throughout.</p>
+<h3 id="22-funding-and-spend-flow">2.2 Funding and spend flow</h3>
+<ol><li><strong>Keygen (owner, offline).</strong> Generate the 105-scalar pool for the chosen target (80/88/95/96), build the witness script, derive the P2WSH program and its P2SH wrapper address. The scalar pool is secret key material with HORS-class hygiene: one lock, one spend, ever.</li><li><strong>Funding.</strong> Any classical input pays the P2SH address. This is an ordinary 32-byte-scriptPubKey output (~100 sat at 2.3 sat/vB incl. its share of tx overhead for the native form; P2SH wrapper output is the same 32 B size class). Omni tokens are credited to the P2SH address by an ordinary Class C send, if the lock is to hold tokens.</li><li><strong>Spend.</strong> Build the Class C template (recipient, OP_RETURN payload, fee), grind <code>(nLockTime, nSequence)</code> until all 8 distance predicates catch distinct scalars <em>and</em> the μ = 1 permutation audit passes, then assemble the witness (44 items + 2,526 B script) and broadcast through ordinary mempool relay. Expected grind: 0.11 s (80-bit) to ~2 h (96-bit) on one RTX-5090-class GPU per the published projections; 8.6 s to days on an M3-class laptop — operators pick their point on that curve <strong>knowing it is also their in-flight security point</strong> (§0).</li><li><strong>Retirement.</strong> The pool is burned after one release attempt, success or failure (checklist items 4/9: single use, never release on error). Change and any residual token balance must land on fresh addresses, never back into the spent lock.</li></ol>
+<h2 id="3-size-vb-accounting">3. Size / vB accounting</h2>
+<p>Witness bytes count at 1/4 weight (BIP 141), which is what makes a 2.5 kB-script lock cost ~1.1 k vB. Figures below are the published PQSB-segwit numbers for the native form, adjusted by the P2SH wrapper's scriptSig (1 push of the 34-byte redeemScript = 35 non-witness bytes) and removal of the OP_RETURN nonce output (our OP_RETURN is the Omni payload output, present in both columns' Omni case).</p>
+<div class="table-scroll"><table><thead><tr><th>Item</th><th>Bytes / weight</th><th>vB contribution</th></tr></thead><tbody><tr><td>Funding output (P2SH, 23 B script)</td><td>32 B serialized</td><td>32</td></tr>
+<tr><td>Spend input, non-witness (outpoint+seq+scriptSig push)</td><td>32+4+1+35+4 = 76 B</td><td>76</td></tr>
+<tr><td>Spend witness (44 items + 2,526 B script)</td><td>≤ 4,727 WU total tx weight (published, native w/ OP_RETURN nonce)</td><td>—</td></tr>
+<tr><td>Spend tx total, native P2WSH, no OP_RETURN</td><td>—</td><td>1,139 (published, 88/95/96-bit)</td></tr>
+<tr><td>P2SH wrapper delta vs native</td><td>+35 B non-witness</td><td>+35</td></tr>
+<tr><td>Omni OP_RETURN output (payload 20–80 B class)</td><td>~29–52 B</td><td>~+40 typical</td></tr>
+<tr><td><strong>Spend tx total, this prototype (1-in, recipient + OP_RETURN)</strong></td><td></td><td><strong>≈ 1,180–1,220 vB</strong></td></tr>
+<tr><td>Funding+spend fee at 2.3 sat/vB</td><td></td><td>≈ 2,800–2,900 sat all-in</td></tr></tbody></table></div>
+<p>Sub-job 2 must recompute these from built transactions (not copy them); <code>mastercoin-wire</code>'s <code>vsize</code> module is the in-repo estimator to extend. The committed Gate 2 script (§4) reproduces the weight arithmetic from the published witness-item budget so the numbers are checkable today.</p>
+<h2 id="4-gate-2-security-profile-derivation">4. Gate 2 — security profile derivation</h2>
+<p>Everything in this section is derived from the published formulas, not transcribed from anyone's results table. The executable version is <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/contrib/mastercoin/tools/pqsb_gate2_math.py" target="_blank" rel="noopener">undefined</a> (stdlib-only Python); it recomputes every number below from <code>q = secp256k1 group order</code>, <code>N = 105</code>, <code>h = 8</code>, <code>c = 3</code>, and asserts agreement with the published expected-trial exponents to within rounding. If the script and this section ever disagree, the script's output is the finding and one of them is wrong — that is the point of committing both.</p>
+<h3 id="41-at-rest-margin-150-bits">4.1 At-rest margin (~150 bits)</h3>
+<p>At rest no opening is public. To spend, an attacker must produce, for at least one of the <code>N = 105</code> commitments, a preimage <code>Σ</code> with <code>HASH160(Σ) = commitment_j</code> (160-bit output), <em>and</em> still satisfy the distance/pin machinery. Multi-target preimage search over <code>N</code> targets costs <code>2^160 / N</code>:</p>
+<div class="doc-code-wrap"><div class="doc-code-lang">text</div><pre><code>at-rest bits = 160 − log2(105) ≈ 160 − 6.71 ≈ 153.3 bits</code></pre></div>
+<p>The published &quot;~150-bit&quot; figure is this bound rounded down with headroom for the &lt; 1,000-commitment family generally; we keep the conservative ~150-bit claim. Our P2SH-P2WSH wrapper additionally hides the witness program behind <code>HASH160(redeemScript)</code> at rest — same 160-bit class, so the wrapper neither raises nor lowers the at-rest bound. (Native P2WSH hides the script behind 256-bit SHA256; the binding constraint either way is the 160-bit commitment layer.)</p>
+<h3 id="42-in-flight-bound-the-8096-bits-of-0">4.2 In-flight bound (the 80–96 bits of §0)</h3>
+<p>One distance position, one <em>disclosed</em> scalar: <code>d</code> is uniform over <code>q</code> values and <code>4L</code> of them pass (intervals of half-width <code>L</code> around <code>±s</code>, two signs × <code>2L</code>), so:</p>
+<div class="doc-code-wrap"><div class="doc-code-lang">text</div><pre><code>p = 4L / q                         (per-position forger success)
+alpha = p^8                        (8 positions, mu = 1: no permutation factor)
+in-flight bits = -log2(alpha) = 8 * log2(q / 4L)</code></pre></div>
+<p>The security target is chosen by setting <code>L</code> (equivalently <code>p = 2^(−bits/8)</code>):</p>
+<div class="table-scroll"><table><thead><tr><th>Target</th><th><code>p</code> per position</th><th><code>L ≈ q·p/4</code> (bits of q)</th><th>Forger expected trials</th></tr></thead><tbody><tr><td>80 bits</td><td>2^−10.000</td><td>~2^244.0</td><td>2^80</td></tr>
+<tr><td>88 bits</td><td>2^−11.000</td><td>~2^243.0</td><td>2^88</td></tr>
+<tr><td>95 bits (μ ≤ 2)</td><td>2^−11.750 *</td><td>~2^242.4</td><td>2^95</td></tr>
+<tr><td>96 bits</td><td>2^−12.000</td><td>~2^242.0</td><td>2^96</td></tr></tbody></table></div>
+<p>\* μ ≤ 2 lets the forger use up to 2 orderings, costing 1 bit, which the 95-bit profile repays by shrinking <code>L</code> — net per-position <code>p = 2^(−(95+1)/8) = 2^−12</code> before the μ factor. The Gate 2 script keeps the μ term explicit so this cannot be silently dropped.</p>
+<p><strong>Signer advantage (why the owner grinds in seconds what costs a forger 2^88).</strong> The owner tests each challenge against all <code>N</code> undisclosed scalars at once. Per candidate nonce:</p>
+<div class="doc-code-wrap"><div class="doc-code-lang">text</div><pre><code>theta_0 = (N)_h * p^h              falling factorial: h distinct scalars
+theta   = theta_0 * p_tot          p_tot = p_val * f  (pin-valid fraction
+                                   ~0.4351 * mu=1 fraction ~0.5722
+                                   ~ 0.2490; 0.3719 for mu &lt;= 2)
+expected owner trials = 1 / theta
+selection factor theta_0/alpha ~ 2^51.27 (mu=1 profiles)</code></pre></div>
+<p>Worked check, 88-bit profile: <code>(105)_8 ≈ 2^53.3</code>, <code>p^8 = 2^−88</code>, <code>p_tot ≈ 2^−2.0</code> → expected trials <code>2^36.7</code>. The published table says <code>2^36.73</code>. 80-bit: <code>2^(88−80)</code> easier → <code>2^28.73</code> ✓. 96-bit → <code>2^44.73</code> ✓. 95-bit (μ ≤ 2, <code>p_tot = 0.3719</code>, effective <code>p^8·μ = 2^−95</code>) → <code>2^44.15</code> ✓. The script asserts all four.</p>
+<h3 id="43-what-an-in-flight-forgery-is-worth-in-mining-terms">4.3 What an in-flight forgery is worth in mining terms</h3>
+<p>A forgery trial is a double-SHA256-class hash of a candidate transaction — directly comparable to mining work. At ~2^79.04 header hashes per block network-wide and a 3.125 BTC subsidy (counting one forgery trial, conservatively, as two header hashes):</p>
+<div class="table-scroll"><table><thead><tr><th>Target</th><th>Expected forgery cost</th><th>In network terms</th></tr></thead><tbody><tr><td>80 bits</td><td>2^80 trials</td><td>~4 blocks of the whole network (~12 BTC subsidy)</td></tr>
+<tr><td>88 bits</td><td>2^88 trials</td><td>~1,000 blocks (~3,100 BTC, ~1 week of all hashpower)</td></tr>
+<tr><td>96 bits</td><td>2^96 trials</td><td>~255,000 blocks (~800,000 BTC, ~5 years of all hashpower)</td></tr></tbody></table></div>
+<p>…to be spent <strong>inside one confirmation window</strong>, against one UTXO, for a prize capped at that UTXO's value. That asymmetry — not the raw bit count — is the operational argument. It is also why §0 insists the number be printed on the tin: an operator moving treasury-scale value in a single lock should read this table, conclude the window economics are theirs to judge, and have Config A available when they don't like them.</p>
+<h3 id="44-quantum-accounting-honest-version">4.4 Quantum accounting (honest version)</h3>
+<ul><li><strong>Shor:</strong> zero advantage on either layer. At rest there is no public key to attack (hash commitments only); in flight the distance predicate's soundness is a counting bound that holds even given a discrete-log oracle.</li><li><strong>Grover:</strong> at most quadratic in <em>query</em> complexity — ~75-bit quantum query cost against the at-rest multi-target preimage, ~40–48-bit against the in-flight search. These are query counts, not wall-clock: Grover parallelizes poorly (serial circuit depth), and the in-flight attacker has ~10 minutes. Concrete quantum costing inside that window is, as the paper itself says, an open question. We state the query bounds so nobody mistakes &quot;Shor-proof&quot; for &quot;128-bit post-quantum&quot; — PQSB-SegWit is a <strong>migration bridge with a bounded window</strong>, and the long-horizon answer remains the Config A / hash-based deep-margin line and, eventually, whatever Bitcoin itself adopts.</li></ul>
+<h2 id="5-what-gate-1-must-still-prove-sub-job-3-regtest">5. What Gate 1 must still prove (sub-job 3, regtest)</h2>
+<p>This design assumes, and sub-job 3 must demonstrate end-to-end on regtest against <code>omnicored</code> from this tree:</p>
+<ol><li>A Class C spend whose <code>vin[0]</code> is the P2SH-P2WSH PQSB lock is attributed to the lock's P2SH address as Omni sender (checklist item 2 — witness-prevout attribution is <em>tested</em>, never assumed).</li><li>The token recipient is the classical output Omni's highest-<code>vout</code> reference rule selects — with adversarial orderings (change after recipient, Exodus placeholder) shown to misroute in test fixtures and excluded by the builder.</li><li>The locktime/sequence grind produces sighashes <code>omnicored</code> accepts (BIP 68/113/125 interactions at the ground values actually emitted).</li><li>One-time discipline under failure: a grind or broadcast error leaves the pool burned, not reusable (checklist items 4, 9).</li></ol>
+<p>Until Gate 1 passes, every sentence in §2 is a hypothesis with a test plan, not a result.</p>
+<h2 id="6-clean-room-provenance-gate-3-hard-rule">6. Clean-room provenance (Gate 3 hard rule)</h2>
+<p>This prototype is original MIT-licensed Rust written for Mastercoin. Upstream EspressoSystems PQSB source carries <strong>no licence</strong> and was <strong>not opened, read, translated, copied, or paraphrased</strong> at any point in this work — most strictly around the solver's secret-scalar table and search loop, which sub-job 2 will implement from the mathematical description alone (sorted-scalar binary search over disjoint acceptance intervals, §1.1, is fully specified by the published predicate).</p>
+<p>Published specification sources used (accessed Dec 2026):</p>
+<ol><li>gets, B. Fisch, B. Bünz (Espresso Systems), <em>Practical Quantum Safe Bitcoin</em> — Delving Bitcoin topic 3228 (2026-12-05), the authors' own full write-up: introspection signatures, distance predicate, PQSB-segwit multi-position-pin construction, resource/security tables. <code>https://delvingbitcoin.org/t/practical-quantum-safe-bitcoin/3228</code></li><li>gets, B. Fisch, B. Bünz, <em>Practical Quantum-Safe Bitcoin Without Soft Forks</em> (paper, linked from source 1) — cited for §-level structure; sub-job 2 transcribes the §6.4 stack schedule from this text.</li><li>Decentralized Thoughts (2026-12-07), <em>Post-Quantum Bitcoin Without a Soft Fork: Introspection Signatures and the Distance Puzzle</em> — secondary exposition of the same paper. <code>https://decentralizedthoughts.github.io/2026-12-07-post-quantum-bitcoin-without-a-soft-fork/</code></li><li>In-repo QSB record (different construction, context only): <code>QSB-ADOPTION.md</code>, <code>QSB-MAINNET-RUN.md</code>, <code>QSB-V2-GRIND-REDUCTION.md</code>, and Levy's <em>Quantum-Safe Bitcoin Transactions Without Softforks</em> as cited there; BIP 141/143/68/125 for the wrapper and nonce fields.</li></ol>
+<p>If sub-job 2 hits a behavior knowable only from Espresso source, the rule is stop-and-report that gap in the PR — never read the source.</p>
+<h2 id="7-security-checklist-for-this-sub-job-antony-16-dec-2026">7. Security checklist for this sub-job (Antony, 16 Dec 2026)</h2>
+<p>Scope of this sub-job: docs + reproducible math + a crate skeleton whose prover/verifier/grinder are <strong>fail-closed stubs</strong> (they refuse every spend). No funds, consensus, bridge, shielded, swap, reserve, or indexer code is touched, so checklist section A attack tests attach to the parts of the skeleton that already enforce policy (one-time guard, nonce-space constraints, network binding, parameter bounds) — each has a test showing the concrete misuse being refused. The full adversarial suite (witness malleation, permutation forgery attempts, tampered amounts) is owed by sub-job 2 against the real verifier.</p>
+<div class="table-scroll"><table><thead><tr><th>#</th><th>Item</th><th>Verdict for this sub-job</th></tr></thead><tbody><tr><td>1</td><td>Address balances, not coins</td><td>N/A — no timelock/refund path; grind <code>nLockTime</code> is timestamp-form already-satisfied and BIP 68 is disabled by construction (§2.1)</td></tr>
+<tr><td>2</td><td>Destination address types</td><td>PASS by design + test — builder types accept only classical recipients; witness-prevout attribution is Gate 1's regtest burden (§5), Exodus/empty scripts rejected in skeleton validation</td></tr>
+<tr><td>3</td><td>Reorgs and rollbacks</td><td>N/A — no state/journal code in skeleton</td></tr>
+<tr><td>4</td><td>Replay and single use</td><td>PASS — <code>OneTimeLock</code> state machine burns the pool on first release attempt; second use is a tested refusal</td></tr>
+<tr><td>5</td><td>Nullifiers and seeds</td><td>N/A — no shielded-pool code</td></tr>
+<tr><td>6</td><td>Anchors</td><td>N/A — no anchor/registry code</td></tr>
+<tr><td>7</td><td>Network binding</td><td>PASS — lock parameters carry <code>Network</code> and cross-network use is a tested refusal</td></tr>
+<tr><td>8</td><td>Untrusted counts</td><td>PASS — <code>N</code>, <code>h</code>, <code>c</code>, witness-item counts are fixed constants with bound-checked constructors; no count is read from untrusted bytes in the skeleton</td></tr>
+<tr><td>9</td><td>Crash consistency</td><td>PASS at skeleton level — pool state transitions to burned <em>before</em> any release path returns material; error paths never un-burn</td></tr>
+<tr><td>10</td><td>Bounds</td><td>PASS — literal boundary tests (0, <code>u32::MAX</code> locktime/sequence edges, out-of-range targets) in the crate tests</td></tr>
+<tr><td>11</td><td>Exact script encodings</td><td>N/A yet — no script bytes are emitted by the skeleton (deliberate, §1.2 gap); owed by sub-job 2 with pinned encodings</td></tr>
+<tr><td>12</td><td>Mutation check</td><td>PASS — deleting the one-time guard's state transition or the BIP 68 disable-flag check turns named tests red (noted in the test names/comments for the QA mutation pass)</td></tr></tbody></table></div>
+<p>Section C: this document and the PR claim no audit and no red-team result; they name the tests that exist. The published PQSB work is likewise described by its authors as unaudited research — quoted here as their characterization, not as our verdict in either direction.</p>
+          </div>
+<nav class="doc-pager" aria-label="Adjacent documents">
+      <a class="doc-pager-link" href="/docs/qsb-adoption.html"><span class="doc-pager-label">← Previous</span><span class="doc-pager-title">Quantum-Safe Bitcoin (QSB) Adoption</span></a>
+      <a class="doc-pager-link doc-pager-next" href="/docs/revival-roadmap.html"><span class="doc-pager-label">Next →</span><span class="doc-pager-title">Revival Roadmap</span></a>
+    </nav>
+        </article>
+<aside class="doc-toc" aria-label="On this page"><p class="doc-toc-title">On this page</p><ul><li><a href="#0-read-this-first-the-8096-bit-in-flight-window-and-config-a">0. READ THIS FIRST — the 80–96-bit in-flight window, and Config A</a></li>
+<li><a href="#1-the-construction-published-spec-summary">1. The construction (published-spec summary)</a></li>
+<li><a href="#11-the-distance-puzzle-pure-hash-integer-search" class="doc-toc-h3">1.1 The Distance Puzzle (pure-hash / integer search)</a></li>
+<li><a href="#12-the-segwit-v0-lock-and-multi-position-pins" class="doc-toc-h3">1.2 The SegWit v0 lock and multi-position pins</a></li>
+<li><a href="#2-mastercoin-binding-p2sh-p2wsh-omni-class-c">2. Mastercoin binding: P2SH-P2WSH + Omni Class C</a></li>
+<li><a href="#21-grind-nonce-placement-locktime-sequence" class="doc-toc-h3">2.1 Grind-nonce placement (locktime / sequence)</a></li>
+<li><a href="#22-funding-and-spend-flow" class="doc-toc-h3">2.2 Funding and spend flow</a></li>
+<li><a href="#3-size-vb-accounting">3. Size / vB accounting</a></li>
+<li><a href="#4-gate-2-security-profile-derivation">4. Gate 2 — security profile derivation</a></li>
+<li><a href="#41-at-rest-margin-150-bits" class="doc-toc-h3">4.1 At-rest margin (150 bits)</a></li>
+<li><a href="#42-in-flight-bound-the-8096-bits-of-0" class="doc-toc-h3">4.2 In-flight bound (the 80–96 bits of §0)</a></li>
+<li><a href="#43-what-an-in-flight-forgery-is-worth-in-mining-terms" class="doc-toc-h3">4.3 What an in-flight forgery is worth in mining terms</a></li>
+<li><a href="#44-quantum-accounting-honest-version" class="doc-toc-h3">4.4 Quantum accounting (honest version)</a></li>
+<li><a href="#5-what-gate-1-must-still-prove-sub-job-3-regtest">5. What Gate 1 must still prove (sub-job 3, regtest)</a></li>
+<li><a href="#6-clean-room-provenance-gate-3-hard-rule">6. Clean-room provenance (Gate 3 hard rule)</a></li>
+<li><a href="#7-security-checklist-for-this-sub-job-antony-16-dec-2026">7. Security checklist for this sub-job (Antony, 16 Dec 2026)</a></li></ul></aside>
+      </div>
+    </div>
+  </main>
+<footer>
+    <div class="container">
+      <div class="footer-grid">
+        <div>
+          <div class="brand footer-brand">
+            <span class="brand-mark"><img src="/logo.svg" alt="Mastercoin emblem" width="28" height="28" /></span>
+            <span>Mastercoin</span>
+          </div>
+          <p class="footer-copy">
+            Bitcoin's original token protocol (founded 2013, formerly Omni Layer). Maintained in the open with MIT-licensed C++ consensus and zero-dependency Rust tooling.
+          </p>
+          <div class="footer-social">
+            <a class="footer-social-link" href="https://github.com/mastercoin-MSC" target="_blank" rel="noopener" aria-label="Mastercoin on GitHub">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M12 .5a12 12 0 0 0-3.79 23.39c.6.11.82-.26.82-.58v-2.04c-3.34.73-4.04-1.61-4.04-1.61-.55-1.39-1.34-1.76-1.34-1.76-1.09-.75.08-.73.08-.73 1.2.09 1.84 1.24 1.84 1.24 1.07 1.84 2.81 1.31 3.5 1 .11-.78.42-1.31.76-1.61-2.66-.3-5.47-1.33-5.47-5.93 0-1.31.47-2.38 1.24-3.22-.13-.3-.54-1.52.12-3.18 0 0 1.01-.32 3.3 1.23a11.5 11.5 0 0 1 6 0c2.29-1.55 3.3-1.23 3.3-1.23.66 1.66.25 2.88.12 3.18.77.84 1.24 1.91 1.24 3.22 0 4.61-2.81 5.63-5.48 5.92.43.37.81 1.1.81 2.22v3.29c0 .32.22.7.82.58A12 12 0 0 0 12 .5z"/></svg>
+            </a>
+            <a class="footer-social-link" href="https://discord.gg/MDj3gHpMA9" target="_blank" rel="noopener" aria-label="Mastercoin Discord">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M20.32 4.37A19.8 19.8 0 0 0 15.43 2.85a.07.07 0 0 0-.08.04c-.21.38-.44.87-.61 1.25a18.3 18.3 0 0 0-5.49 0 12.6 12.6 0 0 0-.62-1.25.08.08 0 0 0-.08-.04A19.7 19.7 0 0 0 3.68 4.37a.07.07 0 0 0-.03.03C.53 9.05-.32 13.58.1 18.06a.08.08 0 0 0 .03.06 19.9 19.9 0 0 0 5.99 3.03.08.08 0 0 0 .08-.03c.46-.63.87-1.3 1.23-1.99a.08.08 0 0 0-.04-.11 13.1 13.1 0 0 1-1.87-.89.08.08 0 0 1-.01-.13c.13-.09.25-.19.37-.29a.07.07 0 0 1 .08-.01c3.93 1.79 8.18 1.79 12.06 0a.07.07 0 0 1 .08.01c.12.1.25.2.37.29a.08.08 0 0 1-.01.13c-.6.35-1.22.64-1.87.89a.08.08 0 0 0-.04.11c.36.7.77 1.36 1.22 1.99a.08.08 0 0 0 .08.03 19.8 19.8 0 0 0 6-3.03.08.08 0 0 0 .03-.06c.5-5.18-.84-9.68-3.55-13.66a.06.06 0 0 0-.03-.03zM8.02 15.33c-1.18 0-2.16-1.08-2.16-2.42 0-1.33.96-2.42 2.16-2.42 1.21 0 2.18 1.1 2.16 2.42 0 1.34-.96 2.42-2.16 2.42zm7.97 0c-1.18 0-2.16-1.08-2.16-2.42 0-1.33.96-2.42 2.16-2.42 1.21 0 2.18 1.1 2.16 2.42 0 1.34-.95 2.42-2.16 2.42z"/></svg>
+            </a>
+          </div>
+        </div>
+        <div class="footer-cols">
+          <div class="footer-col">
+            <h4>Site</h4>
+            <a href="/docs/">Docs &amp; Specs</a>
+            <a href="/updates/">Updates</a>
+            <a href="/download.html">Download</a>
+            <a href="/security.html">Security &amp; PGP</a>
+            <a href="/status.html">Live Status</a>
+          </div>
+          <div class="footer-col">
+            <h4>Build</h4>
+            <a href="/contribute.html">Contribute</a>
+            <a href="/integrate.html">Integrate</a>
+            <a href="/contributors.html">Hall of Contributors</a>
+            <a href="https://github.com/mastercoin-MSC/mastercoin-core" target="_blank" rel="noopener">GitHub</a>
+            <a href="https://github.com/mastercoin-MSC/mastercoin-core/releases" target="_blank" rel="noopener">Releases</a>
+          </div>
+          <div class="footer-col">
+            <h4>Live Apps</h4>
+            <a href="https://wallet.mastercoin.org/">Web Wallet</a>
+            <a href="https://signet.mastercoin.org/">Signet Verifier</a>
+            <a href="https://faucet.mastercoin.org/">Signet Faucet</a>
+            <a href="https://records-demo.mastercoin.org/">Records Demo</a>
+            <a href="/updates/feed.xml">Atom Feed</a>
+          </div>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span>© 2013–2027 Mastercoin Core contributors · MIT License · Zero analytics or trackers.</span>
+        <a href="#top">Back to top ↑</a>
+      </div>
+    </div>
+  </footer>
+  <script src="/updates/theme.js?v=20270102c"></script>
+  <script src="/ux.js?v=20270102c"></script>
+  <script src="/docs/docs.js?v=20270102c"></script>
+</body>
+</html>
