@@ -416,8 +416,13 @@ impl Wallet {
                 Some(&"1") => true,
                 Some(_) => return Err("bad note confirmed flag".into()),
             };
-            Ok(Note { asset: p[0].parse().map_err(|_| "bad note")?,
-                amount: p[1].parse().map_err(|_| "bad note")?,
+            let asset: u32 = p[0].parse().map_err(|_| "bad note")?;
+            let amount: u64 = p[1].parse().map_err(|_| "bad note")?;
+            if asset == 0 || amount > i64::MAX as u64 {
+                return Err("bad note".into());
+            }
+            Ok(Note { asset,
+                amount,
                 salt: salt?,
                 leaf: p[3].parse().map_err(|_| "bad note")?, spent: p[4] == "1",
                 confirmed })
@@ -749,7 +754,9 @@ impl Wallet {
         explicit_inputs: Option<&[usize]>,
     ) -> SResult<Prepared> {
         if self.network == LedgerNetwork::Mainnet { return Err("mainnet refused".into()); }
+        if asset == 0 { return Err("asset must be non-zero".into()); }
         if amount == 0 { return Err("amount must be positive".into()); }
+        if amount > i64::MAX as u64 { return Err("amount exceeds MAX_INT_8_BYTES".into()); }
         let net = self.network;
         let (sk, my_pk) = self.stark_keypair();
         let tree = self.tree();
@@ -1012,8 +1019,15 @@ impl Wallet {
         self.apply_view_state(&view);
         // Imported leaves are not canonical evidence: they must never
         // advance the canonical prefix, or a later scan could treat an
-        // unfunded pair sitting in them as confirmed.
+        // unfunded pair sitting in them as confirmed. Conversely, any note
+        // whose commitment already sits inside `0..canonical_leaf_len` was
+        // observed in canonical chain/WAL history.
         self.canonical_leaf_len = canonical_leaf_len;
+        for n in &mut self.notes {
+            if n.amount > 0 && n.leaf < canonical_leaf_len {
+                n.confirmed = true;
+            }
+        }
         self.refresh_spent_from_canonical();
         self.reindex_pending_after_leaves_growth(old_len);
         Ok(())
@@ -1876,5 +1890,77 @@ mod tests {
                 "legacy/pool address {legacy} must be refused"
             );
         }
+    }
+
+    #[test]
+    fn concurrent_multi_asset_msc_and_musd_packets_import_after_wal_sync_and_spend_cleanly() {
+        const ASSET_MUSD: u32 = 5;
+        let net = LedgerNetwork::Regtest;
+        let mut pool = mastercoin_consensus_ffi::Pool::new(net);
+
+        let mut alice = Wallet::generate(net);
+        let mut carol = Wallet::generate(net);
+        let mut bob = Wallet::generate(net);
+        let bob_pk = bob.stark_keypair().1;
+
+        // Alice shields MSC (asset 1) directly to Bob; Carol concurrently shields mUSD (asset 5)
+        // directly to Bob against the SAME empty root before seeing Alice's tx!
+        let p_msc = alice.prepare_shield(ASSET_MSC, 50_000_000, Some(bob_pk)).expect("alice shield msc");
+        let pkt_msc = alice.packet(&p_msc).expect("msc packet");
+        let p_musd = carol.prepare_shield(ASSET_MUSD, 250_000_000_000, Some(bob_pk)).expect("carol shield musd");
+        let pkt_musd = carol.packet(&p_musd).expect("musd packet");
+
+        let mut dep1 = [0u8; 36];
+        dep1[0] = 1;
+        let mut dep2 = [0u8; 36];
+        dep2[0] = 2;
+        assert_eq!(pool.apply_wire(&wire_of(net, &p_msc.pt), Some(dep1)), 0);
+        assert_eq!(pool.apply_wire(&wire_of(net, &p_musd.pt), Some(dep2)), 0);
+
+        // Bob runs pq-shielded-sync FIRST, then imports mUSD and MSC out-of-order!
+        bob.sync_from_wal(&pool.snapshot()).expect("bob wal sync");
+        assert_eq!(bob.leaves.len(), 4);
+
+        bob.import_packet(&pkt_musd).expect("import musd after wal sync");
+        bob.import_packet(&pkt_msc).expect("import msc after wal sync");
+        // Idempotent duplicate import must also succeed
+        bob.import_packet(&pkt_musd).expect("duplicate import musd");
+
+        assert_eq!(bob.unspent_balance(ASSET_MSC), 50_000_000);
+        assert_eq!(bob.unspent_balance(ASSET_MUSD), 250_000_000_000);
+        assert!(bob.notes.iter().all(|n| n.confirmed && !n.spent));
+
+        // Both imported notes prove against the live pool root and are accepted by consensus!
+        let bob_btc_pk = bob.btc_key().unwrap().compressed_pubkey();
+        let un_msc = bob.prepare_unshield(ASSET_MSC, 50_000_000, bob_btc_pk).expect("unshield msc");
+        assert_eq!(pool.apply_wire(&wire_of(net, &un_msc.pt), None), 0);
+        bob.apply_prepared(&un_msc);
+
+        let un_musd = bob.prepare_unshield(ASSET_MUSD, 250_000_000_000, bob_btc_pk).expect("unshield musd");
+        assert_eq!(pool.apply_wire(&wire_of(net, &un_musd.pt), None), 0);
+        bob.apply_prepared(&un_musd);
+
+        assert_eq!(pool.shielded_supply(ASSET_MSC), 0);
+        assert_eq!(pool.shielded_supply(ASSET_MUSD), 0);
+    }
+
+    #[test]
+    fn prepare_rejects_asset_zero_and_amount_above_i64_max_before_proving() {
+        let net = LedgerNetwork::Regtest;
+        let w = Wallet::generate(net);
+        let pk = w.stark_keypair().1;
+        let btc_pk = w.btc_key().unwrap().compressed_pubkey();
+        let over = (i64::MAX as u64) + 1;
+
+        assert!(w.prepare_shield(0, 100, None).is_err());
+        assert!(w.prepare_transfer(0, 100, pk).is_err());
+        assert!(w.prepare_unshield(0, 100, btc_pk).is_err());
+        assert!(w.prepare_full_drain_unshields(0, btc_pk).is_err());
+
+        assert!(w.prepare_shield(ASSET_MSC, over, None).is_err());
+        assert!(w.prepare_transfer(ASSET_MSC, over, pk).is_err());
+        assert!(w.prepare_unshield(ASSET_MSC, over, btc_pk).is_err());
+        assert!(w.prepare_shield(ASSET_MSC, u64::MAX, None).is_err());
+        assert!(w.notes.is_empty() && w.leaves.is_empty() && w.shield_nonce == 0);
     }
 }

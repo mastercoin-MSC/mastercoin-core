@@ -457,6 +457,345 @@ class TestSignetVerifierAllTypesDecode(unittest.TestCase):
         self.assertEqual(parsed["mode_name"], "Shield")
         self.assertEqual(parsed["delta"], "0.10000000")
 
+    def test_redteam_mcpr1_spoofing_supply_underreport_and_expiry(self) -> None:
+        from unittest import mock
+
+        exp_48 = (1_850_000_000).to_bytes(8, "big")[2:8]
+        digest = bytes.fromhex("cd" * 32)
+        mcpr = b"MCPR1\x01" + struct.pack(">IQQQ", 3, 1, 10_000_000_000_000, 10_050_000_000_000) + exp_48 + digest
+        payload_hex = (struct.pack(">HH", 0, 200) + mcpr).hex()
+
+        # Bare offline packet decode must NEVER claim solvency_verified=True without node cross-check
+        base_por = self.v.decode_class_c(payload_hex)["decoded_payload"]["mcpr1"]
+        self.assertFalse(base_por["solvency_verified"])
+        self.assertFalse(base_por["l1_anchor_verified"])
+        self.assertTrue(base_por["self_reported_solvent"])
+
+        real_issuer = "tb1qtqlw9fvp4d2pkdktvg6zca60hydqkxjuz9yayy"
+        attacker = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx"
+        tx_confirmed = {"confirmations": 10, "blocktime": 1_800_000_000}
+        mc_valid = {"consensus_valid": True}
+
+        # 1. Legitimate issuer + sufficient L1 supply + unexpired -> l1_anchor_verified=True
+        with mock.patch.object(
+            self.v,
+            "rpc",
+            return_value={"issuer": real_issuer, "totaltokens": "100000.00000000", "divisible": True, "name": "mUSD"},
+        ):
+            por_ok = dict(base_por)
+            self.v.verify_mcpr1_on_node(por_ok, tx_confirmed, mc_valid, real_issuer, now_unix=1_800_000_100)
+            self.assertTrue(por_ok["l1_anchor_verified"])
+            self.assertTrue(por_ok["issuer_authorized"])
+            self.assertTrue(por_ok["supply_covered"])
+            self.assertFalse(por_ok["expired"])
+            # Off-chain auditor dual-sig still required before solvency_verified
+            self.assertFalse(por_ok["solvency_verified"])
+
+        # 2. Third-party Type 200 spoofing (sender != property issuer) -> REJECTED
+        with mock.patch.object(
+            self.v,
+            "rpc",
+            return_value={"issuer": real_issuer, "totaltokens": "100000.00000000", "divisible": True, "name": "mUSD"},
+        ):
+            por_spoof = dict(base_por)
+            self.v.verify_mcpr1_on_node(por_spoof, tx_confirmed, mc_valid, attacker, now_unix=1_800_000_100)
+            self.assertFalse(por_spoof["l1_anchor_verified"])
+            self.assertFalse(por_spoof["issuer_authorized"])
+            self.assertEqual(por_spoof["verification_status"], "rejected_or_spoofed")
+
+        # 3. Crooked issuer minted 500,000 mUSD on L1 while claiming 100,000 mUSD in MCPR1 -> REJECTED
+        with mock.patch.object(
+            self.v,
+            "rpc",
+            return_value={"issuer": real_issuer, "totaltokens": "500000.00000000", "divisible": True, "name": "mUSD"},
+        ):
+            por_under = dict(base_por)
+            self.v.verify_mcpr1_on_node(por_under, tx_confirmed, mc_valid, real_issuer, now_unix=1_800_000_100)
+            self.assertFalse(por_under["l1_anchor_verified"])
+            self.assertFalse(por_under["supply_covered"])
+            self.assertEqual(por_under["verification_status"], "rejected_or_spoofed")
+
+        # 4. Expired MCPR1 anchor -> REJECTED
+        with mock.patch.object(
+            self.v,
+            "rpc",
+            return_value={"issuer": real_issuer, "totaltokens": "100000.00000000", "divisible": True, "name": "mUSD"},
+        ):
+            por_exp = dict(base_por)
+            self.v.verify_mcpr1_on_node(por_exp, tx_confirmed, mc_valid, real_issuer, now_unix=1_900_000_000)
+            self.assertFalse(por_exp["l1_anchor_verified"])
+            self.assertTrue(por_exp["expired"])
+
+    def test_redteam_polyglot_op_return_non_vin0_mcpt_and_private_bech32m(self) -> None:
+        # 1. Polyglot OP_RETURN smuggling: push starting with b"xxxxomni" MUST be ignored like omnicored
+        decoy_body = b"xxxxomni" + struct.pack(">HHIQ", 0, 0, 3, 999_000_000)
+        real_body = b"omni" + struct.pack(">HHIQ", 0, 0, 3, 100)
+        fake_tx = {
+            "vout": [
+                {"scriptPubKey": {"hex": (b"\x6a" + bytes([len(decoy_body)]) + decoy_body).hex()}},
+                {"scriptPubKey": {"hex": (b"\x6a" + bytes([len(real_body)]) + real_body).hex()}},
+            ]
+        }
+        found = self.v.find_omni_payloads(fake_tx)
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0]["vout"], 1)
+        self.assertEqual(found[0]["payload"], struct.pack(">HHIQ", 0, 0, 3, 100).hex())
+
+        # 2. Non-vin[0] decoy MCPT witness must NOT be classified as active mcpt_carrier
+        wire = (
+            b"MCPT"
+            + bytes([1, 2])
+            + struct.pack(">I", 3)
+            + bytes([1])
+            + struct.pack(">Q", 10_000_000)
+            + bytes([0])
+            + b"\x11" * 32
+            + b"\x22" * 64
+            + b"\x33" * 64
+            + bytes([0])
+            + struct.pack(">H", 0)
+            + struct.pack(">I", 4)
+            + b"\xde\xad\xbe\xef"
+        )
+        xonly = b"\x44" * 32
+        leaf = b"\x00\x63\x4c" + bytes([len(wire)]) + wire + b"\x68\x20" + xonly + b"\xac"
+        ctrl = (b"\xc0" + xonly).hex()
+        sig = ("aa" * 64)
+        decoy_mcpt_tx = {
+            "vin": [
+                {"txid": "11" * 32, "vout": 0, "scriptSig": {"hex": ""}, "txinwitness": ["bb" * 71, "02" + "cc" * 32]},
+                {"txid": "22" * 32, "vout": 0, "scriptSig": {"hex": ""}, "txinwitness": [sig, leaf.hex(), ctrl]},
+            ]
+        }
+        notes = self.v.analyze_inputs(decoy_mcpt_tx)
+        self.assertEqual([n for n in notes if n.get("mcpt_carrier")], [])
+
+        # 3. Unified private address BIP-350 Bech32m checksum validation
+        valid_smsc = "smsc1qqqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9swf7tvu"
+        self.assertTrue(self.v.is_valid_private_address(valid_smsc))
+        # Flip last checksum char ('u' -> 'q') -> must reject
+        self.assertFalse(self.v.is_valid_private_address(valid_smsc[:-1] + "q"))
+        # Legacy/internal smscpool1 prefix -> must reject
+        self.assertFalse(self.v.is_valid_private_address("smscpool1qqqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9s"))
+
+    def test_evm_reserve_disclosures_ssrf_and_por_inspect(self) -> None:
+        import hashlib
+        import json
+        import os
+        import tempfile
+        from unittest import mock
+
+        # 1. Exact integer ERC-20 decimal conversion (floor when > 8 decimals, reject > 18)
+        self.assertEqual(self.v.evm_balance_to_willets(105_000_000_000, 6), 10_500_000_000_000)
+        self.assertEqual(self.v.evm_balance_to_willets(1_000_000_009_999_999_999, 18), 100_000_000)
+        with self.assertRaises(ValueError):
+            self.v.evm_balance_to_willets(1, 19)
+
+        # 2. SSRF guards reject http://, localhost, loopback, and link-local metadata endpoints
+        for bad_url in (
+            "http://ethereum-rpc.publicnode.com",
+            "https://localhost/rpc",
+            "https://127.0.0.1/rpc",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://user:pass@example.com/rpc",
+        ):
+            with self.assertRaises(ValueError):
+                self.v._validate_evm_rpc_url(bad_url)
+
+        # 3. evm_reserve_report validates chain/asset/vault & rejects zero-address / bad chain
+        code_bad_chain, _ = self.v.evm_reserve_report(999999, "usdc", "0x" + "11" * 20)
+        self.assertEqual(code_bad_chain, 400)
+        code_bad_zero, _ = self.v.evm_reserve_report(42161, "usdc", "0x" + "00" * 20)
+        self.assertEqual(code_bad_zero, 400)
+        code_bad_asset, _ = self.v.evm_reserve_report(42161, "dai", "0x" + "11" * 20)
+        self.assertEqual(code_bad_asset, 400)
+
+        # Empty "0x" eth_call return must fail closed (rpc_error)
+        with mock.patch.dict(os.environ, {"SIGNET_EVM_RPC_42161": "https://example.invalid/arb"}), \
+             mock.patch.object(self.v, "_evm_jsonrpc_post", return_value="0x"):
+            with self.v._EVM_CACHE_LOCK:
+                self.v._EVM_BAL_CACHE.clear()
+            bad_rpc = self.v.fetch_evm_erc20_balance(
+                42161, "0xaf88d065e77c8cc2239327c5edb3a432268e5831", "0x" + "11" * 20, decimals=6
+            )
+            self.assertFalse(bad_rpc["ok"])
+            self.assertEqual(bad_rpc["status"], "rpc_error")
+
+        # 4. Canonical reserve report & verify_mcpr1_on_node: covered vs undercollateralized EVM vault!
+        rep_obj = {
+            "schema": "mcpr1_reserve_report_v1",
+            "network_tag": "signet",
+            "property_id": 7,
+            "token_label": "mUSD (Arb USDC-backed)",
+            "backing_model": "evm_usdc_backed",
+            "l1_freeze_enabled": True,
+            "evm_reserve": {
+                "chain_id": 42161,
+                "asset": "usdc",
+                "token_contract": "0xaf88d065e77c8cc2239327c5edb3a432268e5831",
+                "canonical_token_pinned": True,
+                "token_decimals": 6,
+                "vault_address": "0x" + "11" * 20,
+                "vault_kind": "multisig",
+                "snapshot_block": 290000000,
+                "snapshot_balance_raw": "105000000000",
+            },
+        }
+        rep_norm, rep_canon, rep_sha = self.v.validate_reserve_report_obj(rep_obj)
+        self.assertEqual(rep_sha, hashlib.sha256(rep_canon.encode("utf-8")).hexdigest())
+
+        # Trademark impersonation rejected
+        bad_rep = dict(rep_obj, token_label="USDC")
+        with self.assertRaises(ValueError):
+            self.v.validate_reserve_report_obj(bad_rep)
+
+        real_issuer = "tb1q" + "q" * 38
+        att_digest = "ab" * 32
+        base_por = {
+            "property": 7,
+            "epoch": 1,
+            "l1_circulating_raw": 100_000_0000_0000,
+            "l1_circulating": "100000.00000000",
+            "offchain_reserves_raw": 105_000_0000_0000,
+            "offchain_reserves": "105000.00000000",
+            "expiry_unix": 1_900_000_000,
+            "attestation_digest": att_digest,
+        }
+        tx_confirmed = {"confirmations": 10, "blocktime": 1_800_000_000}
+        mc_valid = {"consensus_valid": True}
+
+        with tempfile.TemporaryDirectory() as td:
+            dpath = os.path.join(td, "por-disclosures.json")
+            with open(dpath, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "disclosures": {
+                            att_digest: {
+                                "reserve_report_json": rep_canon,
+                                "attestation": {"report_sha256": rep_sha},
+                            }
+                        }
+                    },
+                    f,
+                )
+            with mock.patch.dict(os.environ, {"SIGNET_POR_DISCLOSURES_JSON": dpath}), \
+                 mock.patch.object(
+                     self.v,
+                     "rpc",
+                     return_value={"issuer": real_issuer, "totaltokens": "100000.00000000", "divisible": True, "name": "mUSD (Arb USDC-backed)"},
+                 ):
+                # Sufficient live EVM balance ($105,000 >= $100,000)
+                with mock.patch.object(
+                    self.v,
+                    "fetch_evm_erc20_balance",
+                    return_value={"ok": True, "status": "live", "raw_balance": "105000000000", "willets": 10_500_000_000_000, "formatted": "105000.00000000", "block_number": 290000010, "rpc_error": None},
+                ):
+                    por_ok = dict(base_por)
+                    self.v.verify_mcpr1_on_node(por_ok, tx_confirmed, mc_valid, real_issuer, now_unix=1_800_000_100)
+                    self.assertTrue(por_ok["l1_anchor_verified"])
+                    self.assertTrue(por_ok["evm_supply_covered"])
+                    disc = por_ok["backing_disclosure"]
+                    self.assertTrue(disc["upstream_freeze_risk"])
+                    self.assertIn("Circle", disc["trust_tier_badge"])
+                    self.assertEqual(disc["evm_reserve"]["evm_coverage_bps"], 10500)
+
+                # Undercollateralized live EVM balance ($80,000 < $100,000) -> FAIL CLOSED!
+                with mock.patch.object(
+                    self.v,
+                    "fetch_evm_erc20_balance",
+                    return_value={"ok": True, "status": "live", "raw_balance": "80000000000", "willets": 8_000_000_000_000, "formatted": "80000.00000000", "block_number": 290000011, "rpc_error": None},
+                ):
+                    por_drain = dict(base_por)
+                    self.v.verify_mcpr1_on_node(por_drain, tx_confirmed, mc_valid, real_issuer, now_unix=1_800_000_100)
+                    self.assertFalse(por_drain["l1_anchor_verified"])
+                    self.assertFalse(por_drain["evm_supply_covered"])
+                    self.assertEqual(por_drain["verification_status"], "rejected_or_spoofed")
+
+        # 5. inspect_por_disclosure detects tampered report_sha256 mismatch fail-closed
+        code_ok, res_ok = self.v.inspect_por_disclosure(
+            {
+                "reserve_report_json": rep_canon,
+                "attestation": {"report_sha256": rep_sha, "property_id": 7, "network_tag": "signet", "attestation_digest": att_digest},
+            }
+        )
+        self.assertEqual(code_ok, 200)
+        self.assertTrue(res_ok["report_sha_matches"])
+        self.assertIsNone(res_ok["dual_sig_verified"])  # honest: no fake-green without SIGNET_ISSUER_BIN
+
+        code_tamper, res_tamper = self.v.inspect_por_disclosure(
+            {
+                "reserve_report_json": rep_canon.replace("11" * 20, "22" * 20),
+                "attestation": {"report_sha256": rep_sha, "property_id": 7, "network_tag": "signet", "attestation_digest": att_digest},
+            }
+        )
+        self.assertEqual(code_tamper, 200)
+        self.assertFalse(res_tamper["ok"])
+        self.assertFalse(res_tamper["report_sha_matches"])
+        self.assertFalse(res_tamper["dual_sig_verified"])
+
+    def test_multicurrency_optimism_eurc_paxg_xaut_and_circle_xreserve(self) -> None:
+        import os
+        from unittest import mock
+
+        # 1. Optimism USDC with circle_xreserve passes and matches canonical contract
+        op_rep = {
+            "schema": "mcpr1_reserve_report_v1",
+            "network_tag": "mainnet",
+            "property_id": 21,
+            "token_label": "mUSD (OP USDCx-backed)",
+            "backing_model": "evm_usdc_backed",
+            "l1_freeze_enabled": True,
+            "evm_reserve": {
+                "chain_id": 10,
+                "asset": "usdc",
+                "token_contract": "0x0b2c639c533813f4aa9d7837caf62653d097ff85",
+                "canonical_token_pinned": True,
+                "token_decimals": 6,
+                "vault_address": "0x" + "22" * 20,
+                "vault_kind": "circle_xreserve",
+                "snapshot_block": None,
+                "snapshot_balance_raw": None,
+            },
+        }
+        norm_op, _, _ = self.v.validate_reserve_report_obj(op_rep)
+        self.assertEqual(norm_op["evm_reserve"]["vault_kind"], "circle_xreserve")
+
+        # 2. circle_xreserve refused for USDT and PAXG
+        bad_xr = dict(op_rep)
+        bad_xr["backing_model"] = "evm_usdt_backed"
+        bad_xr["evm_reserve"] = dict(op_rep["evm_reserve"], asset="usdt", token_contract="0x94b008aa00579c1307b0ef2c499ad98a8ce58e58")
+        with self.assertRaises(ValueError):
+            self.v.validate_reserve_report_obj(bad_xr)
+
+        # 3. Bare EURC / PAXG / XAUT / USDCx labels rejected
+        for bad_label in ("EURC", "PAXG", "XAUt", "USDCx", "Tether Gold"):
+            bad = dict(op_rep, token_label=bad_label)
+            with self.assertRaises(ValueError):
+                self.v.validate_reserve_report_obj(bad)
+
+        # 4. Unsupported canonical pair (EURC on Arbitrum 42161) returns HTTP 400
+        code_unsup, _ = self.v.evm_reserve_report(42161, "eurc", "0x" + "33" * 20)
+        self.assertEqual(code_unsup, 400)
+
+        # 5. Live PAXG (18 decimals) on Ethereum floors to 8-decimal Mastercoin willets
+        #    1.234567899999999999 PAXG -> 123456789 willets (1.23456789, never rounded up!)
+        paxg_raw = 1_234_567_899_999_999_999
+        paxg_hex = "0x" + f"{paxg_raw:064x}"
+        with mock.patch.dict(os.environ, {"SIGNET_EVM_RPC_1": "https://example.invalid/eth"}), \
+             mock.patch.object(self.v, "_evm_jsonrpc_post", side_effect=[paxg_hex, "0x14f9000"]):
+            with self.v._EVM_CACHE_LOCK:
+                self.v._EVM_BAL_CACHE.clear()
+            code_p, body_p = self.v.evm_reserve_report(1, "paxg", "0x" + "44" * 20)
+        self.assertEqual(code_p, 200)
+        self.assertEqual(body_p["evm_reserve"]["live_check"]["willets"], 123_456_789)
+        self.assertIn("Paxos", body_p["backing_disclosure"]["freeze_risk_summary"])
+
+        # 6. Base EURC and Optimism USDC endpoints succeed cleanly
+        for cid, asset, expected_word in ((8453, "eurc", "EURC"), (10, "usdc", "Circle"), (1, "xaut", "Tether Gold")):
+            code_m, body_m = self.v.evm_reserve_report(cid, asset, "0x" + "55" * 20)
+            self.assertEqual(code_m, 200)
+            self.assertIn(expected_word, body_m["backing_disclosure"]["freeze_risk_summary"])
+
 
 class TestFaucetAndFaviconHtml(unittest.TestCase):
     @classmethod

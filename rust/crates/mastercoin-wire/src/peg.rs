@@ -70,8 +70,23 @@ pub struct PegConfig {
     pub oracles: Vec<String>,
 }
 
+pub(crate) fn validate_oracle_address_cstr(addr: &str) -> Result<(), WireError> {
+    if addr.is_empty()
+        || addr.len() >= 256
+        || !addr
+            .bytes()
+            .all(|b| (0x21..=0x7e).contains(&b) && b != b',' && b != b'|')
+    {
+        return Err(WireError::InvalidPayload(
+            "oracle address must be 1..=255 printable non-whitespace ASCII bytes excluding ',' and '|'"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 impl PegConfig {
-    /// Validate structural invariants from `PEG-DESIGN.md` §3.
+    /// Validate structural invariants from `PEG-DESIGN.md` §3 and `src/omnicore/tx.cpp:833-888`.
     pub fn validate(&self) -> Result<(), WireError> {
         const MAX_INT_8_BYTES: u64 = i64::MAX as u64;
         if self.bond_property == 0 {
@@ -94,6 +109,11 @@ impl PegConfig {
         }
         match self.mode {
             PegMode::PhaseA => {
+                if self.epoch_blocks < 2 {
+                    return Err(WireError::InvalidPayload(
+                        "Phase A requires epoch_blocks >= 2".into(),
+                    ));
+                }
                 if self.ratio_num == 0
                     || self.ratio_den == 0
                     || self.ratio_num > MAX_INT_8_BYTES
@@ -115,6 +135,11 @@ impl PegConfig {
                 }
             }
             PegMode::PhaseB => {
+                if !(3..=144).contains(&self.epoch_blocks) {
+                    return Err(WireError::InvalidPayload(
+                        "Phase B requires epoch_blocks in 3..=144".into(),
+                    ));
+                }
                 if self.ratio_num != 0 || self.ratio_den != 0 {
                     return Err(WireError::InvalidPayload(
                         "Phase B requires ratio_num == 0 and ratio_den == 0".into(),
@@ -139,11 +164,7 @@ impl PegConfig {
                     )));
                 }
                 for (i, addr) in self.oracles.iter().enumerate() {
-                    if addr.is_empty() || addr.as_bytes().contains(&0) {
-                        return Err(WireError::InvalidPayload(
-                            "oracle address must be non-empty and contain no NUL".into(),
-                        ));
-                    }
+                    validate_oracle_address_cstr(addr)?;
                     for prev in &self.oracles[..i] {
                         if prev == addr {
                             return Err(WireError::InvalidPayload(
@@ -261,7 +282,11 @@ impl PegConfig {
                     "unterminated oracle address string".into(),
                 ));
             }
-            let s = String::from_utf8_lossy(&data[start..*pos]).into_owned();
+            let s = std::str::from_utf8(&data[start..*pos])
+                .map_err(|_| {
+                    WireError::InvalidPayload("invalid UTF-8 in oracle address string".into())
+                })?
+                .to_owned();
             *pos += 1;
             oracles.push(s);
         }
@@ -287,5 +312,85 @@ impl PegConfig {
         };
         cfg.validate()?;
         Ok(cfg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_phase_a(epoch_blocks: u16) -> PegConfig {
+        PegConfig {
+            mode: PegMode::PhaseA,
+            bond_property: 1,
+            ratio_num: 1,
+            ratio_den: 1,
+            coverage_buffer_bps: 0,
+            epoch_blocks,
+            min_redeem: 1_000,
+            withdraw_delay_blocks: 10,
+            oracle_threshold: 0,
+            oracles: Vec::new(),
+        }
+    }
+
+    fn sample_phase_b(epoch_blocks: u16, oracles: Vec<String>) -> PegConfig {
+        PegConfig {
+            mode: PegMode::PhaseB,
+            bond_property: 3,
+            ratio_num: 0,
+            ratio_den: 0,
+            coverage_buffer_bps: 12_000,
+            epoch_blocks,
+            min_redeem: 1_000,
+            withdraw_delay_blocks: 144,
+            oracle_threshold: 1,
+            oracles,
+        }
+    }
+
+    #[test]
+    fn test_epoch_blocks_and_oracle_cstr_bounds_match_tx_cpp() {
+        // Phase A: epoch_blocks >= 2 (tx.cpp:842)
+        assert!(sample_phase_a(0).validate().is_err());
+        assert!(sample_phase_a(1).validate().is_err());
+        assert!(sample_phase_a(2).validate().is_ok());
+        assert!(sample_phase_a(1000).validate().is_ok());
+
+        // Phase B: epoch_blocks in 3..=144 (tx.cpp:854)
+        let valid_oracle = vec!["tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx".to_string()];
+        assert!(sample_phase_b(0, valid_oracle.clone()).validate().is_err());
+        assert!(sample_phase_b(1, valid_oracle.clone()).validate().is_err());
+        assert!(sample_phase_b(2, valid_oracle.clone()).validate().is_err());
+        assert!(sample_phase_b(3, valid_oracle.clone()).validate().is_ok());
+        assert!(sample_phase_b(144, valid_oracle.clone()).validate().is_ok());
+        assert!(sample_phase_b(145, valid_oracle).validate().is_err());
+
+        // Oracle address bounds: 1..=255 printable ASCII excluding whitespace, ',', and '|'
+        assert!(sample_phase_b(6, vec!["a".repeat(255)]).validate().is_ok());
+        for bad in [
+            String::new(),
+            "a".repeat(256),
+            "tb1q has space".into(),
+            "tb1q\ttab".into(),
+            "tb1q\nnewline".into(),
+            "tb1q,comma".into(),
+            "tb1q|pipe".into(),
+            "tb1q\x7fdel".into(),
+            "tb1q_non_ascii_é".into(),
+        ] {
+            assert!(
+                sample_phase_b(6, vec![bad.clone()]).validate().is_err(),
+                "must reject invalid oracle string {bad:?}"
+            );
+        }
+
+        // Raw invalid UTF-8 byte (0xff) in encoded PegConfig oracle C-string must fail decode_exact
+        let mut raw = Vec::new();
+        sample_phase_b(6, vec!["tb1qvalid".into()]).encode_into(&mut raw);
+        let nul_pos = raw.len() - 1;
+        raw[nul_pos - 1] = 0xff;
+        let mut pos = 0;
+        assert!(PegConfig::decode_exact(&raw, &mut pos).is_err());
     }
 }

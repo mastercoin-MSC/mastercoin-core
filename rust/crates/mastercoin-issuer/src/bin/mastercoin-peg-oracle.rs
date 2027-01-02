@@ -73,14 +73,15 @@ Usage:
       [--quote <venue:price_1e8:ts> ...] [--quotes-json <path>] \\
       --now <unix> [--min-sources <n>] [--max-age-secs <s>] [--max-spread-bps <bps>] \\
       --bond-kind <native|bridge> \\
-      [--bond-property <id> --bridge-profile-json <path> --watcher-pubkey <64hex> [--on-bridge-shortfall <halt-zero|refuse>]] \\
+      [--bond-property <id> --bridge-profile-json <path> --watcher-pubkey <64hex> [--peg-issuer-pubkey <64hex>] [--on-bridge-shortfall <halt-zero|refuse>]] \\
       [--authorized-oracle <addr> ...] \\
-      --utxo <txid:vout:sats:kind:wif> [--fee-utxo <txid:vout:sats:kind:wif> ...] \\
+      --utxo <txid:vout:sats:kind[:wif|@wif_file]> [--fee-utxo <txid:vout:sats:kind[:wif|@wif_file]> ...] \\
       --change <address> [--rate <sat/vB>] [--allow-relaxed-hygiene] \\
-      [--proxy <host:port> --api-key <key> --broadcast]
+      [--proxy <host:port> (--api-key <key> | --api-key-file <path>) --broadcast]
 
   mastercoin-peg-oracle evaluate-regime \\
       --bond-total <willets> --price <1e8> --supply <willets> \\
+      [--bond-divisible <true|false>] [--peg-divisible <true|false>] \\
       [--coverage-bps <bps>] [--current-block <h> --last-attest-block <h> [--pending-block <h>] [--staleness-blocks <n>]] \\
       [--delta-supply <willets>] [--redeem-amount <willets>] \\
       [--bridge-bond --total-bond-supply <willets> --backed-supply <willets>]
@@ -89,7 +90,7 @@ Usage:
       --network <regtest|testnet> --property-id <id> --mode <bitvm2|federation> \\
       --vault-sats <sats> --supply-sats <sats> [--pending-pegouts-sats <sats>] \\
       [--stale-blocks <n>] [--max-stale-blocks <n>] [--freezing-enabled <true|false>] \\
-      --issuer-pubkey <64hex> [--peg-issuer-pubkey <64hex>] --watcher-wif <wif> \\
+      --issuer-pubkey <64hex> [--peg-issuer-pubkey <64hex>] (--watcher-wif <wif|@path> | --watcher-wif-file <path>) \\
       [--instance-id <64hex> --signers <n> --watchers <n> --tranche-sats <sats> --window-secs <s>] \\
       [--m <u16> --n <u16> --vault-addr <addr> --script-hash <64hex>] [--out <path>]
 
@@ -155,13 +156,60 @@ fn read_bounded_file(path: &str) -> Result<String, String> {
     String::from_utf8(buf).map_err(|_| format!("file {:?} is not valid UTF-8", path))
 }
 
+const MAX_SECRET_FILE_BYTES: usize = 512;
+
+fn read_secret_file(path: &str, label: &str) -> Result<ScrubString, String> {
+    if path.is_empty() {
+        return Err(format!("{} file path must not be empty", label));
+    }
+    let file =
+        fs::File::open(path).map_err(|e| format!("failed to open {} file: {}", label, e))?;
+    let mut buf = Vec::new();
+    file.take((MAX_SECRET_FILE_BYTES as u64) + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed to read {} file: {}", label, e))?;
+    if buf.len() > MAX_SECRET_FILE_BYTES {
+        buf.fill(0);
+        std::hint::black_box(buf.as_slice());
+        return Err(format!("{} file exceeds {}-byte cap", label, MAX_SECRET_FILE_BYTES));
+    }
+    let raw = match String::from_utf8(buf) {
+        Ok(s) => ScrubString::new(s),
+        Err(e) => {
+            let mut bad = e.into_bytes();
+            bad.fill(0);
+            std::hint::black_box(bad.as_slice());
+            return Err(format!("{} file is not valid UTF-8", label));
+        }
+    };
+    let trimmed = raw.as_str().trim().to_string();
+    if trimmed.is_empty() {
+        return Err(format!("{} file is empty", label));
+    }
+    Ok(ScrubString::new(trimmed))
+}
+
+fn secret_key_from_wif_or_at_file(spec: &str, err_msg: &'static str) -> Result<SecretKey, String> {
+    if let Some(path) = spec.strip_prefix('@') {
+        let wif = read_secret_file(path, "WIF")?;
+        SecretKey::from_wif(wif.as_str()).map_err(|_| err_msg.to_string())
+    } else {
+        SecretKey::from_wif(spec).map_err(|_| err_msg.to_string())
+    }
+}
+
 fn parse_utxo(spec: &str) -> Result<UtxoInput, String> {
-    let parts: Vec<&str> = spec.split(':').collect();
+    let parts: Vec<&str> = spec.splitn(5, ':').collect();
     if parts.len() != 4 && parts.len() != 5 {
         return Err(format!(
-            "invalid --utxo format (expected <txid:vout:sats:kind[:wif]>, got {} fields)",
+            "invalid --utxo format (expected <txid:vout:sats:kind[:wif|@wif_file]>, got {} fields)",
             parts.len()
         ));
+    }
+    if parts.len() == 5 && !parts[4].starts_with('@') && parts[4].contains(':') {
+        return Err(
+            "invalid --utxo format (expected <txid:vout:sats:kind[:wif|@wif_file]>)".into(),
+        );
     }
     let outpoint = OutPoint::from_display_hex(
         parts[0],
@@ -171,7 +219,10 @@ fn parse_utxo(spec: &str) -> Result<UtxoInput, String> {
     let value_sats = parts[2].parse::<u64>().map_err(|_| "invalid sats in --utxo")?;
     let kind = SpendingKind::from_str_name(parts[3])?;
     let secret_key = if parts.len() == 5 && !parts[4].is_empty() {
-        Some(SecretKey::from_wif(parts[4]).map_err(|_| "invalid WIF secret key in --utxo")?)
+        Some(secret_key_from_wif_or_at_file(
+            parts[4],
+            "invalid WIF secret key in --utxo",
+        )?)
     } else {
         None
     };
@@ -276,6 +327,7 @@ fn cmd_attest_once(args: &[String]) -> Result<(), String> {
     let mut bond_property: Option<u32> = None;
     let mut bridge_profile_path: Option<String> = None;
     let mut watcher_pubkey: Option<[u8; 32]> = None;
+    let mut peg_issuer_pubkey: Option<[u8; 32]> = None;
     let mut shortfall_policy = BridgeShortfallPolicy::HaltBackedSupplyZero;
 
     let mut authorized_oracles: Vec<String> = Vec::new();
@@ -287,6 +339,7 @@ fn cmd_attest_once(args: &[String]) -> Result<(), String> {
 
     let mut proxy: Option<SocketAddr> = None;
     let mut api_key: Option<ScrubString> = None;
+    let mut api_key_file: Option<String> = None;
     let mut broadcast = false;
 
     let mut i = 0;
@@ -367,6 +420,13 @@ fn cmd_attest_once(args: &[String]) -> Result<(), String> {
                     args.get(i).ok_or("missing --watcher-pubkey")?,
                 )?);
             }
+            "--peg-issuer-pubkey" => {
+                i += 1;
+                peg_issuer_pubkey = Some(parse_hex32(
+                    "--peg-issuer-pubkey",
+                    args.get(i).ok_or("missing --peg-issuer-pubkey")?,
+                )?);
+            }
             "--on-bridge-shortfall" => {
                 i += 1;
                 shortfall_policy = match args.get(i).ok_or("missing --on-bridge-shortfall")?.as_str()
@@ -423,10 +483,21 @@ fn cmd_attest_once(args: &[String]) -> Result<(), String> {
                     args.get(i).ok_or("missing --api-key")?.clone(),
                 ));
             }
+            "--api-key-file" => {
+                i += 1;
+                api_key_file = Some(args.get(i).ok_or("missing --api-key-file")?.clone());
+            }
             "--broadcast" => broadcast = true,
             other => return Err(format_unknown_arg(other)),
         }
         i += 1;
+    }
+
+    if api_key.is_some() && api_key_file.is_some() {
+        return Err("specify only one of --api-key or --api-key-file".into());
+    }
+    if let Some(path) = api_key_file {
+        api_key = Some(read_secret_file(&path, "API key")?);
     }
 
     if let Some(path) = quotes_json {
@@ -439,10 +510,13 @@ fn cmd_attest_once(args: &[String]) -> Result<(), String> {
         .ok_or("--bond-kind <native|bridge> is required")?
     {
         "native" => {
-            if bridge_profile_path.is_some() || bond_property.is_some() || watcher_pubkey.is_some()
+            if bridge_profile_path.is_some()
+                || bond_property.is_some()
+                || watcher_pubkey.is_some()
+                || peg_issuer_pubkey.is_some()
             {
                 return Err(
-                    "--bond-kind native must not pass --bridge-profile-json, --bond-property, or --watcher-pubkey"
+                    "--bond-kind native must not pass --bridge-profile-json, --bond-property, --watcher-pubkey, or --peg-issuer-pubkey"
                         .into(),
                 );
             }
@@ -460,6 +534,7 @@ fn cmd_attest_once(args: &[String]) -> Result<(), String> {
             BondBackingSource::BridgeMbtc {
                 expected_bond_property_id: bp,
                 expected_watcher_pubkey: wpk,
+                expected_peg_issuer_pubkey: peg_issuer_pubkey,
                 profile,
                 on_shortfall: shortfall_policy,
             }
@@ -546,6 +621,8 @@ fn cmd_evaluate_regime(args: &[String]) -> Result<(), String> {
     let mut bond_total: Option<u64> = None;
     let mut price_1e8: Option<u64> = None;
     let mut supply: Option<u64> = None;
+    let mut bond_divisible = true;
+    let mut peg_divisible = true;
     let mut coverage_buffer_bps: u16 = PEG_DEFAULT_COVERAGE_BUFFER_BPS;
     let mut current_block: u32 = 100;
     let mut last_attest_block: u32 = 100;
@@ -586,6 +663,22 @@ fn cmd_evaluate_regime(args: &[String]) -> Result<(), String> {
                         .parse()
                         .map_err(|_| "invalid --supply")?,
                 );
+            }
+            "--bond-divisible" => {
+                i += 1;
+                bond_divisible = match args.get(i).ok_or("missing --bond-divisible")?.as_str() {
+                    "true" => true,
+                    "false" => false,
+                    _ => return Err("--bond-divisible must be true|false".into()),
+                };
+            }
+            "--peg-divisible" => {
+                i += 1;
+                peg_divisible = match args.get(i).ok_or("missing --peg-divisible")?.as_str() {
+                    "true" => true,
+                    "false" => false,
+                    _ => return Err("--peg-divisible must be true|false".into()),
+                };
             }
             "--coverage-bps" => {
                 i += 1;
@@ -698,7 +791,7 @@ fn cmd_evaluate_regime(args: &[String]) -> Result<(), String> {
         );
         ("null".to_string(), reg)
     } else {
-        let cov = coverage_bps(bt, true, pr, sp, true)?;
+        let cov = coverage_bps(bt, bond_divisible, pr, sp, peg_divisible)?;
         let reg = compute_peg_regime(
             cov,
             coverage_buffer_bps,
@@ -717,8 +810,16 @@ fn cmd_evaluate_regime(args: &[String]) -> Result<(), String> {
     let (grad_floor_json, issuance_ok_json) = match delta_supply {
         Some(ds) => {
             let fl = graduated_floor_bps(coverage_buffer_bps, sp, ds)?;
-            let ok = check_phase_b_graduated_issuance(bt, true, pr, sp, ds, true, coverage_buffer_bps)
-                .is_ok()
+            let ok = check_phase_b_graduated_issuance(
+                bt,
+                bond_divisible,
+                pr,
+                sp,
+                ds,
+                peg_divisible,
+                coverage_buffer_bps,
+            )
+            .is_ok()
                 && tripwire_ok
                 && heartbeat_fresh
                 && regime != mastercoin_issuer::peg_math::PegRegime::StaleExit;
@@ -729,7 +830,7 @@ fn cmd_evaluate_regime(args: &[String]) -> Result<(), String> {
 
     let (par_json, pro_rata_json) = match redeem_amount {
         Some(ra) => {
-            let par = phase_b_par_saturating(ra, true, pr, true)?;
+            let par = phase_b_par_saturating(ra, peg_divisible, pr, bond_divisible)?;
             let payout = pro_rata_payout(bt, ra, sp, par)?;
             (par.to_string(), payout.to_string())
         }
@@ -795,6 +896,7 @@ fn cmd_sign_bridge_profile(args: &[String]) -> Result<(), String> {
     let mut issuer_pk: Option<[u8; 32]> = None;
     let mut peg_issuer_pk: Option<[u8; 32]> = None;
     let mut watcher_wif: Option<ScrubString> = None;
+    let mut watcher_wif_file: Option<String> = None;
     let mut instance_id: [u8; 32] = [0xAB; 32];
     let mut signers: u16 = 10;
     let mut watchers: u16 = 1;
@@ -921,6 +1023,10 @@ fn cmd_sign_bridge_profile(args: &[String]) -> Result<(), String> {
                     args.get(i).ok_or("missing --watcher-wif")?.clone(),
                 ));
             }
+            "--watcher-wif-file" => {
+                i += 1;
+                watcher_wif_file = Some(args.get(i).ok_or("missing --watcher-wif-file")?.clone());
+            }
             "--instance-id" => {
                 i += 1;
                 instance_id = parse_hex32(
@@ -997,10 +1103,16 @@ fn cmd_sign_bridge_profile(args: &[String]) -> Result<(), String> {
     }
 
     let net = network.ok_or("--network <regtest|testnet> is required")?;
-    let wif = watcher_wif.ok_or("--watcher-wif <wif> is required")?;
-    let watcher_sk =
-        SecretKey::from_wif(wif.as_str()).map_err(|_| "invalid --watcher-wif secret key")?;
-    drop(wif);
+    if watcher_wif.is_some() && watcher_wif_file.is_some() {
+        return Err("specify only one of --watcher-wif or --watcher-wif-file".into());
+    }
+    let watcher_sk = if let Some(path) = watcher_wif_file {
+        let wif = read_secret_file(&path, "watcher WIF")?;
+        SecretKey::from_wif(wif.as_str()).map_err(|_| "invalid --watcher-wif-file secret key")?
+    } else {
+        let wif = watcher_wif.ok_or("--watcher-wif or --watcher-wif-file is required")?;
+        secret_key_from_wif_or_at_file(wif.as_str(), "invalid --watcher-wif secret key")?
+    };
     if watcher_sk.network == Network::Mainnet {
         return Err("sign-bridge-profile refuses mainnet WIF keys".into());
     }
@@ -1230,5 +1342,107 @@ mod tests {
             "mainnet".into(),
         ])
         .is_err());
+
+        // [L-1] --bond-divisible / --peg-divisible mixed divisibility on evaluate-regime
+        assert!(cmd_evaluate_regime(&[
+            "--bond-total".into(),
+            "10".into(),
+            "--bond-divisible".into(),
+            "false".into(),
+            "--peg-divisible".into(),
+            "true".into(),
+            "--price".into(),
+            "9600000000000".into(),
+            "--supply".into(),
+            "50000000000000".into(),
+            "--delta-supply".into(),
+            "100000000000".into(),
+            "--redeem-amount".into(),
+            "9600000000000".into(),
+        ])
+        .is_ok());
+
+        // [H-1 / H-3] Zero-argv --watcher-wif-file, @wif_file in --utxo, and --peg-issuer-pubkey pinning
+        let tmp = std::env::temp_dir().join(format!("mc_peg_oracle_cli_{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp);
+        let watcher_sk = SecretKey::from_bytes([0x61; 32], Network::Regtest).unwrap();
+        let oracle_sk = SecretKey::from_bytes([0x62; 32], Network::Regtest).unwrap();
+        let change_sk = SecretKey::from_bytes([0x63; 32], Network::Regtest).unwrap();
+        let bridge_issuer_pk = hex::encode(&SecretKey::from_bytes([0x64; 32], Network::Regtest).unwrap().xonly_pubkey());
+        let peg_issuer_pk = hex::encode(&SecretKey::from_bytes([0x65; 32], Network::Regtest).unwrap().xonly_pubkey());
+        let wrong_peg_pk = hex::encode(&SecretKey::from_bytes([0x66; 32], Network::Regtest).unwrap().xonly_pubkey());
+
+        let watcher_wif_path = tmp.join("watcher.wif");
+        let oracle_wif_path = tmp.join("oracle.wif");
+        let profile_path = tmp.join("profile.json");
+        fs::write(&watcher_wif_path, format!("{}\n", watcher_sk.to_wif())).unwrap();
+        fs::write(&oracle_wif_path, format!("  {}  \n", oracle_sk.to_wif())).unwrap();
+
+        cmd_sign_bridge_profile(&[
+            "--network".into(),
+            "regtest".into(),
+            "--property-id".into(),
+            "3".into(),
+            "--mode".into(),
+            "bitvm2".into(),
+            "--vault-sats".into(),
+            "200000000".into(),
+            "--supply-sats".into(),
+            "150000000".into(),
+            "--issuer-pubkey".into(),
+            bridge_issuer_pk,
+            "--peg-issuer-pubkey".into(),
+            peg_issuer_pk.clone(),
+            "--watcher-wif-file".into(),
+            watcher_wif_path.to_string_lossy().into_owned(),
+            "--out".into(),
+            profile_path.to_string_lossy().into_owned(),
+        ])
+        .expect("sign-bridge-profile with --watcher-wif-file");
+
+        let change_addr =
+            Address::p2wpkh_from_pubkey(&change_sk.compressed_pubkey(), Network::Regtest).encode();
+        let utxo_at = format!(
+            "{}:0:100000:p2wpkh:@{}",
+            "ab".repeat(32),
+            oracle_wif_path.to_string_lossy()
+        );
+        let base_attest = vec![
+            "--property".into(),
+            "5".into(),
+            "--quote".into(),
+            "kraken:9600000000000:1700000000".into(),
+            "--quote".into(),
+            "coinbase:9601000000000:1700000001".into(),
+            "--quote".into(),
+            "bitstamp:9599000000000:1700000002".into(),
+            "--now".into(),
+            "1700000005".into(),
+            "--bond-kind".into(),
+            "bridge".into(),
+            "--bond-property".into(),
+            "3".into(),
+            "--bridge-profile-json".into(),
+            profile_path.to_string_lossy().into_owned(),
+            "--watcher-pubkey".into(),
+            hex::encode(&watcher_sk.xonly_pubkey()),
+            "--utxo".into(),
+            utxo_at,
+            "--change".into(),
+            change_addr,
+        ];
+
+        let mut ok_attest = base_attest.clone();
+        ok_attest.extend(["--peg-issuer-pubkey".into(), peg_issuer_pk]);
+        cmd_attest_once(&ok_attest).expect("attest-once with @wif_file and matching --peg-issuer-pubkey");
+
+        let mut bad_attest = base_attest;
+        bad_attest.extend(["--peg-issuer-pubkey".into(), wrong_peg_pk]);
+        assert!(
+            cmd_attest_once(&bad_attest).is_err(),
+            "mismatched --peg-issuer-pubkey must fail closed"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

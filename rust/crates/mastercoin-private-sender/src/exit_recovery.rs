@@ -418,7 +418,12 @@ pub fn recover_wallet_from_seed_and_wires(
                 for slot in 0u8..=1u8 {
                     let cm = &st.new_commitments[slot as usize];
                     if let Some(rec) = decrypt_self_recovery_memo(network, &seed, chunk, cm) {
-                        if rec.output_slot == slot && rec.asset == st.asset && rec.amount > 0 {
+                        if rec.output_slot == slot
+                            && rec.asset == st.asset
+                            && rec.asset != 0
+                            && rec.amount > 0
+                            && rec.amount <= i64::MAX as u64
+                        {
                             let check_cm = OutputNoteWitness {
                                 amount: rec.amount,
                                 pk_hash: my_pk,
@@ -444,7 +449,12 @@ pub fn recover_wallet_from_seed_and_wires(
             } else if rest.len() >= MEMO_RECORD_LEN && &rest[..4] == MEMO_MAGIC.as_slice() {
                 let record = &rest[..MEMO_RECORD_LEN];
                 if let Ok(Some(memo)) = decrypt_note_memo(&view_sk.0, record) {
-                    if memo.network == network && memo.asset == st.asset && memo.amount > 0 {
+                    if memo.network == network
+                        && memo.asset == st.asset
+                        && memo.asset != 0
+                        && memo.amount > 0
+                        && memo.amount <= i64::MAX as u64
+                    {
                         let check_digest = OutputNoteWitness {
                             amount: memo.amount,
                             pk_hash: my_pk,
@@ -643,6 +653,9 @@ pub fn prepare_full_drain_unshields(
     asset: u32,
     unshield_to: [u8; 33],
 ) -> SResult<Vec<Prepared>> {
+    if asset == 0 {
+        return Err("asset must be non-zero".into());
+    }
     mastercoin_tx::validate_compressed_pubkey(&unshield_to)
         .map_err(|e| format!("invalid unshield destination pubkey: {e}"))?;
 

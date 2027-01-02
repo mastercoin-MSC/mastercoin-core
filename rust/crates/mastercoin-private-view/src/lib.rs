@@ -258,9 +258,17 @@ impl PrivateViewState {
                     // A present confirmed field must be exactly 0 or 1, then
                     // discarded. Confirmation is re-earned only by WAL sync.
                     let _confirmed = parse_flag01(p[5], "note confirmed")?;
+                    let asset: u32 = p[0].parse().map_err(|_| "bad note")?;
+                    let amount: u64 = p[1].parse().map_err(|_| "bad note")?;
+                    if asset == 0 {
+                        return Err("invalid saved note asset 0".into());
+                    }
+                    if amount > i64::MAX as u64 {
+                        return Err("saved note amount exceeds MAX_INT_8_BYTES".into());
+                    }
                     notes.push(PrivateNote {
-                        asset: p[0].parse().map_err(|_| "bad note")?,
-                        amount: p[1].parse().map_err(|_| "bad note")?,
+                        asset,
+                        amount,
                         salt: salt?,
                         leaf: p[3].parse().map_err(|_| "bad note")?,
                         spent,
@@ -342,6 +350,12 @@ fn validate_notes_against_tree(
         }
     }
     for (i, note) in notes.iter().enumerate() {
+        if note.asset == 0 {
+            return Err("invalid asset 0".into());
+        }
+        if note.amount > i64::MAX as u64 {
+            return Err("note amount exceeds MAX_INT_8_BYTES".into());
+        }
         if notes[..i].iter().any(|prev| {
             prev.asset == note.asset && prev.amount == note.amount && prev.salt == note.salt
         }) {
@@ -478,6 +492,34 @@ pub fn note_nullifier(network: LedgerNetwork, seed: &[u8; 32], note: &PrivateNot
     hash_nullifier(network, &sk, &cm).to_bytes()
 }
 
+fn existing_commitment_tree_consistent(
+    state_leaves: &[[u8; 32]],
+    pkt_leaves: &[[u8; 32]],
+    pkt_leaf: usize,
+    existing_leaf: usize,
+) -> bool {
+    if existing_leaf % 2 != pkt_leaf % 2 {
+        return false;
+    }
+    let pair_base = pkt_leaf & !1;
+    if pair_base > state_leaves.len() || state_leaves[..pair_base] != pkt_leaves[..pair_base] {
+        return false;
+    }
+    let pkt_sibling = pkt_leaf ^ 1;
+    if pkt_sibling < pkt_leaves.len()
+        && state_leaves.get(existing_leaf ^ 1) != Some(&pkt_leaves[pkt_sibling])
+    {
+        return false;
+    }
+    if existing_leaf == pkt_leaf {
+        let common = pkt_leaves.len().min(state_leaves.len());
+        if state_leaves[..common] != pkt_leaves[..common] {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn import_note_packet(
     state: &mut PrivateViewState,
     text: &str,
@@ -561,8 +603,14 @@ pub fn import_note_packet(
     let amount = amount.ok_or("packet missing required field: amount")?;
     let salt = salt.ok_or("packet missing required field: salt")?;
     let cm = salt_cm.ok_or("packet missing required field: commitment")?;
+    if asset == 0 {
+        return Err("invalid asset 0".into());
+    }
     if amount == 0 {
         return Err("zero-amount note".into());
+    }
+    if amount > i64::MAX as u64 {
+        return Err("note amount exceeds MAX_INT_8_BYTES".into());
     }
     if leaves.is_empty() {
         return Err("packet missing required field: leaf".into());
@@ -581,6 +629,14 @@ pub fn import_note_packet(
         .iter()
         .position(|l| l == &cm)
         .ok_or("commitment not in packet tree")?;
+    let existing_leaf = state
+        .leaves
+        .iter()
+        .position(|l| l == &cm)
+        .filter(|&found| existing_commitment_tree_consistent(&state.leaves, &leaves, leaf, found));
+    if state.leaves.iter().any(|l| l == &cm) && existing_leaf.is_none() {
+        return Err("packet note tree does not extend this wallet's tree".into());
+    }
     let already_imported = state.notes.iter().any(|n| {
         n.salt == salt && n.asset == asset && n.amount == amount
     });
@@ -589,53 +645,66 @@ pub fn import_note_packet(
         if reject_duplicate {
             return Err("duplicate note packet".into());
         }
-        let trees_consistent = if leaves.len() >= state.leaves.len() {
-            leaves[..state.leaves.len()] == state.leaves[..]
-        } else {
-            state.leaves[..leaves.len()] == leaves[..]
-        };
-        if !trees_consistent {
-            return Err("packet note tree does not extend this wallet's tree".into());
+        if leaves.len() > state.leaves.len() && leaves[..state.leaves.len()] == state.leaves[..] {
+            validate_notes_against_tree(state.network, pk, &leaves, &state.notes)?;
+            state.leaves = leaves;
+            return Ok(ImportOutcome {
+                imported: false,
+                asset,
+                amount,
+                leaf,
+            });
         }
-        let candidate_leaves = if leaves.len() > state.leaves.len() {
-            leaves
-        } else {
-            state.leaves.clone()
-        };
-        validate_notes_against_tree(state.network, pk, &candidate_leaves, &state.notes)?;
-        state.leaves = candidate_leaves;
-        return Ok(ImportOutcome {
-            imported: false,
-            asset,
-            amount,
-            leaf,
-        });
-    }
-    if leaves.len() < state.leaves.len() || leaves[..state.leaves.len()] != state.leaves[..] {
+        if let Some(found_leaf) = existing_leaf {
+            validate_notes_against_tree(state.network, pk, &state.leaves, &state.notes)?;
+            return Ok(ImportOutcome {
+                imported: false,
+                asset,
+                amount,
+                leaf: found_leaf,
+            });
+        }
+        if leaves.len() >= state.leaves.len() && leaves[..state.leaves.len()] == state.leaves[..] {
+            validate_notes_against_tree(state.network, pk, &leaves, &state.notes)?;
+            state.leaves = leaves;
+            return Ok(ImportOutcome {
+                imported: false,
+                asset,
+                amount,
+                leaf,
+            });
+        }
         return Err("packet note tree does not extend this wallet's tree".into());
     }
+    let (candidate_leaves, recorded_leaf, confirmed) = if let Some(found_leaf) = existing_leaf {
+        (state.leaves.clone(), found_leaf, state.wal_checked)
+    } else {
+        if leaves.len() < state.leaves.len() || leaves[..state.leaves.len()] != state.leaves[..] {
+            return Err("packet note tree does not extend this wallet's tree".into());
+        }
+        (leaves, leaf, false)
+    };
     let mut candidate_notes = state.notes.clone();
     // Packets are built from the sender's predicted tree before the
-    // transfer lands. Record the note unconfirmed so a later sync can
-    // mark it spent while absent and restore it once it is canonical.
+    // transfer lands, unless `cm` is already present in a WAL-synced tree.
     candidate_notes.push(PrivateNote {
         asset,
         amount,
         salt,
-        leaf,
+        leaf: recorded_leaf,
         spent: false,
-        confirmed: false,
+        confirmed,
     });
-    validate_notes_against_tree(state.network, pk, &leaves, &candidate_notes)?;
-    state.leaves = leaves;
+    validate_notes_against_tree(state.network, pk, &candidate_leaves, &candidate_notes)?;
+    state.leaves = candidate_leaves;
     state.notes = candidate_notes;
-    // A newly imported note has not been checked against a later WAL.
+    // A newly imported note's nullifier has not been checked against a later WAL.
     state.wal_checked = false;
     Ok(ImportOutcome {
         imported: true,
         asset,
         amount,
-        leaf,
+        leaf: recorded_leaf,
     })
 }
 
@@ -1183,5 +1252,157 @@ mod tests {
             unspent_restore.restore_notes(&saved_unspent).unwrap_err(),
             "saved note leaf is outside the saved tree"
         );
+    }
+
+    #[test]
+    fn import_after_wal_sync_and_concurrent_multi_asset_msc_musd_succeeds() {
+        const ASSET_MUSD: u32 = 5;
+        let seed = [0x33u8; 32];
+        let mut view = PrivateViewState::from_seed(LedgerNetwork::Signet, seed).unwrap();
+        let pk = view.stark_keypair().1;
+
+        let salt_msc = salt_from(11);
+        let salt_musd = salt_from(12);
+        let cm_msc = OutputNoteWitness {
+            amount: 100_000_000,
+            pk_hash: pk,
+            salt: salt_msc,
+        }
+        .commitment(LedgerNetwork::Signet, ASSET_MSC)
+        .to_bytes();
+        let cm_musd = OutputNoteWitness {
+            amount: 250_000_000_000,
+            pk_hash: pk,
+            salt: salt_musd,
+        }
+        .commitment(LedgerNetwork::Signet, ASSET_MUSD)
+        .to_bytes();
+        let dummy_a = canonical_digest(0x51);
+        let dummy_b = canonical_digest(0x52);
+
+        // Two senders built packets concurrently against the same empty historical root!
+        // Packet A only knows [cm_msc, dummy_a]; Packet B only knows [cm_musd, dummy_b].
+        let pkt_msc = format!(
+            "{}leaf={}\n",
+            packet_for_note(LedgerNetwork::Signet, pk, ASSET_MSC, 100_000_000, salt_msc, &[]),
+            hex::encode(&dummy_a)
+        );
+        let pkt_musd = format!(
+            "{}leaf={}\n",
+            packet_for_note(LedgerNetwork::Signet, pk, ASSET_MUSD, 250_000_000_000, salt_musd, &[]),
+            hex::encode(&dummy_b)
+        );
+
+        // Recipient syncs WAL first (which sequenced A at leaves 0..2 and B at leaves 2..4,
+        // plus a third unrelated tx at leaves 4..6 so state.leaves.len() > packet leaves.len()).
+        let mut wal = wal_shield(cm_msc, dummy_a);
+        wal.extend(
+            mastercoin_ledger_core::WalRecord::PrivateTransferApplied {
+                asset: ASSET_MUSD,
+                mode: mastercoin_ledger_core::PrivateDeltaMode::Shield,
+                delta_amount: 250_000_000_000,
+                bound_account: Some([0x03u8; 33]),
+                merkle_root: canonical_digest(0x94),
+                nullifiers: [canonical_digest(0x95), canonical_digest(0x96)],
+                new_commitments: [cm_musd, dummy_b],
+                shield_nonce: Some(0),
+                new_merkle_root: canonical_digest(0x97),
+                proof_sha256: [0xBBu8; 32],
+            }
+            .encode()
+            .unwrap(),
+        );
+        wal.extend(wal_shield(canonical_digest(0x61), canonical_digest(0x62)));
+        view.sync_from_wal_file(&wal).unwrap();
+        assert_eq!(view.leaves.len(), 6);
+        assert!(view.wal_checked);
+
+        // Import mUSD first (out-of-order, relocated from packet leaf 0 -> canonical leaf 2).
+        let out_musd = view.import_packet(&pkt_musd, false).unwrap();
+        assert!(out_musd.imported);
+        assert_eq!(out_musd.asset, ASSET_MUSD);
+        assert_eq!(out_musd.leaf, 2);
+        assert!(view.notes[0].confirmed, "first post-WAL import is confirmed");
+        assert_eq!(view.leaves.len(), 6);
+
+        // Import MSC second (packet has 2 leaves < wallet's 6 leaves).
+        let out_msc = view.import_packet(&pkt_msc, false).unwrap();
+        assert!(out_msc.imported);
+        assert_eq!(out_msc.asset, ASSET_MSC);
+        assert_eq!(out_msc.leaf, 0);
+        assert_eq!(view.leaves.len(), 6);
+        assert_eq!(view.unspent_balance(ASSET_MSC), 100_000_000);
+        assert_eq!(view.unspent_balance(ASSET_MUSD), 250_000_000_000);
+
+        // Idempotent CLI re-import of relocated packet B must succeed without corrupting leaves.
+        let again = view.import_packet(&pkt_musd, false).unwrap();
+        assert!(!again.imported);
+        assert_eq!(again.leaf, 2);
+        assert_eq!(view.notes.len(), 2);
+
+        // Re-syncing WAL marks all notes confirmed and wal_checked = true.
+        view.sync_from_wal_file(&wal).unwrap();
+        assert!(view.wal_checked);
+        assert!(view.notes.iter().all(|n| n.confirmed && !n.spent));
+
+        // Forged packet whose commitment is NOT in state.leaves and whose tree diverges must still fail closed!
+        let rogue_salt = salt_from(99);
+        let rogue_pkt = packet_for_note(
+            LedgerNetwork::Signet,
+            pk,
+            ASSET_MSC,
+            123,
+            rogue_salt,
+            &[canonical_digest(0x77)],
+        );
+        assert_eq!(
+            view.import_packet(&rogue_pkt, true).unwrap_err(),
+            "packet note tree does not extend this wallet's tree"
+        );
+    }
+
+    #[test]
+    fn rejects_asset_zero_and_amount_above_i64_max_in_import_and_restore() {
+        let seed = [0x44u8; 32];
+        let mut view = PrivateViewState::from_seed(LedgerNetwork::Signet, seed).unwrap();
+        let pk = view.stark_keypair().1;
+
+        let bad_asset = packet_for_note(LedgerNetwork::Signet, pk, 0, 1_000, salt_from(21), &[]);
+        assert_eq!(view.import_packet(&bad_asset, true).unwrap_err(), "invalid asset 0");
+
+        let over_max = (i64::MAX as u64) + 1;
+        let bad_amt = packet_for_note(
+            LedgerNetwork::Signet,
+            pk,
+            ASSET_MSC,
+            over_max,
+            salt_from(22),
+            &[],
+        );
+        assert_eq!(
+            view.import_packet(&bad_amt, true).unwrap_err(),
+            "note amount exceeds MAX_INT_8_BYTES"
+        );
+
+        // Max valid consensus amount i64::MAX is accepted.
+        let max_valid = packet_for_note(
+            LedgerNetwork::Signet,
+            pk,
+            ASSET_MSC,
+            i64::MAX as u64,
+            salt_from(23),
+            &[],
+        );
+        assert!(view.import_packet(&max_valid, true).is_ok());
+
+        // Restore must also reject asset == 0 and amount > i64::MAX.
+        let valid_saved = view.serialize_notes();
+        let saved_asset0 = valid_saved.replace(&format!("note=1,{},", i64::MAX), &format!("note=0,{},", i64::MAX));
+        let mut r1 = PrivateViewState::from_seed(LedgerNetwork::Signet, seed).unwrap();
+        assert!(r1.restore_notes(&saved_asset0).is_err());
+
+        let saved_over = valid_saved.replace(&format!("note=1,{},", i64::MAX), &format!("note=1,{over_max},"));
+        let mut r2 = PrivateViewState::from_seed(LedgerNetwork::Signet, seed).unwrap();
+        assert!(r2.restore_notes(&saved_over).is_err());
     }
 }

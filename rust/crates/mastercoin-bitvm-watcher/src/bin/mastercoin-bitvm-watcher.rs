@@ -478,9 +478,12 @@ fn run_verify_mbtc(args: &[String]) -> Result<bool, String> {
     Ok(receipt.safe_for_mscp1)
 }
 
-fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
-    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+fn run_cli(args: &[String]) -> ExitCode {
+    if args.is_empty() {
+        usage();
+        return ExitCode::from(2);
+    }
+    if args[0] == "-h" || args[0] == "--help" {
         usage();
         return ExitCode::SUCCESS;
     }
@@ -505,5 +508,23 @@ fn main() -> ExitCode {
             usage();
             ExitCode::from(2)
         }
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    run_cli(&args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_args_fails_closed_while_help_succeeds() {
+        assert_eq!(run_cli(&[]), ExitCode::from(2));
+        assert_eq!(run_cli(&["-h".into()]), ExitCode::SUCCESS);
+        assert_eq!(run_cli(&["--help".into()]), ExitCode::SUCCESS);
+        assert_eq!(run_cli(&["nonexistent".into()]), ExitCode::from(2));
     }
 }
