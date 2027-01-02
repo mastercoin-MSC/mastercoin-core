@@ -135,4 +135,34 @@ test("studio.html and studio.js enforce strict CSP, zero innerHTML, and zero ext
   assert.equal(/https?:\/\//.test(html), false, "studio.html must not contain external URLs");
   assert.equal(/\bon[a-z]+\s*=/i.test(html), false, "studio.html must not have inline event handlers");
   assert.equal(/\binnerHTML\b|\bouterHTML\b|\binsertAdjacentHTML\b/.test(js), false, "studio.js must never use innerHTML");
+  assert.ok(html.includes("lightbox-wallet-select"), "studio.html must expose wallet checkout cut-off gate");
 });
+
+test("studio_engine exposes fail-closed wallet checkout handoff", async () => {
+  const { buildWalletCheckoutHandoff } = await import("../studio_engine.mjs");
+  const bundle = await buildMclistingBundle({
+    title: "Escrow Laptop",
+    summary: "2-of-3 escrow required.",
+    category: "electronics",
+    priceAtomic: "15000000",
+    assetSymbol: "BTC",
+    settlementMode: "escrow_2of3",
+    privacyTier: "public_clearnet",
+    transport: "clearnet_https",
+    mediaItems: [{ bytes: makeCleanPng(), mime: "image/png" }],
+  });
+
+  // PWA & browser extension are cut off (0.15 BTC > 0.1 BTC cap; PWA also cuts off escrow_2of3)
+  const pwa = buildWalletCheckoutHandoff(bundle, { walletType: "pwa_wallet" });
+  assert.equal(pwa.allowedToSignDirectly, false);
+  assert.equal(pwa.targetWallet, "mastercoin_qt");
+
+  const ext = buildWalletCheckoutHandoff(bundle, { walletType: "browser_extension" });
+  assert.equal(ext.allowedToSignDirectly, false);
+
+  // Mobile (<= 0.5 BTC), Desktop, and Qt can sign directly
+  assert.equal(buildWalletCheckoutHandoff(bundle, { walletType: "mobile_wallet" }).allowedToSignDirectly, true);
+  assert.equal(buildWalletCheckoutHandoff(bundle, { walletType: "mastercoin_desktop" }).allowedToSignDirectly, true);
+  assert.equal(buildWalletCheckoutHandoff(bundle, { walletType: "mastercoin_qt" }).allowedToSignDirectly, true);
+});
+

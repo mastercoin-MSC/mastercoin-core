@@ -17,6 +17,7 @@ import {
   MAX_LISTING_MEDIA_HASHES,
   buildChatShareSnippet,
   buildMclistingBundle,
+  buildWalletCheckoutHandoff,
   createPublishJitterWindow,
   detectRuntimeSurface,
   enforceRuntimePrivacyPolicy,
@@ -631,6 +632,32 @@ function renderLightbox() {
     el("p", "hint", `Bundle SHA-256: ${bundle.bundleSha256} · Verify Code: ${shareSnippet.verifyCode}`)
   );
   renderSafeSummary(meta, bundle.listing.summary);
+  renderLightboxWalletGate();
+}
+
+function renderLightboxWalletGate() {
+  const entry = state.lightboxItem;
+  if (!entry) return;
+  const walletType = $("lightbox-wallet-select").value;
+  const statusEl = $("lightbox-wallet-status");
+  const uriEl = $("lightbox-draft-uri");
+  try {
+    const handoff = buildWalletCheckoutHandoff(entry.bundle, { walletType });
+    uriEl.textContent = handoff.draftUri;
+    if (handoff.allowedToSignDirectly) {
+      statusEl.className = "policy-box allowed";
+      statusEl.textContent = `READY: '${handoff.walletType}' can safely sign this transaction (${handoff.verifyCode}).`;
+    } else {
+      statusEl.className = "policy-box blocked";
+      statusEl.textContent =
+        `WALLET CUT OFF ('${handoff.walletType}'): ${handoff.blockedReasons.join(" | ")}. ` +
+        `Hand off the .mclisting bundle or draft URI to '${handoff.targetWallet}' or 'mastercoin_desktop'.`;
+    }
+  } catch (err) {
+    statusEl.className = "policy-box blocked";
+    statusEl.textContent = `BLOCKED: ${err.message}`;
+    uriEl.textContent = "";
+  }
 }
 
 function applyTemplate(templateId) {
@@ -749,6 +776,11 @@ function init() {
       }
     }
     renderGalleryGrid();
+  });
+
+  $("lightbox-wallet-select").addEventListener("change", renderLightboxWalletGate);
+  $("btn-copy-draft-uri").addEventListener("click", () => {
+    navigator.clipboard?.writeText($("lightbox-draft-uri").textContent || "");
   });
 
   $("lightbox-close").addEventListener("click", () => $("lightbox-dialog").close());

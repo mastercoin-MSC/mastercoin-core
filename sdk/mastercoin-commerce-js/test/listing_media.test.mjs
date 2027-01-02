@@ -4,7 +4,9 @@ import assert from "node:assert/strict";
 import {
   MAX_LISTING_MEDIA_HASHES,
   MCLISTING_SCHEMA,
+  WALLET_TYPES,
   buildMclistingBundle,
+  buildWalletCheckoutHandoff,
   createPublishJitterWindow,
   decryptMediaBlob,
   detectImageMime,
@@ -12,7 +14,9 @@ import {
   detectRuntimeSurface,
   encryptMediaBlob,
   enforceRuntimePrivacyPolicy,
+  enforceWalletTransactionPolicy,
   evaluateRuntimeCapabilities,
+  evaluateWalletCapabilities,
   generateMediaKey,
   inspectMediaSafety,
   padToBucket,
@@ -331,3 +335,163 @@ test("fail-closed runtime privacy policy allows public commerce in web, closes c
     assert.equal(res.effectiveAction, "live_publish");
   }
 });
+
+test("fail-closed wallet cut-offs block unsafe transaction classes by wallet type and emit native mastercoin-qt handoff", async () => {
+  assert.equal(WALLET_TYPES.length, 5);
+
+  // Small public BuyItNow (0.01 BTC = 1,000,000 sats) — allowed on ALL 5 wallets
+  const smallPublic = await buildMclistingBundle({
+    title: "Used USB-C Cable",
+    summary: "Local or shipped.",
+    category: "electronics",
+    priceAtomic: "1000000",
+    assetSymbol: "BTC",
+    settlementMode: "buy_it_now",
+    privacyTier: "public_clearnet",
+    transport: "clearnet_https",
+    mediaItems: [{ bytes: makeCleanPng(), mime: "image/png" }],
+  });
+
+  for (const wt of WALLET_TYPES) {
+    const res = enforceWalletTransactionPolicy({ walletType: wt, bundle: smallPublic });
+    assert.equal(res.allowed, true, `small public BuyItNow should be allowed on ${wt}`);
+  }
+
+  // Medium 2-of-3 Escrow (0.05 BTC = 5,000,000 sats) — CUT OFF on pwa_wallet, allowed on browser_extension / mobile / desktop / qt
+  const medEscrow = await buildMclistingBundle({
+    title: "Hardware Wallet",
+    summary: "2-of-3 escrow protected.",
+    category: "electronics",
+    priceAtomic: "5000000",
+    assetSymbol: "BTC",
+    settlementMode: "escrow_2of3",
+    privacyTier: "public_clearnet",
+    transport: "clearnet_https",
+    mediaItems: [{ bytes: makeCleanPng(), mime: "image/png" }],
+  });
+
+  const pwaEscrow = enforceWalletTransactionPolicy({ walletType: "pwa_wallet", bundle: medEscrow });
+  assert.equal(pwaEscrow.allowed, false);
+  assert.equal(pwaEscrow.handoffTarget, "mastercoin_qt");
+  assert.ok(pwaEscrow.blockedReasons.some((r) => r.includes("escrow_2of3")));
+  assert.ok(pwaEscrow.blockedReasons.some((r) => r.includes("safety cap")));
+
+  assert.equal(
+    enforceWalletTransactionPolicy({ walletType: "browser_extension", bundle: medEscrow }).allowed,
+    true
+  );
+
+  // High-value + Circle-Sealed FBP1 + Mixnet + DCAN v1 (0.75 BTC = 75,000,000 sats)
+  // CUT OFF on pwa_wallet, browser_extension, AND mobile_wallet; ALLOWED on mastercoin_qt & mastercoin_desktop
+  const key = generateMediaKey();
+  const highPrivDcan = await buildMclistingBundle({
+    title: "High-Value Collectible w/ DCAN Provenance",
+    summary: "Circle-sealed Mixnet listing with DCAN v1 record.",
+    category: "electronics",
+    priceAtomic: "75000000",
+    assetSymbol: "BTC",
+    settlementMode: "escrow_2of3",
+    dcanRecordRef: "dcan1:epoch1:abc123",
+    privacyTier: "circle_sealed_fbp1",
+    transport: "mixnet_sphinx",
+    paddingBucketBytes: 65536,
+    mediaItems: [{ bytes: makeCleanPng(), mime: "image/png" }],
+    encryptionKey: key,
+  });
+
+  for (const restricted of ["pwa_wallet", "browser_extension", "mobile_wallet"]) {
+    const handoff = buildWalletCheckoutHandoff(highPrivDcan, { walletType: restricted });
+    assert.equal(handoff.allowedToSignDirectly, false, `${restricted} must be cut off`);
+    assert.equal(handoff.targetWallet, "mastercoin_qt");
+    assert.ok(handoff.draftUri.startsWith("mastercoin-draft://checkout?"));
+    assert.ok(handoff.draftUri.includes(highPrivDcan.bundleSha256));
+    assert.ok(handoff.blockedReasons.length >= 2);
+  }
+
+  for (const native of ["mastercoin_qt", "mastercoin_desktop"]) {
+    const caps = evaluateWalletCapabilities(native);
+    assert.equal(caps.canBroadcastDcanAnchor, true);
+    const handoff = buildWalletCheckoutHandoff(highPrivDcan, { walletType: native });
+    assert.equal(handoff.allowedToSignDirectly, true, `${native} should allow full checkout`);
+    assert.equal(handoff.targetWallet, native);
+    assert.match(handoff.verifyCode, /^MC-[0-9A-F]{8}$/);
+  }
+
+  // Tampered bundleSha256 refuses checkout handoff entirely
+  assert.throws(
+    () => buildWalletCheckoutHandoff({ ...smallPublic, bundleSha256: "f".repeat(64) }, { walletType: "mastercoin_qt" }),
+    /bundleSha256 mismatch/
+  );
+});
+
+test("adversarial negative cases: MIME spoofing, malformed inputs, ZIP-3/title/price injection, and bundle tampering", async () => {
+  // MIME spoofing: PNG bytes claiming image/webp
+  const spoof = inspectMediaSafety(makeCleanPng(), "image/webp");
+  assert.equal(spoof.safe, false);
+  assert.match(spoof.error, /does not match magic bytes/);
+
+  // Truncated / malformed MCMP frame
+  assert.throws(() => unpadFromBucket(new Uint8Array([0x4d, 0x43, 0x4d, 0x50])), /too short/);
+  const badLenFrame = new Uint8Array(64);
+  badLenFrame.set([0x4d, 0x43, 0x4d, 0x50, 1, 0x00, 0x01, 0x00, 0x00], 0); // claims 65536 bytes in 64B buffer
+  assert.throws(() => unpadFromBucket(badLenFrame), /Invalid MCMP payload length/);
+
+  // Multi-line title injection rejected
+  await assert.rejects(
+    () =>
+      buildMclistingBundle({
+        title: "Line1\nLine2",
+        summary: "ok",
+        category: "general",
+        priceAtomic: "1000",
+        mediaItems: [],
+      }),
+    /single-line/
+  );
+
+  // Full 5-digit ZIP (PII leak) rejected; only 3-digit ZIP-3 allowed
+  await assert.rejects(
+    () =>
+      buildMclistingBundle({
+        title: "Safe Item",
+        summary: "ok",
+        category: "general",
+        priceAtomic: "1000",
+        zip3: "94107",
+        mediaItems: [],
+      }),
+    /zip3 must be 3 ASCII digits/
+  );
+
+  // Non-canonical price (leading zero / zero / overflow) rejected
+  for (const badPrice of ["0", "0100", "-50", "9223372036854775808"]) {
+    await assert.rejects(
+      () =>
+        buildMclistingBundle({
+          title: "Bad Price",
+          summary: "ok",
+          category: "general",
+          priceAtomic: badPrice,
+          mediaItems: [],
+        }),
+      /priceAtomic/
+    );
+  }
+
+  // Tampering with bundle price after build fails verifyMclistingBundle
+  const valid = await buildMclistingBundle({
+    title: "Tamper Test",
+    summary: "Original summary",
+    category: "general",
+    priceAtomic: "50000",
+    privacyTier: "public_clearnet",
+    transport: "clearnet_https",
+    mediaItems: [{ bytes: makeCleanPng(), mime: "image/png" }],
+  });
+  const tampered = structuredClone(valid);
+  tampered.listing.priceAtomic = "50001";
+  const vRes = await verifyMclistingBundle(tampered);
+  assert.equal(vRes.ok, false);
+  assert.ok(vRes.errors.some((e) => e.includes("bundleSha256 mismatch")));
+});
+

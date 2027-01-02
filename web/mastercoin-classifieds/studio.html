@@ -246,6 +246,23 @@
   <div id="lightbox-stage" class="lightbox-stage"></div>
   <div id="lightbox-thumbs" class="lightbox-thumbs"></div>
   <div id="lightbox-meta" class="lightbox-meta"></div>
+  <div class="sub-block">
+    <div class="sub-head">
+      <h3>Wallet Checkout &amp; Safety Cut-Off Gate</h3>
+      <select id="lightbox-wallet-select" aria-label="Buyer wallet type">
+        <option value="mastercoin_qt">mastercoin-qt (Full L1 Node + Wallet)</option>
+        <option value="mastercoin_desktop">mastercoin-desktop (Native Rust Wallet)</option>
+        <option value="mobile_wallet">Mobile Wallet (Native Tor, <= 0.5 BTC)</option>
+        <option value="browser_extension">Browser Extension (Public Only, <= 0.1 BTC)</option>
+        <option value="pwa_wallet">Web PWA Wallet (Public Direct Pay Only, <= 0.025 BTC)</option>
+      </select>
+    </div>
+    <div id="lightbox-wallet-status" class="policy-box" role="status"></div>
+    <pre id="lightbox-draft-uri" class="code-box"></pre>
+    <div class="action-bar">
+      <button type="button" id="btn-copy-draft-uri" class="btn-secondary">Copy mastercoin-draft:// URI</button>
+    </div>
+  </div>
 </dialog>
 
 <script type="module" src="studio.js"></script>

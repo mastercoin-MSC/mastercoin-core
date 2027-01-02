@@ -1325,3 +1325,216 @@ export function enforceRuntimePrivacyPolicy(req) {
   };
 }
 
+export const WALLET_TYPES = Object.freeze([
+  "mastercoin_qt",
+  "mastercoin_desktop",
+  "mobile_wallet",
+  "browser_extension",
+  "pwa_wallet",
+]);
+
+/**
+ * Fail-closed wallet capability matrix.
+ *
+ * Cuts off wallet types from transaction classes they cannot safely sign,
+ * store long-term keys for, or keep private:
+ * - `pwa_wallet`: public clearnet only, small `buy_it_now` / `atomic_digital_download`
+ *   (<= 0.025 BTC / 2,500,000 sats). Cuts off 2-of-3 escrow, milestone services,
+ *   auctions, high-value spends, L1 DCAN anchoring, and all Tor/I2P/Mixnet/FBP1/MSCM1 live txs.
+ * - `browser_extension`: public clearnet hot-wallet cap (<= 0.1 BTC / 10,000,000 sats),
+ *   allows `buy_it_now`, `escrow_2of3`, `atomic_digital_download`. Cuts off milestone/auction
+ *   long-term escrow, >0.1 BTC spends, L1 DCAN anchoring, and Tor/I2P/Mixnet/FBP1/MSCM1 live txs.
+ * - `mobile_wallet`: native Tor + FBP1 + MSCM1 + all 5 settlement modes up to 0.5 BTC
+ *   (50,000,000 sats). Cuts off Mixnet/I2P live broadcast, direct L1 DCAN anchoring, and >0.5 BTC spends.
+ * - `mastercoin_desktop` & `mastercoin_qt`: full native protocol support (all privacy tiers,
+ *   all 5 settlement modes, Mixnet/I2P/Tor, L1 DCAN anchoring, uncapped up to MAX_ATOMIC).
+ *
+ * @param {string} walletType
+ */
+export function evaluateWalletCapabilities(walletType) {
+  if (!WALLET_TYPES.includes(walletType)) {
+    throw new Error(`Unknown walletType: ${walletType}`);
+  }
+
+  if (walletType === "mastercoin_qt" || walletType === "mastercoin_desktop") {
+    return Object.freeze({
+      walletType,
+      isNative: true,
+      allowedSettlementModes: Object.freeze([...SETTLEMENT_MODES]),
+      allowedPrivacyTiers: Object.freeze([...PRIVACY_TIERS]),
+      allowedTransports: Object.freeze([...TRANSPORT_MODES]),
+      maxAtomicSpend: MAX_ATOMIC,
+      canBroadcastDcanAnchor: true,
+      canVerifyReceiptsOffline: true,
+    });
+  }
+
+  if (walletType === "mobile_wallet") {
+    return Object.freeze({
+      walletType,
+      isNative: true,
+      allowedSettlementModes: Object.freeze([...SETTLEMENT_MODES]),
+      allowedPrivacyTiers: Object.freeze(["public_clearnet", "public_tor", "circle_sealed_fbp1", "direct_mscm1"]),
+      allowedTransports: Object.freeze(["clearnet_https", "tor_onion", "airgapped_bundle"]),
+      maxAtomicSpend: 50000000n, // 0.5 BTC mobile hot-wallet safety cap
+      canBroadcastDcanAnchor: false,
+      canVerifyReceiptsOffline: true,
+    });
+  }
+
+  if (walletType === "browser_extension") {
+    return Object.freeze({
+      walletType,
+      isNative: false,
+      allowedSettlementModes: Object.freeze(["buy_it_now", "escrow_2of3", "atomic_digital_download"]),
+      allowedPrivacyTiers: Object.freeze(["public_clearnet"]),
+      allowedTransports: Object.freeze(["clearnet_https", "airgapped_bundle"]),
+      maxAtomicSpend: 10000000n, // 0.1 BTC extension hot-wallet safety cap
+      canBroadcastDcanAnchor: false,
+      canVerifyReceiptsOffline: true,
+    });
+  }
+
+  // pwa_wallet — strictest browser hot-wallet cut-off
+  return Object.freeze({
+    walletType: "pwa_wallet",
+    isNative: false,
+    allowedSettlementModes: Object.freeze(["buy_it_now", "atomic_digital_download"]),
+    allowedPrivacyTiers: Object.freeze(["public_clearnet"]),
+    allowedTransports: Object.freeze(["clearnet_https", "airgapped_bundle"]),
+    maxAtomicSpend: 2500000n, // 0.025 BTC PWA safety cap
+    canBroadcastDcanAnchor: false,
+    canVerifyReceiptsOffline: true,
+  });
+}
+
+/**
+ * Enforce fail-closed wallet transaction cut-offs for a `.mclisting` bundle.
+ *
+ * @param {{
+ *   walletType: string,
+ *   bundle: object,
+ *   requireDcanAnchorBroadcast?: boolean,
+ * }} req
+ * @returns {{
+ *   allowed: boolean,
+ *   walletType: string,
+ *   blockedReasons: string[],
+ *   handoffTarget: "mastercoin_qt" | "mastercoin_desktop" | null,
+ *   maxAtomicSpend: string,
+ * }}
+ */
+export function enforceWalletTransactionPolicy(req) {
+  const caps = evaluateWalletCapabilities(req.walletType);
+  const bundle = req.bundle;
+  if (!bundle || bundle.schema !== MCLISTING_SCHEMA || !bundle.listing || !bundle.privacy) {
+    return {
+      allowed: false,
+      walletType: caps.walletType,
+      blockedReasons: ["Invalid or unverified .mclisting bundle"],
+      handoffTarget: "mastercoin_qt",
+      maxAtomicSpend: caps.maxAtomicSpend.toString(),
+    };
+  }
+
+  const blockedReasons = [];
+  const priceAtomic = BigInt(parseCanonicalAtomic(bundle.listing.priceAtomic));
+  const settlementMode = bundle.listing.settlementMode;
+  const privacyTier = bundle.privacy.tier;
+  const transport = bundle.privacy.transport;
+
+  if (!caps.allowedSettlementModes.includes(settlementMode)) {
+    blockedReasons.push(
+      `settlementMode '${settlementMode}' is cut off on '${caps.walletType}' (browser/hot storage is unsafe for this contract class)`
+    );
+  }
+  if (!caps.allowedPrivacyTiers.includes(privacyTier)) {
+    blockedReasons.push(
+      `privacyTier '${privacyTier}' is cut off on '${caps.walletType}' (would compromise privacy guarantees)`
+    );
+  }
+  if (!caps.allowedTransports.includes(transport)) {
+    blockedReasons.push(
+      `transport '${transport}' is cut off on '${caps.walletType}' (no native anonymity daemon)`
+    );
+  }
+  if (priceAtomic > caps.maxAtomicSpend) {
+    blockedReasons.push(
+      `amount ${priceAtomic.toString()} exceeds '${caps.walletType}' safety cap (${caps.maxAtomicSpend.toString()} atomic units)`
+    );
+  }
+  if ((req.requireDcanAnchorBroadcast || Boolean(bundle.listing.dcanRecordRef)) && !caps.canBroadcastDcanAnchor) {
+    blockedReasons.push(
+      `L1 DCAN v1 provenance anchor broadcast is cut off on '${caps.walletType}' (requires mastercoin-qt or mastercoin-desktop)`
+    );
+  }
+
+  return {
+    allowed: blockedReasons.length === 0,
+    walletType: caps.walletType,
+    blockedReasons,
+    handoffTarget: blockedReasons.length === 0 ? null : "mastercoin_qt",
+    maxAtomicSpend: caps.maxAtomicSpend.toString(),
+  };
+}
+
+/**
+ * Build a wallet-safe `mastercoin-draft://` checkout handoff from a `.mclisting` bundle.
+ * Always checks `enforceWalletTransactionPolicy` first so cut-off wallets cannot sign
+ * unsafe or privacy-compromising transactions and instead receive a native handoff.
+ *
+ * @param {object} bundle
+ * @param {{ walletType: string, requireDcanAnchorBroadcast?: boolean }} opts
+ * @returns {{
+ *   allowedToSignDirectly: boolean,
+ *   walletType: string,
+ *   targetWallet: string,
+ *   draftUri: string,
+ *   verifyCode: string,
+ *   bundleSha256: string,
+ *   blockedReasons: string[],
+ * }}
+ */
+export function buildWalletCheckoutHandoff(bundle, opts) {
+  const expectedHash = computeMclistingBundleHash(bundle);
+  if (!constantTimeEqual(String(bundle.bundleSha256 || ""), expectedHash)) {
+    throw new Error("Refusing wallet checkout handoff: bundleSha256 mismatch");
+  }
+  const policy = enforceWalletTransactionPolicy({
+    walletType: opts.walletType,
+    bundle,
+    requireDcanAnchorBroadcast: opts.requireDcanAnchorBroadcast,
+  });
+  const verifyCode =
+    "MC-" +
+    sha256Hex(`Mastercoin:ChatVerify:v1|${bundle.bundleSha256}|${bundle.listing.priceAtomic}|${bundle.listing.settlementMode}`)
+      .slice(0, 8)
+      .toUpperCase();
+
+  const mediaCommitment = sha256Hex(bundle.media_sha256s.join(","));
+  const params = new URLSearchParams({
+    v: "1",
+    mode: bundle.listing.settlementMode,
+    amount: bundle.listing.priceAtomic,
+    asset: bundle.listing.assetSymbol || "BTC",
+    bundle: bundle.bundleSha256,
+    media: mediaCommitment.slice(0, 32),
+    verify: verifyCode,
+    privacy: bundle.privacy.tier,
+  });
+  if (bundle.listing.dcanRecordRef) {
+    params.set("dcan", bundle.listing.dcanRecordRef);
+  }
+
+  return {
+    allowedToSignDirectly: policy.allowed,
+    walletType: policy.walletType,
+    targetWallet: policy.allowed ? policy.walletType : policy.handoffTarget,
+    draftUri: `mastercoin-draft://checkout?${params.toString()}`,
+    verifyCode,
+    bundleSha256: bundle.bundleSha256,
+    blockedReasons: policy.blockedReasons,
+  };
+}
+
+
