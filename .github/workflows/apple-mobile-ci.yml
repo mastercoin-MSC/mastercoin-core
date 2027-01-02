@@ -1,0 +1,100 @@
+name: Apple Mobile CI
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'mobile/mastercoin_wallet/**'
+      - 'rust/crates/mastercoin-mobile-ffi/**'
+      - 'contrib/mastercoin/macos/**'
+      - 'contrib/mastercoin/tools/verify_apple_icons.py'
+      - '.github/workflows/apple-mobile-ci.yml'
+  pull_request:
+    paths:
+      - 'mobile/mastercoin_wallet/**'
+      - 'rust/crates/mastercoin-mobile-ffi/**'
+      - 'contrib/mastercoin/macos/**'
+      - 'contrib/mastercoin/tools/verify_apple_icons.py'
+      - '.github/workflows/apple-mobile-ci.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  apple-assets-lint:
+    name: Apple icons & plist verification (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Verify Apple icons and plists (opaque iOS when macOS target exists)
+        run: |
+          if [ -d mobile/mastercoin_wallet/macos ]; then
+            python3 contrib/mastercoin/tools/verify_apple_icons.py --require-opaque-ios
+          else
+            python3 contrib/mastercoin/tools/verify_apple_icons.py
+          fi
+
+      - name: Unit-test the icon verifier
+        run: python3 -m unittest discover -s contrib/mastercoin/tools/tests -t . -p 'test_verify_apple_icons.py' -v
+
+  apple-mobile:
+    name: Apple FFI, Flutter & macOS app build (macos-latest)
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Verify Apple icons and plists with plutil
+        run: |
+          if [ -d mobile/mastercoin_wallet/macos ]; then
+            python3 contrib/mastercoin/tools/verify_apple_icons.py --require-opaque-ios
+          else
+            python3 contrib/mastercoin/tools/verify_apple_icons.py
+          fi
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build mastercoin-mobile-ffi (release, macOS)
+        run: cargo build --release --locked -p mastercoin-mobile-ffi --manifest-path rust/Cargo.toml
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+
+      - name: Run Flutter tests against the release FFI library
+        working-directory: mobile/mastercoin_wallet
+        env:
+          MASTERCOIN_MOBILE_LIB: ${{ github.workspace }}/rust/target/release/libmastercoin_mobile.dylib
+        run: |
+          test -f "$MASTERCOIN_MOBILE_LIB"
+          flutter test
+
+      - name: Build macOS release app and verify codesign (when script exists)
+        run: |
+          if [ ! -f mobile/mastercoin_wallet/scripts/build_macos_app.sh ]; then
+            echo "mobile/mastercoin_wallet/scripts/build_macos_app.sh not present; skipping macOS app build."
+            exit 0
+          fi
+          bash mobile/mastercoin_wallet/scripts/build_macos_app.sh
+          app="$(find mobile/mastercoin_wallet contrib/mastercoin/macos -type d -name '*.app' 2>/dev/null | head -n 1)"
+          if [ -z "$app" ]; then
+            echo "No .app bundle produced; skipping codesign/otool verification."
+            exit 0
+          fi
+          echo "Verifying $app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          exe="$(find "$app/Contents/MacOS" -type f | head -n 1)"
+          if [ -n "$exe" ]; then
+            otool -L "$exe"
+          fi
