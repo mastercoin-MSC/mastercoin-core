@@ -20,6 +20,8 @@ static constexpr int32_t PEG_DEFAULT_STALENESS_BLOCKS = 144;
 static constexpr int32_t PEG_STALENESS_ESCALATION_MULT = 10; // 1440 blocks (~10 days)
 static constexpr uint16_t PEG_DEFAULT_WITHDRAW_DELAY_BLOCKS = 144;
 static constexpr int32_t PEG_DEFAULT_ATTEST_WINDOW_BLOCKS = 6;
+static constexpr int32_t PEG_BREAKER_WINDOW_BLOCKS = PEG_DEFAULT_STALENESS_BLOCKS; // 144 blocks (~24h)
+static constexpr int32_t PEG_BREAKER_WINDOW_EPOCHS = 4;
 static constexpr uint8_t PEG_MAX_ORACLES = 15;
 static constexpr uint64_t PEG_PRICE_SCALE = 100000000ULL; // 10^8
 
@@ -135,7 +137,9 @@ PegRegime ComputePegRegime(
     int32_t staleness_blocks = PEG_DEFAULT_STALENESS_BLOCKS);
 
 /**
- * Deterministic lower-median of a non-empty vector of uint64_t oracle values (§8.2, §8.5).
+ * Deterministic median of a non-empty vector of uint64_t oracle values (§8.2, §8.5).
+ * Returns the exact middle element for odd count and overflow-safe average of the
+ * two middle elements for even count (eliminates lower-median downward bias).
  */
 uint64_t PegComputeMedian(std::vector<uint64_t> values);
 
@@ -143,6 +147,29 @@ uint64_t PegComputeMedian(std::vector<uint64_t> values);
  * Circuit breaker (§8.2): true iff |new_price - prev_price| * 2 > prev_price (>50% move).
  */
 bool PegExceedsBreaker50Pct(uint64_t prev_price, uint64_t new_price);
+
+/**
+ * Effective rolling window length (in blocks) for the cumulative 50% circuit breaker.
+ * Covers at least PEG_BREAKER_WINDOW_BLOCKS (144, ~24h) and at least
+ * PEG_BREAKER_WINDOW_EPOCHS (4) epochs for longer epoch configurations.
+ */
+int64_t PegBreakerWindowBlocks(uint16_t epoch_blocks);
+
+/**
+ * Cumulative rolling-window circuit breaker (§8.2): true iff `new_price` deviates
+ * >50% from `ref_price` OR from any active anchor (`anchor` or `prev_anchor`) within
+ * `window_blocks` (prevents multi-epoch -50%/+50% staircase bypasses and window-
+ * boundary resets).
+ */
+bool PegExceedsRollingBreaker50Pct(
+    uint64_t ref_price,
+    uint64_t anchor_price,
+    int32_t anchor_block,
+    uint64_t prev_anchor_price,
+    int32_t prev_anchor_block,
+    uint64_t new_price,
+    int32_t current_block,
+    int64_t window_blocks);
 
 /**
  * Circuit breaker confirmation (§8.2): true iff |confirm_price - candidate_price| * 10 <= candidate_price (<=10%).
@@ -212,10 +239,18 @@ int64_t GetPegBondTranche(uint32_t peggedPropertyId, const std::string& address)
 void ClearPegRuntimeState();
 
 /**
+ * Atomically finalize and clear the open oracle attestation round for `propertyId`
+ * at `finalizeBlock` (§8.2, §8.5). Evaluates per-step and rolling cumulative 50%
+ * circuit breakers and stages into the two-slot OSM pipeline if quorum >= threshold
+ * is met; otherwise discards the incomplete round. Returns true iff `sp` was updated.
+ */
+bool FinalizePegOracleRound(uint32_t propertyId, int32_t finalizeBlock, const uint256& blockHash = uint256{});
+
+/**
  * Block-boundary peg state processor (PEG-DESIGN.md §7.1, §7.2, §8.2, §8.3):
- * Activates timelocked oracle sets, promotes pending prices after one full epoch,
- * and settles completed redemption epochs pro-rata. Called at block begin ONLY when
- * FEATURE_PEGGED is active.
+ * Activates timelocked oracle sets, finalizes expired oracle attestation rounds,
+ * promotes pending prices after one full epoch, and settles completed redemption
+ * epochs pro-rata. Called at block begin ONLY when FEATURE_PEGGED is active.
  */
 void ProcessPegEpochSettlement(int nBlock, const uint256& blockHash = uint256{});
 

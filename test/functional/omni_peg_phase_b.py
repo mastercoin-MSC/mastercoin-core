@@ -91,7 +91,8 @@ class OmniPegPhaseBTest(BitcoinTestFramework):
         self.generatetoaddress(self.nodes[0], 1, coinbase)
         assert_equal(self.nodes[0].omni_gettransaction(pre_issue_tx)["valid"], False)
 
-        # Round 1: 2-of-3 oracles attest $1.00 / BOND and backed_supply = 1000.0 (activates bridge tripwire)
+        # Round 1: partial 2-of-3 oracles attest $1.00 / BOND and backed_supply = 1000.0 (activates bridge tripwire).
+        # Partial (t <= size < n) rounds stay open through [first_block, first_block + 6] and finalize at B + 7.
         att1_payload = self.nodes[0].omni_createpayload_priceattestation(peg_id, "1.0", "1000.0")
         att1_tx = self.nodes[0].omni_sendrawtx(oracle1, att1_payload)
         att2_tx = self.nodes[0].omni_sendrawtx(oracle2, att1_payload)
@@ -99,6 +100,20 @@ class OmniPegPhaseBTest(BitcoinTestFramework):
         assert_equal(self.nodes[0].omni_gettransaction(att1_tx)["valid"], True)
         assert_equal(self.nodes[0].omni_gettransaction(att2_tx)["valid"], True)
 
+        # Must NOT finalize before the 6-block attestation window closes
+        info_open = self.nodes[0].omni_getpeginfo(peg_id)
+        assert_equal(info_open["pegmodelabel"], "usd-parity")
+        assert_equal(info_open["isbridgebond"], False)
+        assert_equal(info_open["pendingprice"], "0.00000000")
+        assert_equal(info_open["lastprice"], "0.00000000")
+
+        self.generatetoaddress(self.nodes[0], 6, coinbase)
+        info_still_open = self.nodes[0].omni_getpeginfo(peg_id)
+        assert_equal(info_still_open["isbridgebond"], False)
+        assert_equal(info_still_open["pendingprice"], "0.00000000")
+
+        # Window closes at first_block + 7 -> partial 2-of-3 round finalizes
+        self.generatetoaddress(self.nodes[0], 1, coinbase)
         info_pending = self.nodes[0].omni_getpeginfo(peg_id)
         assert_equal(info_pending["pegmodelabel"], "usd-parity")
         assert_equal(info_pending["isbridgebond"], True)
@@ -121,10 +136,12 @@ class OmniPegPhaseBTest(BitcoinTestFramework):
         assert_equal(self.nodes[0].omni_getpeginfo(peg_id)["regime"], "OPEN")
 
         # Conservative OSM price drop ($1.00 -> $0.80 pending):
+        # All 3-of-3 oracles attest -> round finalizes immediately.
         # At $0.80, 120 BOND = $96; issuing 10 more USDM (supply=100) gives 9600 bps < 10000 -> MUST FAIL immediately!
         drop_payload = self.nodes[0].omni_createpayload_priceattestation(peg_id, "0.8", "1000.0")
         self.nodes[0].omni_sendrawtx(oracle1, drop_payload)
         self.nodes[0].omni_sendrawtx(oracle2, drop_payload)
+        self.nodes[0].omni_sendrawtx(oracle3, drop_payload)
         self.generatetoaddress(self.nodes[0], 1, coinbase)
         assert_equal(self.nodes[0].omni_getpeginfo(peg_id)["pendingprice"], "0.80000000")
         assert_equal(self.nodes[0].omni_getpeginfo(peg_id)["coveragebps"], 10666)  # floor(96/90 * 10000)
@@ -137,9 +154,11 @@ class OmniPegPhaseBTest(BitcoinTestFramework):
 
         # Restore price to $1.00 after advancing past pending drop so we can test Busy-Bridge tripwire cleanly
         self.generatetoaddress(self.nodes[0], 8, coinbase)
+        assert_equal(self.nodes[0].omni_getpeginfo(peg_id)["lastprice"], "0.80000000")
         restore_payload = self.nodes[0].omni_createpayload_priceattestation(peg_id, "1.0", "1000.0")
         self.nodes[0].omni_sendrawtx(oracle1, restore_payload)
         self.nodes[0].omni_sendrawtx(oracle2, restore_payload)
+        self.nodes[0].omni_sendrawtx(oracle3, restore_payload)
         self.generatetoaddress(self.nodes[0], 9, coinbase)
         assert_equal(self.nodes[0].omni_getpeginfo(peg_id)["lastprice"], "1.00000000")
 
@@ -153,10 +172,11 @@ class OmniPegPhaseBTest(BitcoinTestFramework):
         self.generatetoaddress(self.nodes[0], 1, coinbase)
         assert_equal(self.nodes[0].omni_gettransaction(blocked_tx)["valid"], False)
 
-        # Oracles attest updated backed_supply = 1050.0 -> Type 58 issuance resumes immediately
+        # All 3-of-3 oracles attest updated backed_supply = 1050.0 -> round finalizes & Type 58 issuance resumes immediately
         att_bridge_payload = self.nodes[0].omni_createpayload_priceattestation(peg_id, "1.0", "1050.0")
         self.nodes[0].omni_sendrawtx(oracle1, att_bridge_payload)
         self.nodes[0].omni_sendrawtx(oracle2, att_bridge_payload)
+        self.nodes[0].omni_sendrawtx(oracle3, att_bridge_payload)
         self.generatetoaddress(self.nodes[0], 1, coinbase)
         resumed_tx = self.nodes[0].omni_sendrawtx(
             peg_issuer, self.nodes[0].omni_createpayload_issueagainstbond(peg_id, "5.0")

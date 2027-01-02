@@ -1075,4 +1075,184 @@ BOOST_AUTO_TEST_CASE(redteam_native_omni_bond_type70_self_bond_same_block_rule6_
     BOOST_CHECK(chBefore != chAfter);
 }
 
+BOOST_AUTO_TEST_CASE(attack_card_4_partial_window_even_median_and_staircase_breaker)
+{
+    MutableConsensusParams().PEGGED_FEATURE_BLOCK = 1;
+    const std::string bondIssuer = "1AC4BondIssuer00000000000000000001";
+    const std::string pegIssuer  = "1AC4PegIssuer000000000000000000002";
+    const std::vector<std::string> o5 = {
+        "1AC4OracleFive11111111111111111111",
+        "1AC4OracleFive22222222222222222222",
+        "1AC4OracleFive33333333333333333333",
+        "1AC4OracleFive44444444444444444444",
+        "1AC4OracleFive55555555555555555555",
+    };
+    const std::vector<std::string> o7 = {
+        "1AC4OracleSeven1111111111111111111",
+        "1AC4OracleSeven2222222222222222222",
+        "1AC4OracleSeven3333333333333333333",
+        "1AC4OracleSeven4444444444444444444",
+        "1AC4OracleSeven5555555555555555555",
+        "1AC4OracleSeven6666666666666666666",
+        "1AC4OracleSeven7777777777777777777",
+    };
+    const std::vector<std::string> o2 = {
+        "1AC4OracleTwo111111111111111111111",
+        "1AC4OracleTwo222222222222222222222",
+    };
+
+    auto runTx = [&](const std::string& from, int blk, std::vector<unsigned char> payload) -> int {
+        uint256 h;
+        h.SetNull();
+        CMPTransaction tx;
+        tx.Set(from, "", 0, h, blk, 1, payload.data(), static_cast<unsigned int>(payload.size()), OMNI_CLASS_C, 0);
+        tx.unlockLogic();
+        return tx.interpretPacket();
+    };
+
+    CMPSPInfo::Entry bondSp;
+    bondSp.issuer = bondIssuer;
+    bondSp.updateIssuer(1, 0, bondIssuer);
+    bondSp.prop_type = MSC_PROPERTY_TYPE_DIVISIBLE;
+    bondSp.name = "AC4FixedBond";
+    bondSp.fixed = true;
+    const uint32_t bondId = pDbSpInfo->putSP(OMNI_PROPERTY_MSC, bondSp, 1);
+    BOOST_REQUIRE(update_tally_map(pegIssuer, bondId, 10000 * COIN, BALANCE));
+
+    auto makePhaseBPeg = [&](const std::string& name, uint16_t epochBlocks, uint8_t threshold,
+                             const std::vector<std::string>& oracles) -> uint32_t {
+        CMPSPInfo::Entry sp;
+        sp.issuer = pegIssuer;
+        sp.updateIssuer(1, 0, pegIssuer);
+        sp.prop_type = MSC_PROPERTY_TYPE_DIVISIBLE;
+        sp.name = name;
+        sp.manual = true;
+        sp.peg_flag = true;
+        sp.peg_creation_block = 10;
+        sp.peg_mode = PEG_MODE_PHASE_B;
+        sp.bond_property = bondId;
+        sp.coverage_buffer_bps = 12000;
+        sp.epoch_blocks = epochBlocks;
+        sp.min_redeem = 1 * COIN;
+        sp.withdraw_delay_blocks = 5;
+        sp.oracle_threshold = threshold;
+        sp.oracles = oracles;
+        return pDbSpInfo->putSP(OMNI_PROPERTY_MSC, sp, 10);
+    };
+
+    // 1. Attack Card #4 break #2a: 3-of-5 partial-window Slot-1 poisoning MUST NOT lock Slot 1 at B+5
+    const uint32_t peg5 = makePhaseBPeg("AC4Peg3of5", 6, 3, o5);
+    BOOST_CHECK_EQUAL(runTx(o5[0], 10, CreatePayload_PriceAttestation(peg5, 1ULL, 0)), 0);
+    BOOST_CHECK_EQUAL(runTx(o5[1], 10, CreatePayload_PriceAttestation(peg5, 1ULL, 0)), 0);
+    BOOST_CHECK_EQUAL(runTx(o5[2], 15, CreatePayload_PriceAttestation(peg5, 100ULL * COIN, 0)), 0);
+    CMPSPInfo::Entry sp5;
+    BOOST_REQUIRE(pDbSpInfo->getSP(peg5, sp5));
+    BOOST_CHECK_EQUAL(sp5.pending_block, 0);
+    BOOST_CHECK_EQUAL(sp5.pending_price, 0ULL);
+
+    // At B+6 (block 16), ProcessPegEpochSettlement must NOT prematurely close the window;
+    // remaining honest oracles join the same round and set Slot 1 to $100 (not 1).
+    ProcessPegEpochSettlement(16);
+    BOOST_REQUIRE(pDbSpInfo->getSP(peg5, sp5));
+    BOOST_CHECK_EQUAL(sp5.pending_block, 0);
+    BOOST_CHECK_EQUAL(runTx(o5[3], 16, CreatePayload_PriceAttestation(peg5, 100ULL * COIN, 0)), 0);
+    BOOST_CHECK_EQUAL(runTx(o5[4], 16, CreatePayload_PriceAttestation(peg5, 100ULL * COIN, 0)), 0);
+    BOOST_REQUIRE(pDbSpInfo->getSP(peg5, sp5));
+    BOOST_CHECK_EQUAL(sp5.pending_block, 16);
+    BOOST_CHECK_EQUAL(sp5.pending_price, static_cast<uint64_t>(100ULL * COIN));
+    BOOST_CHECK(g_peg_oracle_rounds.find(peg5) == g_peg_oracle_rounds.end());
+
+    // 2. Attack Card #4 break #2b: 4-of-7 even-t round closed at B+7 uses average median ($50, not 1)
+    const uint32_t peg7 = makePhaseBPeg("AC4Peg4of7", 6, 4, o7);
+    BOOST_CHECK_EQUAL(runTx(o7[0], 20, CreatePayload_PriceAttestation(peg7, 1ULL, 0)), 0);
+    BOOST_CHECK_EQUAL(runTx(o7[1], 20, CreatePayload_PriceAttestation(peg7, 1ULL, 0)), 0);
+    BOOST_CHECK_EQUAL(runTx(o7[2], 25, CreatePayload_PriceAttestation(peg7, 100ULL * COIN, 0)), 0);
+    BOOST_CHECK_EQUAL(runTx(o7[3], 25, CreatePayload_PriceAttestation(peg7, 100ULL * COIN, 0)), 0);
+    CMPSPInfo::Entry sp7;
+    BOOST_REQUIRE(pDbSpInfo->getSP(peg7, sp7));
+    BOOST_CHECK_EQUAL(sp7.pending_block, 0);
+    ProcessPegEpochSettlement(27); // 27 - 20 = 7 > 6
+    BOOST_REQUIRE(pDbSpInfo->getSP(peg7, sp7));
+    BOOST_CHECK_EQUAL(sp7.pending_block, 27);
+    BOOST_CHECK_EQUAL(sp7.pending_price, static_cast<uint64_t>(50ULL * COIN));
+    BOOST_CHECK(g_peg_oracle_rounds.find(peg7) == g_peg_oracle_rounds.end());
+
+    // 3. Post-finalization single-oracle mutation cannot alter Slot 1 on a completed 2-of-2 round
+    const uint32_t pegMut = makePhaseBPeg("AC4NoMutate", 3, 2, o2);
+    BOOST_CHECK_EQUAL(runTx(o2[0], 10, CreatePayload_PriceAttestation(pegMut, 40ULL * COIN, 0)), 0);
+    BOOST_CHECK_EQUAL(runTx(o2[1], 10, CreatePayload_PriceAttestation(pegMut, 40ULL * COIN, 0)), 0);
+    BOOST_CHECK_EQUAL(runTx(o2[0], 11, CreatePayload_PriceAttestation(pegMut, 100ULL * COIN, 0)), 0);
+    CMPSPInfo::Entry spMut;
+    BOOST_REQUIRE(pDbSpInfo->getSP(pegMut, spMut));
+    BOOST_CHECK_EQUAL(spMut.pending_price, static_cast<uint64_t>(40ULL * COIN));
+
+    // 4. Attack Card #4 break #3 (downward staircase): $100 -> $50 -> $25 across epoch_blocks=3
+    const uint32_t pegDown = makePhaseBPeg("AC4DownStair", 3, 2, o2);
+    BOOST_REQUIRE_EQUAL(runTx(pegIssuer, 10, CreatePayload_BondDeposit(pegDown, 1000 * COIN)), 0);
+    BOOST_CHECK_EQUAL(runTx(o2[0], 10, CreatePayload_PriceAttestation(pegDown, 100ULL * COIN, 0)), 0);
+    BOOST_CHECK_EQUAL(runTx(o2[1], 10, CreatePayload_PriceAttestation(pegDown, 100ULL * COIN, 0)), 0);
+    ProcessPegEpochSettlement(13); // promotes $100
+    BOOST_CHECK_EQUAL(runTx(o2[0], 13, CreatePayload_PriceAttestation(pegDown, 50ULL * COIN, 0)), 0);
+    BOOST_CHECK_EQUAL(runTx(o2[1], 13, CreatePayload_PriceAttestation(pegDown, 50ULL * COIN, 0)), 0);
+    CMPSPInfo::Entry spDown;
+    BOOST_REQUIRE(pDbSpInfo->getSP(pegDown, spDown));
+    BOOST_CHECK(!spDown.issuance_breaker_active); // single -50% step stays within cap
+    ProcessPegEpochSettlement(16); // promotes $50
+    BOOST_CHECK_EQUAL(runTx(o2[0], 16, CreatePayload_PriceAttestation(pegDown, 25ULL * COIN, 0)), 0);
+    BOOST_CHECK_EQUAL(runTx(o2[1], 16, CreatePayload_PriceAttestation(pegDown, 25ULL * COIN, 0)), 0);
+    BOOST_REQUIRE(pDbSpInfo->getSP(pegDown, spDown));
+    BOOST_CHECK(spDown.issuance_breaker_active); // cumulative -75% vs $100 anchor trips breaker!
+    BOOST_CHECK_NE(runTx(pegIssuer, 16, CreatePayload_IssueAgainstBond(pegDown, 10 * COIN)), 0);
+
+    // 5. Attack Card #4 break #3 (upward staircase): $100 -> $150 -> $225 across epoch_blocks=3
+    const uint32_t pegUp = makePhaseBPeg("AC4UpStair", 3, 2, o2);
+    BOOST_CHECK_EQUAL(runTx(o2[0], 10, CreatePayload_PriceAttestation(pegUp, 100ULL * COIN, 0)), 0);
+    BOOST_CHECK_EQUAL(runTx(o2[1], 10, CreatePayload_PriceAttestation(pegUp, 100ULL * COIN, 0)), 0);
+    ProcessPegEpochSettlement(13);
+    BOOST_CHECK_EQUAL(runTx(o2[0], 13, CreatePayload_PriceAttestation(pegUp, 150ULL * COIN, 0)), 0);
+    BOOST_CHECK_EQUAL(runTx(o2[1], 13, CreatePayload_PriceAttestation(pegUp, 150ULL * COIN, 0)), 0);
+    CMPSPInfo::Entry spUp;
+    BOOST_REQUIRE(pDbSpInfo->getSP(pegUp, spUp));
+    BOOST_CHECK(!spUp.issuance_breaker_active);
+    ProcessPegEpochSettlement(16);
+    BOOST_CHECK_EQUAL(runTx(o2[0], 16, CreatePayload_PriceAttestation(pegUp, 225ULL * COIN, 0)), 0);
+    BOOST_CHECK_EQUAL(runTx(o2[1], 16, CreatePayload_PriceAttestation(pegUp, 225ULL * COIN, 0)), 0);
+    BOOST_REQUIRE(pDbSpInfo->getSP(pegUp, spUp));
+    BOOST_CHECK(spUp.issuance_breaker_active); // cumulative +125% vs $100 anchor trips breaker!
+
+    // 6. Post-silence boundary reset: $100 @ 10 -> silent -> $50 @ 160 -> $25 @ 163 trips breaker
+    //    Mine 70 blocks past TestChain100Setup's height-100 tip so blocks 160 and 163 exist on chain.
+    mineBlocks(70);
+    SyncWithValidationInterfaceQueue();
+    const int targetHeight = m_node.chainman->ActiveChain().Height();
+    for (int i = 0; i < 10000 && GetActiveChain().Height() != targetHeight; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    BOOST_REQUIRE_GE(GetActiveChain().Height(), 163);
+    const uint32_t pegSilence = makePhaseBPeg("AC4Silence", 3, 2, o2);
+    BOOST_CHECK_EQUAL(runTx(o2[0], 10, CreatePayload_PriceAttestation(pegSilence, 100ULL * COIN, 0)), 0);
+    BOOST_CHECK_EQUAL(runTx(o2[1], 10, CreatePayload_PriceAttestation(pegSilence, 100ULL * COIN, 0)), 0);
+    ProcessPegEpochSettlement(13);
+    BOOST_CHECK_EQUAL(runTx(o2[0], 160, CreatePayload_PriceAttestation(pegSilence, 50ULL * COIN, 0)), 0);
+    BOOST_CHECK_EQUAL(runTx(o2[1], 160, CreatePayload_PriceAttestation(pegSilence, 50ULL * COIN, 0)), 0);
+    ProcessPegEpochSettlement(163);
+    BOOST_CHECK_EQUAL(runTx(o2[0], 163, CreatePayload_PriceAttestation(pegSilence, 25ULL * COIN, 0)), 0);
+    BOOST_CHECK_EQUAL(runTx(o2[1], 163, CreatePayload_PriceAttestation(pegSilence, 25ULL * COIN, 0)), 0);
+    CMPSPInfo::Entry spSilence;
+    BOOST_REQUIRE(pDbSpInfo->getSP(pegSilence, spSilence));
+    BOOST_CHECK(spSilence.issuance_breaker_active);
+
+    // 7. Stage 7 GetConsensusHash commits to breaker anchor fields
+    BOOST_REQUIRE(pDbSpInfo->getSP(pegUp, spUp));
+    const uint256 chAnchorBefore = GetConsensusHash();
+    const uint64_t expectedAnchor = spUp.breaker_anchor_price + 1;
+    spUp.breaker_anchor_price = expectedAnchor;
+    BOOST_REQUIRE(pDbSpInfo->updateSP(pegUp, spUp, targetHeight));
+    CMPSPInfo::Entry spUpVerify;
+    BOOST_REQUIRE(pDbSpInfo->getSP(pegUp, spUpVerify));
+    BOOST_CHECK_EQUAL(spUpVerify.breaker_anchor_price, expectedAnchor);
+    const uint256 chAnchorAfter = GetConsensusHash();
+    BOOST_CHECK_NE(chAnchorBefore.GetHex(), chAnchorAfter.GetHex());
+}
+
 BOOST_AUTO_TEST_SUITE_END()

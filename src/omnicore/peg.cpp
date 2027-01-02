@@ -297,8 +297,14 @@ uint64_t PegComputeMedian(std::vector<uint64_t> values)
 {
     if (values.empty()) return 0;
     std::sort(values.begin(), values.end());
-    // Lower median for even count, exact middle for odd count (deterministic)
-    return values[(values.size() - 1) / 2];
+    const size_t n = values.size();
+    if ((n & 1) == 1) {
+        return values[n / 2];
+    }
+    const uint64_t lo = values[n / 2 - 1];
+    const uint64_t hi = values[n / 2];
+    // Overflow-safe floor average of the two middle elements (no downward lower-median bias).
+    return lo + (hi - lo) / 2;
 }
 
 bool PegExceedsBreaker50Pct(uint64_t prev_price, uint64_t new_price)
@@ -308,6 +314,52 @@ bool PegExceedsBreaker50Pct(uint64_t prev_price, uint64_t new_price)
         ? static_cast<unsigned __int128>(new_price - prev_price)
         : static_cast<unsigned __int128>(prev_price - new_price);
     return diff * 2 > static_cast<unsigned __int128>(prev_price);
+}
+
+int64_t PegBreakerWindowBlocks(uint16_t epoch_blocks)
+{
+    return std::max<int64_t>(
+        PEG_BREAKER_WINDOW_BLOCKS,
+        static_cast<int64_t>(epoch_blocks) * PEG_BREAKER_WINDOW_EPOCHS);
+}
+
+bool PegExceedsRollingBreaker50Pct(
+    uint64_t ref_price,
+    uint64_t anchor_price,
+    int32_t anchor_block,
+    uint64_t prev_anchor_price,
+    int32_t prev_anchor_block,
+    uint64_t new_price,
+    int32_t current_block,
+    int64_t window_blocks)
+{
+    if (ref_price > 0 && PegExceedsBreaker50Pct(ref_price, new_price)) {
+        return true;
+    }
+    if (window_blocks <= 0) {
+        return false;
+    }
+    const int64_t cur = static_cast<int64_t>(current_block);
+    const int64_t half_window = std::max<int64_t>(1, window_blocks / 2);
+    const bool curr_active = anchor_price > 0 && anchor_block > 0 &&
+                             cur >= static_cast<int64_t>(anchor_block) &&
+                             cur - static_cast<int64_t>(anchor_block) <= window_blocks;
+    if (curr_active && PegExceedsBreaker50Pct(anchor_price, new_price)) {
+        return true;
+    }
+    const bool prev_within_window = prev_anchor_price > 0 && prev_anchor_block > 0 &&
+                                    cur >= static_cast<int64_t>(prev_anchor_block) &&
+                                    cur - static_cast<int64_t>(prev_anchor_block) <= window_blocks;
+    // Keep the previous anchor active until the current anchor has held for at least
+    // half_window blocks so a step across a window boundary cannot reset the cap immediately.
+    const bool prev_guards_rotation = prev_anchor_price > 0 && prev_anchor_block > 0 &&
+                                      curr_active &&
+                                      cur - static_cast<int64_t>(anchor_block) < half_window;
+    if ((prev_within_window || prev_guards_rotation) &&
+        PegExceedsBreaker50Pct(prev_anchor_price, new_price)) {
+        return true;
+    }
+    return false;
 }
 
 bool PegWithinConfirmation10Pct(uint64_t candidate_price, uint64_t confirm_price)
@@ -326,6 +378,136 @@ bool PegCheckBackedSupplyTripwire(int64_t total_bond_supply, uint64_t active_bac
         return true;
     }
     return static_cast<uint64_t>(total_bond_supply) <= active_backed_supply;
+}
+
+bool FinalizePegOracleRound(uint32_t propertyId, int32_t finalizeBlock, const uint256& blockHash)
+{
+    if (pDbSpInfo == nullptr) return false;
+    auto roundIt = g_peg_oracle_rounds.find(propertyId);
+    if (roundIt == g_peg_oracle_rounds.end()) return false;
+
+    std::vector<uint64_t> prices;
+    std::vector<uint64_t> backed;
+    prices.reserve(roundIt->second.attestations.size());
+    backed.reserve(roundIt->second.attestations.size());
+    for (const auto& kv : roundIt->second.attestations) {
+        prices.push_back(kv.second.first);
+        backed.push_back(kv.second.second);
+    }
+    // Always erase the round atomically so neither expired incomplete rounds nor
+    // already-finalized rounds can be mutated in-place by a single re-attesting oracle.
+    g_peg_oracle_rounds.erase(roundIt);
+
+    CMPSPInfo::Entry sp;
+    if (!pDbSpInfo->getSP(propertyId, sp) || !sp.peg_flag || sp.peg_mode != PEG_MODE_PHASE_B) {
+        return false;
+    }
+    if (sp.oracle_threshold == 0 || prices.size() < sp.oracle_threshold) {
+        return false;
+    }
+
+    CMPSPInfo::Entry bondSP;
+    const bool hasBondSP = pDbSpInfo->getSP(sp.bond_property, bondSP);
+
+    const uint64_t medianPrice = PegComputeMedian(prices);
+    const uint64_t medianBacked = PegComputeMedian(backed);
+
+    // §8.5: backed_supply activates immediately on round completion for managed bridge bonds only
+    if (medianBacked > 0 && hasBondSP && bondSP.manual) {
+        sp.is_bridge_bond = true;
+    }
+    if (sp.is_bridge_bond) {
+        sp.active_backed_supply = medianBacked;
+    } else {
+        sp.active_backed_supply = 0;
+    }
+
+    // §8.2: >50% per-step and cumulative rolling-window circuit breaker on issuance,
+    // cleared once a post-breaker price has promoted to active last_price
+    // (last_attestation_block >= breaker_trigger_block) and a subsequent round confirms
+    // within 10% of active last_price (no deadlock).
+    const uint64_t refPrice = (sp.last_price > 0) ? sp.last_price : sp.pending_price;
+    const int64_t breakerWindow = PegBreakerWindowBlocks(sp.epoch_blocks);
+    const int64_t halfWindow = std::max<int64_t>(1, breakerWindow / 2);
+    if (sp.issuance_breaker_active) {
+        if (sp.last_attestation_block >= sp.breaker_trigger_block &&
+            sp.last_price > 0 &&
+            PegWithinConfirmation10Pct(sp.last_price, medianPrice)) {
+            sp.issuance_breaker_active = false;
+            sp.breaker_candidate_price = 0;
+            sp.breaker_trigger_block = 0;
+            sp.breaker_anchor_price = medianPrice;
+            sp.breaker_anchor_block = finalizeBlock;
+            sp.breaker_prev_anchor_price = 0;
+            sp.breaker_prev_anchor_block = 0;
+        } else if (!PegWithinConfirmation10Pct(sp.breaker_candidate_price, medianPrice)) {
+            sp.breaker_candidate_price = medianPrice;
+            sp.breaker_trigger_block = finalizeBlock;
+        }
+    } else if (refPrice > 0 &&
+               PegExceedsRollingBreaker50Pct(
+                   refPrice,
+                   sp.breaker_anchor_price,
+                   sp.breaker_anchor_block,
+                   sp.breaker_prev_anchor_price,
+                   sp.breaker_prev_anchor_block,
+                   medianPrice,
+                   finalizeBlock,
+                   breakerWindow)) {
+        sp.issuance_breaker_active = true;
+        sp.breaker_candidate_price = medianPrice;
+        sp.breaker_trigger_block = finalizeBlock;
+    } else if (sp.breaker_anchor_price == 0 || sp.breaker_anchor_block <= 0) {
+        if (refPrice > 0) {
+            sp.breaker_anchor_price = refPrice;
+            sp.breaker_anchor_block = (sp.last_attestation_block > 0) ? sp.last_attestation_block : finalizeBlock;
+        } else {
+            sp.breaker_anchor_price = medianPrice;
+            sp.breaker_anchor_block = finalizeBlock;
+        }
+        sp.breaker_prev_anchor_price = 0;
+        sp.breaker_prev_anchor_block = 0;
+    } else if (static_cast<int64_t>(finalizeBlock) - static_cast<int64_t>(sp.breaker_anchor_block) >= breakerWindow) {
+        // Carry refPrice into prev_anchor so a post-silence move followed immediately by
+        // another 50% step cannot bypass the rolling cap.
+        if (refPrice > 0) {
+            sp.breaker_prev_anchor_price = refPrice;
+            sp.breaker_prev_anchor_block = finalizeBlock;
+        } else {
+            sp.breaker_prev_anchor_price = 0;
+            sp.breaker_prev_anchor_block = 0;
+        }
+        sp.breaker_anchor_price = medianPrice;
+        sp.breaker_anchor_block = finalizeBlock;
+    } else if (static_cast<int64_t>(finalizeBlock) - static_cast<int64_t>(sp.breaker_anchor_block) >= halfWindow) {
+        sp.breaker_prev_anchor_price = sp.breaker_anchor_price;
+        sp.breaker_prev_anchor_block = sp.breaker_anchor_block;
+        sp.breaker_anchor_price = medianPrice;
+        sp.breaker_anchor_block = finalizeBlock;
+    }
+
+    // §8.2: Two-slot MakerDAO OSM pipeline:
+    // - If Slot 1 (pending_*) is empty, schedule Slot 1.
+    // - Otherwise, stage into Slot 2 (next_pending_*) so continuous heartbeats never
+    //   starve Slot 1's promotion.
+    // - If a 3rd+ distinct round completes while Slot 2 is already occupied, keep the
+    //   conservative minimum in Slot 2 without advancing next_pending_block so an adverse
+    //   mid-epoch price cannot be overwritten upward before promotion.
+    if (sp.pending_block == 0) {
+        sp.pending_price = medianPrice;
+        sp.pending_block = finalizeBlock;
+    } else if (sp.next_pending_block == 0) {
+        sp.next_pending_price = medianPrice;
+        sp.next_pending_block = finalizeBlock;
+    } else {
+        sp.next_pending_price = std::min(sp.next_pending_price, medianPrice);
+    }
+
+    if (!blockHash.IsNull()) {
+        sp.update_block = blockHash;
+    }
+    assert(pDbSpInfo->updateSP(propertyId, sp, finalizeBlock));
+    return true;
 }
 
 void ProcessPegEpochSettlement(int nBlock, const uint256& blockHash)
@@ -352,6 +534,23 @@ void ProcessPegEpochSettlement(int nBlock, const uint256& blockHash)
                 sp.pending_oracle_effective_block = 0;
                 g_peg_oracle_rounds.erase(propId);
                 dirty = true;
+            }
+
+            // 1b. Atomically finalize any closed oracle attestation round once the full
+            //     [first_block, first_block + PEG_DEFAULT_ATTEST_WINDOW_BLOCKS] window has elapsed.
+            auto roundIt = g_peg_oracle_rounds.find(propId);
+            if (roundIt != g_peg_oracle_rounds.end() &&
+                static_cast<int64_t>(nBlock) - static_cast<int64_t>(roundIt->second.first_block) > PEG_DEFAULT_ATTEST_WINDOW_BLOCKS) {
+                if (dirty) {
+                    if (!blockHash.IsNull()) {
+                        sp.update_block = blockHash;
+                    }
+                    pDbSpInfo->updateSP(propId, sp, nBlock);
+                    dirty = false;
+                }
+                if (FinalizePegOracleRound(propId, nBlock, blockHash)) {
+                    if (!pDbSpInfo->getSP(propId, sp)) continue;
+                }
             }
 
             const uint64_t blocksSinceCreation = static_cast<uint64_t>(nBlock - sp.peg_creation_block);
