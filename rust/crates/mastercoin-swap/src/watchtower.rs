@@ -102,6 +102,39 @@ pub fn evaluate_record(
             }
         }
         SwapPhase::BtcClaimed => {
+            // A journaled claim txid is this record's evidence of a
+            // real on-chain claim: daemon settlement and crash
+            // recovery only write `btc_claim_txid` after observing
+            // the spending claim, and recovery re-verifies the
+            // confirmation floor before sweeping or scrubbing
+            // secrets, so such a swap keeps sweeping its XMR even
+            // past CSV maturity (the funding output is spent; a
+            // refund could never land). With no claim txid, no
+            // confirmed spend is recorded, so the funded output
+            // stays guarded: past CSV maturity the maker's timeout
+            // refund runs, and recovery checks the outpoint first
+            // so a claim it discovers there still falls through to
+            // the sweep instead of a doomed refund. Both outcomes
+            // are forward edges of `swap_phase_transition`
+            // (`BtcClaimed -> XmrSwept` / `BtcClaimed ->
+            // BtcRefundBroadcast`/`BtcRefunded`); the journaled
+            // spend evidence, not the phase alone, picks between
+            // them.
+            let maturity_opt = rec
+                .btc_funding_height
+                .map(|h| h.saturating_add(rec.csv_refund_blocks as u64));
+            if let Some(maturity) = maturity_opt {
+                if current_btc_height >= maturity
+                    && rec.role == SwapRole::Maker
+                    && policy.auto_refund_on_expiry
+                    && rec.btc_claim_txid.is_none()
+                {
+                    return WatchtowerDecision::TriggerTimeoutRefund {
+                        current_height: current_btc_height,
+                        refund_maturity_height: maturity,
+                    };
+                }
+            }
             if policy.auto_claim_sweep {
                 WatchtowerDecision::AttemptClaimSweep {
                     phase: SwapPhase::BtcClaimed,
@@ -112,7 +145,12 @@ pub fn evaluate_record(
                 }
             }
         }
-        SwapPhase::BtcFunded | SwapPhase::XmrFunded => {
+        // `BtcBroadcastPending` carries write-ahead broadcast
+        // intent (signed tx + txid journaled before broadcast):
+        // it is guarded exactly like funded BTC so a landed
+        // broadcast is promoted by recovery and, past CSV
+        // maturity, refunded.
+        SwapPhase::BtcBroadcastPending | SwapPhase::BtcFunded | SwapPhase::XmrFunded => {
             let maturity_opt = rec
                 .btc_funding_height
                 .map(|h| h.saturating_add(rec.csv_refund_blocks as u64));
@@ -135,7 +173,9 @@ pub fn evaluate_record(
                 // run the O(1) UTXO check via resume_swap_from_journal so on-chain BTC claims
                 // (or Maker CSV refunds for Taker) are detected immediately (MSC-HIGH-01).
                 if policy.auto_claim_sweep
-                    && (rec.btc_claim_txid.is_some() || rec.phase == SwapPhase::XmrFunded)
+                    && (rec.btc_claim_txid.is_some()
+                        || rec.phase == SwapPhase::XmrFunded
+                        || rec.phase == SwapPhase::BtcBroadcastPending)
                 {
                     return WatchtowerDecision::AttemptClaimSweep { phase: rec.phase };
                 }
@@ -152,6 +192,7 @@ pub fn evaluate_record(
             if policy.auto_claim_sweep
                 && (rec.btc_claim_txid.is_some()
                     || rec.phase == SwapPhase::XmrFunded
+                    || rec.phase == SwapPhase::BtcBroadcastPending
                     || rec.btc_funding_txid.is_some())
             {
                 WatchtowerDecision::AttemptClaimSweep { phase: rec.phase }
@@ -161,7 +202,21 @@ pub fn evaluate_record(
                 }
             }
         }
-        other => WatchtowerDecision::SkipTerminal { phase: other },
+        // Terminal phases (already returned above via
+        // `is_terminal`, listed explicitly so a new phase must be
+        // handled here).
+        SwapPhase::XmrSwept => WatchtowerDecision::SkipTerminal {
+            phase: SwapPhase::XmrSwept,
+        },
+        SwapPhase::BtcRefunded => WatchtowerDecision::SkipTerminal {
+            phase: SwapPhase::BtcRefunded,
+        },
+        SwapPhase::XmrRefunded => WatchtowerDecision::SkipTerminal {
+            phase: SwapPhase::XmrRefunded,
+        },
+        SwapPhase::Aborted => WatchtowerDecision::SkipTerminal {
+            phase: SwapPhase::Aborted,
+        },
     }
 }
 

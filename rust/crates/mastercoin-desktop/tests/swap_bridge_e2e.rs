@@ -144,6 +144,7 @@ fn test_desktop_swap_bridge_live_quotes_exchange_ranking_tor_fail_closed_and_jou
         claim_sighash: [0x77; 32],
         presig: None,
         btc_funding_txid: Some("aa".repeat(32)),
+        btc_funding_raw_hex: None,
         btc_funding_vout: Some(0),
         btc_funding_sats: Some(100_000),
         btc_funding_height: Some(200_000),

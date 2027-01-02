@@ -591,14 +591,14 @@ impl BitcoinRpcClient {
 
         let mut matched: Option<(u32, u64)> = None;
         for (idx, out) in tx.outputs.iter().enumerate() {
-            if out.script_pubkey == expected_spk && out.value >= amount_sats {
+            if out.script_pubkey == expected_spk && out.value == amount_sats {
                 matched = Some((idx as u32, out.value));
                 break;
             }
         }
         let (vout, actual_sats) = matched.ok_or_else(|| {
             SwapError::InvalidProof(format!(
-                "signed funding tx does not contain output matching expected P2TR scriptPubKey with >= {amount_sats} sats"
+                "signed funding tx does not contain output matching expected P2TR scriptPubKey with exactly {amount_sats} sats"
             ))
         })?;
 

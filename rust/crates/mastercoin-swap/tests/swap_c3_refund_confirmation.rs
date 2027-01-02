@@ -372,6 +372,7 @@ fn maker_refund_fixture(confirmations: u64, discover: bool) -> RefundFixture {
         maker_xmr_spend_pk: None,
         agg_internal_claim: false,
         btc_funding_txid: Some(funding_outpoint.display_txid()),
+        btc_funding_raw_hex: None,
         btc_funding_vout: Some(0),
         btc_funding_sats: Some(100_000),
         btc_funding_height: Some(100),
