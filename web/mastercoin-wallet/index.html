@@ -86,6 +86,7 @@
             <button type="button" class="btn primary wide" data-auth-tab="create" id="btn-start-create">Create wallet</button>
             <button type="button" class="btn secondary wide" data-auth-tab="restore" id="btn-start-restore">Restore wallet</button>
             <button type="button" class="btn secondary wide hidden" data-auth-tab="unlock" id="tab-unlock">Open saved wallet</button>
+            <button type="button" class="btn secondary wide" id="btn-open-hw-welcome">Hardware wallet (Ledger / Trezor / Air-Gap)</button>
             <a class="btn secondary wide" href="./lookup.html">Look up a balance</a>
           </div>
         </div>
@@ -329,6 +330,10 @@
                 <span>About this wallet</span>
                 <span aria-hidden="true">›</span>
               </button>
+              <button type="button" class="settings-row" id="btn-open-hw-settings">
+                <span>Hardware wallets (Ledger, Trezor, Air-Gap)</span>
+                <span aria-hidden="true">›</span>
+              </button>
               <button type="button" class="settings-row" id="btn-dev">
                 <span>Developer tools</span>
                 <span aria-hidden="true">›</span>
@@ -373,6 +378,129 @@
         <li><a href="https://github.com/mastercoin-MSC/mastercoin-core/tree/main/mobile/mastercoin_wallet" target="_blank" rel="noopener noreferrer">Phone app source</a></li>
         <li><a href="https://github.com/mastercoin-MSC/mastercoin-core/releases" target="_blank" rel="noopener noreferrer">Release page</a></li>
       </ul>
+    </article>
+  </div>
+
+  <div class="dev-shell hidden" id="view-hw">
+    <header class="dev-top">
+      <p>Mastercoin Wallet · Hardware Wallets &amp; Air-Gapped Signers</p>
+      <button type="button" class="text-btn" id="btn-close-hw">Back to wallet</button>
+    </header>
+    <article class="dev-doc">
+      <h2>Connect Ledger, Trezor, or Any Hardware Wallet</h2>
+      <p>Connect directly via WebHID (Ledger) or WebUSB (Trezor) in Chrome/Brave/Edge, or use universal air-gapped BIP-174 PSBTs with Coldcard, BitBox02, Jade, Keystone, Passport, SeedSigner, Sparrow, or an air-gapped old Android phone. Private keys never touch this browser.</p>
+      <p id="hw-capabilities" class="quiet-note"></p>
+      <div id="hw-banner" class="banner hidden" role="status"></div>
+
+      <div class="dev-actions">
+        <button type="button" id="btn-hw-ledger" class="btn primary">Connect Ledger (WebHID)</button>
+        <button type="button" id="btn-hw-trezor" class="btn primary">Connect Trezor (WebUSB)</button>
+      </div>
+
+      <h3>1. Watch-Only Hardware Wallet Profile</h3>
+      <p>Register a public extended key (<code>xpub</code>/<code>zpub</code>/<code>tpub</code>) or output descriptor. Private keys (<code>xprv</code>, WIF, seed phrases) are automatically blocked.</p>
+      <label>Signer Label
+        <input type="text" id="hw-label" value="My Hardware Wallet" autocomplete="off" spellcheck="false" />
+      </label>
+      <label>Device / Signer Kind
+        <select id="hw-kind">
+          <option value="ledger">Ledger (Nano S+ / X / Flex / Stax)</option>
+          <option value="trezor">Trezor (Safe 3 / Safe 5 / Model T / One)</option>
+          <option value="coldcard">Coldcard (Air-Gapped PSBT)</option>
+          <option value="bitbox02">BitBox02</option>
+          <option value="jade">Blockstream Jade</option>
+          <option value="keystone">Keystone</option>
+          <option value="passport">Foundation Passport</option>
+          <option value="seedsigner">SeedSigner</option>
+          <option value="android_airgap">DIY Old Android Phone (Air-Gapped)</option>
+          <option value="sparrow">Sparrow / External Signer</option>
+        </select>
+      </label>
+      <label>Network
+        <select id="hw-network">
+          <option value="mainnet">Bitcoin Mainnet</option>
+          <option value="signet">Signet</option>
+          <option value="testnet">Testnet</option>
+        </select>
+      </label>
+      <label>BIP-32 Derivation Path
+        <input type="text" id="hw-path" value="m/84'/0'/0'" class="mono" autocomplete="off" spellcheck="false" />
+      </label>
+      <label>Master Fingerprint (optional 8 hex chars)
+        <input type="text" id="hw-fp" placeholder="d34db33f" class="mono" autocomplete="off" spellcheck="false" />
+      </label>
+      <label>Public xpub / Output Descriptor (never paste xprv or seed words)
+        <textarea id="hw-desc" rows="3" class="mono" autocomplete="off" spellcheck="false" placeholder="wpkh([d34db33f/84'/0'/0']xpub.../0/*)"></textarea>
+      </label>
+      <div class="dev-actions">
+        <button type="button" id="btn-hw-validate-watch" class="btn secondary">Validate Watch-Only</button>
+      </div>
+      <pre id="hw-watch-out" class="mono-box hidden"></pre>
+
+      <h3>2. Build Unsigned Mastercoin Class C PSBT (BIP-174)</h3>
+      <p>Enforces Mastercoin Class C consensus ordering (<code>OP_RETURN</code> at vout 0, change at vout 1, recipient reference ALWAYS highest vout) and blocks <code>ExodusAddress</code>.</p>
+      <label>Property ID (1 = MSC, 31 = USDT)
+        <input type="text" id="hw-prop-id" value="31" inputmode="numeric" autocomplete="off" spellcheck="false" />
+      </label>
+      <label>Amount (1e8 atomic units, 100000000 = 1.0)
+        <input type="text" id="hw-amount" value="100000000" inputmode="numeric" autocomplete="off" spellcheck="false" />
+      </label>
+      <label>Recipient Address
+        <input type="text" id="hw-recipient" class="mono" autocomplete="off" spellcheck="false" placeholder="bc1q... or 1..." />
+      </label>
+      <label>Funding UTXO txid (64 hex chars)
+        <input type="text" id="hw-txid" class="mono" autocomplete="off" spellcheck="false" />
+      </label>
+      <label>Funding UTXO vout
+        <input type="text" id="hw-vout" value="0" inputmode="numeric" autocomplete="off" spellcheck="false" />
+      </label>
+      <label>Funding UTXO value (sats)
+        <input type="text" id="hw-input-sats" value="50000" inputmode="numeric" autocomplete="off" spellcheck="false" />
+      </label>
+      <label>Funding UTXO Address
+        <input type="text" id="hw-input-addr" class="mono" autocomplete="off" spellcheck="false" placeholder="bc1q..." />
+      </label>
+      <label>BTC Change Address (optional)
+        <input type="text" id="hw-change-addr" class="mono" autocomplete="off" spellcheck="false" placeholder="bc1q..." />
+      </label>
+      <label>Miner Fee (sats)
+        <input type="text" id="hw-fee-sats" value="1000" inputmode="numeric" autocomplete="off" spellcheck="false" />
+      </label>
+      <div class="dev-actions">
+        <button type="button" id="btn-hw-build-psbt" class="btn primary">Build Unsigned Class C PSBT</button>
+      </div>
+      <div id="hw-psbt-box" class="stack hidden">
+        <label>Unsigned BIP-174 PSBT (base64)
+          <textarea id="hw-psbt-out" rows="4" class="mono" readonly></textarea>
+        </label>
+        <div class="dev-actions">
+          <button type="button" id="btn-hw-download-psbt" class="btn primary">Download .psbt</button>
+        </div>
+      </div>
+
+      <h3>3. Inspect Signed or Unsigned PSBT</h3>
+      <p>Upload a <code>.psbt</code> file returned from your Ledger, Trezor, Coldcard, or air-gapped Android phone to verify Class C recipient ordering, Exodus safety, and signature presence.</p>
+      <label>Load .psbt file
+        <input type="file" id="hw-psbt-file" accept=".psbt,application/octet-stream" />
+      </label>
+      <label>Or paste PSBT base64
+        <textarea id="hw-inspect-input" rows="3" class="mono" autocomplete="off" spellcheck="false"></textarea>
+      </label>
+      <div class="dev-actions">
+        <button type="button" id="btn-hw-inspect-psbt" class="btn secondary">Inspect PSBT</button>
+      </div>
+      <pre id="hw-inspect-out" class="mono-box hidden"></pre>
+
+      <details class="plain-details">
+        <summary>DIY $0 Hardware Wallet: Turn an Old Android Phone Into an Air-Gapped Signer</summary>
+        <ol class="dev-links">
+          <li><strong>Sanitize &amp; Air-Gap:</strong> Remove the SIM card, Factory Reset the old Android phone, skip Google sign-in &amp; Wi-Fi, turn <strong>Airplane Mode ON permanently</strong> (Wi-Fi, Bluetooth, NFC all OFF), and set a strong screen-lock PIN.</li>
+          <li><strong>Sideload Verified App Offline:</strong> On your online computer, download Mastercoin Mobile APK + <code>SHA256SUMS</code> from <a href="https://github.com/mastercoin-MSC/mastercoin-core/releases" target="_blank" rel="noopener noreferrer">GitHub Releases</a>, verify <code>sha256sum -c SHA256SUMS</code>, copy over USB/microSD, unplug, and install.</li>
+          <li><strong>Seal Vault in AndroidKeyStore:</strong> Create your wallet offline on the phone (hardware-backed AES-256-GCM, cloud backup disabled). Write your 24 words on paper/steel. Export <strong>only</strong> the public <code>xpub</code>/descriptor to Watch-Only above.</li>
+          <li><strong>Sign Air-Gapped:</strong> Build unsigned <code>.psbt</code> here → transfer to offline Android phone → sign offline → bring signed <code>.psbt</code> back to Inspect &amp; broadcast.</li>
+        </ol>
+        <p><a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/HARDWARE-WALLETS.md" target="_blank" rel="noopener noreferrer">Read full Hardware Wallets &amp; DIY Android guide ↗</a></p>
+      </details>
     </article>
   </div>
 
@@ -471,5 +599,6 @@
 
   <script type="module" src="./app.js"></script>
   <script type="module" src="./rollover.js"></script>
+  <script type="module" src="./hw_panel.js"></script>
 </body>
 </html>
