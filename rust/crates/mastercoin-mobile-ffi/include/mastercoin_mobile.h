@@ -63,6 +63,12 @@ char* mastercoin_mobile_mcpm2_scan(const char* params_json);
 char* mastercoin_mobile_mcpm2_verify_tvk(const char* params_json);
 char* mastercoin_mobile_batcher_auto_split_plan(const char* params_json);
 
+char* mastercoin_mobile_commerce_evaluate_checkout(const char* params_json);
+char* mastercoin_mobile_commerce_pos_invoice(const char* params_json);
+char* mastercoin_mobile_commerce_chat_seal(const char* params_json);
+char* mastercoin_mobile_commerce_chat_open(const char* params_json);
+char* mastercoin_mobile_commerce_selective_receipt(const char* params_json);
+
 #ifdef __cplusplus
 }
 #endif

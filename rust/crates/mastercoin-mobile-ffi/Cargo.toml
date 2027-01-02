@@ -13,3 +13,5 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 mastercoin-wire = { path = "../mastercoin-wire" }
 mastercoin-tx = { path = "../mastercoin-tx" }
 mastercoin-shielded = { path = "../mastercoin-shielded" }
+mastercoin-escrow = { path = "../mastercoin-escrow" }
+mastercoin-swap = { path = "../mastercoin-swap" }

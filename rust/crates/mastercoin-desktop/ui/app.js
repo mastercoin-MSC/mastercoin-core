@@ -3203,6 +3203,327 @@ function renderReceiveQr(text) {
     }
   });
 
+  // ---- Trust-Adaptive 1-Tap Checkout, Instant POS Mode, & Order Hub ----
+  let lastPosUri = "";
+
+  if ($("btn-cm-chk-eval")) {
+    $("btn-cm-chk-eval").addEventListener("click", async () => {
+      const uri = ($("cm-chk-uri").value || "").trim();
+      const banner = $("cm-chk-strip-banner");
+      const out = $("out-cm-chk-eval");
+      if (!uri) {
+        out.textContent = "Paste a signed mastercoin://pay?... or mastercoin://escrow?... link first.";
+        return;
+      }
+      const payload = {
+        uri,
+        buyer_pay_asset: $("cm-chk-asset").value || "msc-shielded",
+        buyer_btc_gas_sats: Math.max(0, Math.trunc(Number($("cm-chk-btc-gas").value) || 0)),
+        max_slippage_bps: Math.max(0, Math.trunc(Number($("cm-chk-slip").value) || 50)),
+      };
+      const signedBadgeRaw = ($("cm-chk-signed-badge") ? $("cm-chk-signed-badge").value : "").trim();
+      if (signedBadgeRaw) {
+        let parsedBadge = null;
+        try {
+          parsedBadge = JSON.parse(signedBadgeRaw);
+        } catch (_err) {
+          out.textContent = "Signed L1 MSC Badge must be valid MCBG-L1-V1 JSON.";
+          return;
+        }
+        if (!parsedBadge || typeof parsedBadge !== "object" || Array.isArray(parsedBadge)) {
+          out.textContent = "Signed L1 MSC Badge must be a JSON object with signature.";
+          return;
+        }
+        payload.signed_badge = parsedBadge;
+      }
+      const rateRaw = ($("cm-chk-rate").value || "").trim();
+      if (rateRaw) {
+        if (!/^\d+$/.test(rateRaw)) {
+          out.textContent = "Swap rate (e8) must be positive integer digits only.";
+          return;
+        }
+        payload.swap_rate_pay_per_settle_e8 = rateRaw;
+      }
+      out.textContent = "Verifying signature, local WoT trust strip & zero-gas route…";
+      const res = await api("POST", "/api/v1/commerce/checkout/evaluate", payload);
+      out.textContent = pretty(res.data);
+      if (banner && res.ok && res.data && res.data.trust_strip) {
+        const ts = res.data.trust_strip;
+        banner.textContent = ts.headline || "";
+        banner.className =
+          ts.recommendation === "blocked_revoked"
+            ? "compliance-box warn"
+            : "compliance-box ok";
+      }
+    });
+  }
+
+  if ($("btn-pos-create")) {
+    $("btn-pos-create").addEventListener("click", async () => {
+      const out = $("out-pos-invoice");
+      const qrImg = $("pos-qr-img");
+      const amount_decimal = ($("pos-inv-amount").value || "").trim();
+      const settle_asset = ($("pos-inv-asset").value || "sUSDT").trim();
+      const invoice_label = ($("pos-inv-label").value || "POS Checkout").trim();
+      const merchant_payout_address = ($("pos-inv-addr").value || "").trim();
+      if (!merchant_payout_address) {
+        out.textContent = "Enter a valid Class C Merchant Payout Address first.";
+        return;
+      }
+      const splits = [];
+      const splitAddr = ($("pos-split-addr").value || "").trim();
+      if (splitAddr) {
+        splits.push({
+          label: ($("pos-split-label").value || "Split").trim(),
+          recipient_address: splitAddr,
+          share_bps: Math.trunc(Number($("pos-split-bps").value) || 0),
+        });
+      }
+      out.textContent = "Generating signed POS link, Class C split breakdown & ISO QR…";
+      const res = await api("POST", "/api/v1/commerce/pos/invoice", {
+        amount_decimal,
+        settle_asset,
+        invoice_label,
+        merchant_payout_address,
+        splits,
+      });
+      out.textContent = pretty(res.data);
+      if (res.ok && res.data && res.data.ok) {
+        lastPosUri = res.data.uri || "";
+        if (
+          qrImg &&
+          typeof res.data.qr_svg_data_uri === "string" &&
+          res.data.qr_svg_data_uri.startsWith("data:image/svg+xml;base64,")
+        ) {
+          qrImg.src = res.data.qr_svg_data_uri;
+          qrImg.style.display = "";
+        }
+      } else if (qrImg) {
+        qrImg.removeAttribute("src");
+        qrImg.style.display = "none";
+      }
+    });
+  }
+
+  if ($("btn-pos-use-in-chk")) {
+    $("btn-pos-use-in-chk").addEventListener("click", () => {
+      if (!lastPosUri) {
+        $("out-pos-invoice").textContent = "Generate a signed POS invoice first.";
+        return;
+      }
+      $("cm-chk-uri").value = lastPosUri;
+      showToast("Copied signed POS link to Checkout Evaluator");
+    });
+  }
+
+  async function refreshOrderHub() {
+    const out = $("out-order-hub");
+    if (!out) return;
+    const res = await api("GET", "/api/v1/commerce/orders");
+    out.textContent = pretty(res.data);
+  }
+
+  if ($("btn-oh-refresh")) {
+    $("btn-oh-refresh").addEventListener("click", refreshOrderHub);
+  }
+
+  if ($("btn-oh-create")) {
+    $("btn-oh-create").addEventListener("click", async () => {
+      const out = $("out-order-hub");
+      const res = await api("POST", "/api/v1/commerce/orders/create", {
+        merchant_label: ($("oh-merchant-label").value || "").trim(),
+        merchant_pubkey: ($("oh-merchant-pk").value || "").trim(),
+        buyer_pubkey: ($("oh-buyer-pk").value || "").trim(),
+        amount_decimal: ($("oh-amount-dec").value || "").trim(),
+        asset_symbol: ($("oh-asset").value || "sUSDT").trim(),
+        enable_oops_undo: Boolean($("oh-enable-undo").checked),
+      });
+      out.textContent = pretty(res.data);
+      if (res.ok && res.data && res.data.order && res.data.order.order_id) {
+        $("oh-selected-id").value = res.data.order.order_id;
+      }
+    });
+  }
+
+  if ($("btn-oh-undo")) {
+    $("btn-oh-undo").addEventListener("click", async () => {
+      const order_id = ($("oh-selected-id").value || "").trim();
+      if (!order_id) {
+        $("out-order-hub").textContent = "Select or enter an Order ID first.";
+        return;
+      }
+      const res = await api("POST", "/api/v1/commerce/orders/undo", { order_id });
+      $("out-order-hub").textContent = pretty(res.data);
+    });
+  }
+
+  if ($("btn-oh-finalize")) {
+    $("btn-oh-finalize").addEventListener("click", async () => {
+      const res = await api("POST", "/api/v1/commerce/orders/status", {
+        action: "finalize_matured",
+      });
+      $("out-order-hub").textContent = pretty(res.data);
+    });
+  }
+
+  if ($("btn-oh-shipped")) {
+    $("btn-oh-shipped").addEventListener("click", async () => {
+      const order_id = ($("oh-selected-id").value || "").trim();
+      if (!order_id) {
+        $("out-order-hub").textContent = "Select or enter an Order ID first.";
+        return;
+      }
+      const res = await api("POST", "/api/v1/commerce/orders/status", {
+        order_id,
+        action: "shipped",
+      });
+      $("out-order-hub").textContent = pretty(res.data);
+    });
+  }
+
+  if ($("btn-oh-confirm")) {
+    $("btn-oh-confirm").addEventListener("click", async () => {
+      const order_id = ($("oh-selected-id").value || "").trim();
+      if (!order_id) {
+        $("out-order-hub").textContent = "Select or enter an Order ID first.";
+        return;
+      }
+      const res = await api("POST", "/api/v1/commerce/orders/status", {
+        order_id,
+        action: "confirm_delivery",
+      });
+      $("out-order-hub").textContent = pretty(res.data);
+    });
+  }
+
+  if ($("btn-oh-claim")) {
+    $("btn-oh-claim").addEventListener("click", async () => {
+      const order_id = ($("oh-selected-id").value || "").trim();
+      if (!order_id) {
+        $("out-order-hub").textContent = "Select or enter an Order ID first.";
+        return;
+      }
+      const note = ($("oh-chat-msg").value || "").trim() || "Item not delivered / damaged";
+      const res = await api("POST", "/api/v1/commerce/orders/status", {
+        order_id,
+        action: "open_claim",
+        reason: note,
+      });
+      $("out-order-hub").textContent = pretty(res.data);
+    });
+  }
+
+  if ($("btn-oh-chat-send")) {
+    $("btn-oh-chat-send").addEventListener("click", async () => {
+      const order_id = ($("oh-selected-id").value || "").trim();
+      const sender_sk_hex = ($("oh-chat-sk").value || "").trim();
+      const recipient_pubkey = ($("oh-chat-rcpt").value || "").trim();
+      const plaintext = ($("oh-chat-msg").value || "").trim();
+      $("oh-chat-sk").value = "";
+      if (!order_id || !sender_sk_hex || !recipient_pubkey || !plaintext) {
+        $("out-order-hub").textContent =
+          "Provide Order ID, 64-hex Sender Secret Key, 66-hex Recipient Pubkey, and message text.";
+        return;
+      }
+      const res = await api("POST", "/api/v1/commerce/orders/chat", {
+        order_id,
+        category: "shipping",
+        sender_sk_hex,
+        recipient_pubkey,
+        plaintext,
+      });
+      $("oh-chat-msg").value = "";
+      $("out-order-hub").textContent = pretty(res.data);
+    });
+  }
+
+  if ($("btn-oh-confirm-funding")) {
+    $("btn-oh-confirm-funding").addEventListener("click", async () => {
+      const order_id = ($("oh-selected-id").value || "").trim();
+      const raw = ($("oh-funding-json") ? $("oh-funding-json").value : "").trim();
+      if (!order_id || !raw) {
+        $("out-order-hub").textContent =
+          "Provide Selected Order ID and verified Funding Confirmation JSON (funding_txid, funding_vout, dual-signed settlement_receipt).";
+        return;
+      }
+      let parsed = null;
+      try {
+        parsed = JSON.parse(raw);
+      } catch (_err) {
+        $("out-order-hub").textContent = "Funding Confirmation payload must be valid JSON.";
+        return;
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        $("out-order-hub").textContent = "Funding Confirmation payload must be a JSON object.";
+        return;
+      }
+      const res = await api("POST", "/api/v1/commerce/orders/confirm-funding", {
+        ...parsed,
+        order_id,
+      });
+      $("out-order-hub").textContent = pretty(res.data);
+    });
+  }
+
+  if ($("btn-oh-receipt")) {
+    $("btn-oh-receipt").addEventListener("click", async () => {
+      const order_id = ($("oh-selected-id").value || "").trim();
+      const trusted_witness_pubkey = ($("oh-witness-pk") ? $("oh-witness-pk").value : "").trim();
+      const trusted_receipt_signer_pubkey = ($("oh-signer-pk") ? $("oh-signer-pk").value : "").trim();
+      const witness_sk_hex = ($("oh-witness-sk") ? $("oh-witness-sk").value : "").trim();
+      const receipt_signer_sk_hex = ($("oh-signer-sk") ? $("oh-signer-sk").value : "").trim();
+      if ($("oh-witness-sk")) $("oh-witness-sk").value = "";
+      if ($("oh-signer-sk")) $("oh-signer-sk").value = "";
+      if (
+        !order_id ||
+        !trusted_witness_pubkey ||
+        !trusted_receipt_signer_pubkey ||
+        !witness_sk_hex ||
+        !receipt_signer_sk_hex
+      ) {
+        $("out-order-hub").textContent =
+          "Provide a Paid Order ID plus caller-pinned Witness & Receipt Signer pubkeys and local signing keys.";
+        return;
+      }
+      const res = await api("POST", "/api/v1/commerce/orders/receipt-proof", {
+        order_id,
+        trusted_witness_pubkey,
+        trusted_receipt_signer_pubkey,
+        witness_sk_hex,
+        receipt_signer_sk_hex,
+      });
+      $("out-order-hub").textContent = pretty(res.data);
+    });
+  }
+
+  if ($("btn-oh-csv")) {
+    $("btn-oh-csv").addEventListener("click", async () => {
+      try {
+        const resp = await window.fetch("/api/v1/commerce/orders/csv", {
+          method: "GET",
+          credentials: "same-origin",
+        });
+        const csvText = await resp.text();
+        if (!resp.ok) {
+          $("out-order-hub").textContent = csvText;
+          return;
+        }
+        $("out-order-hub").textContent = csvText;
+        const blob = new Blob([csvText], { type: "text/csv;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = "mastercoin-orders.csv";
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        setTimeout(() => URL.revokeObjectURL(url), 5000);
+      } catch (err) {
+        $("out-order-hub").textContent = "CSV export failed: " + String(err);
+      }
+    });
+  }
+
   $("btn-refresh-all").addEventListener("click", () => {
     refreshWalletSetup();
     refreshHealth();
