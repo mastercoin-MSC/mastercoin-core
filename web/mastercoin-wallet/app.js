@@ -16,6 +16,14 @@ const STORE_NAME = "vault";
 const MCW_KEY = "mcw_base64";
 const NOTES_KEY = "private_notes_base64";
 
+import {
+  buildSignetSendParamsFromCommerce,
+  inspectCommerceInput,
+  TRUST_SIGNED_LINK,
+  TRUST_UNVERIFIED_DRAFT,
+} from "./commerce.js";
+export { buildSignetSendParamsFromCommerce };
+
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
@@ -999,6 +1007,7 @@ function scrubUnlockedDomAndLock() {
   $("uri-output").textContent = "";
   $("uri-output").classList.add("hidden");
   $("vault-fp").textContent = "—";
+  clearCommercePanel();
   window.dispatchEvent(new Event("mastercoin-wallet-locked"));
 }
 
@@ -1221,9 +1230,252 @@ function wireOfflineAnchorVerifier() {
   });
 }
 
+let lastInspectedCommerce = null;
+
+function clearCommercePanel() {
+  lastInspectedCommerce = null;
+  const input = $("commerce-input");
+  if (input) input.value = "";
+  const result = $("commerce-result");
+  if (result) result.classList.add("hidden");
+  const badges = $("commerce-badges");
+  if (badges) badges.replaceChildren();
+  const breakdown = $("commerce-breakdown");
+  if (breakdown) breakdown.replaceChildren();
+  const summary = $("commerce-summary");
+  if (summary) summary.textContent = "";
+  const handoff = $("commerce-signet-handoff");
+  if (handoff) handoff.classList.add("hidden");
+  const loadBtn = $("btn-commerce-load-signet");
+  if (loadBtn) loadBtn.classList.add("hidden");
+  const note = $("commerce-signet-note");
+  if (note) note.textContent = "";
+}
+
+function appendCommerceBadge(container, text, variant) {
+  const span = document.createElement("span");
+  span.className = `risk-badge ${variant}`;
+  span.textContent = text;
+  container.appendChild(span);
+}
+
+function appendCommerceRow(container, label, value, mono = false) {
+  const row = document.createElement("div");
+  row.className = "commerce-row";
+  const k = document.createElement("span");
+  k.className = "commerce-row-key";
+  k.textContent = label;
+  const v = document.createElement("span");
+  v.className = mono ? "commerce-row-val mono" : "commerce-row-val";
+  v.textContent = value;
+  row.appendChild(k);
+  row.appendChild(v);
+  container.appendChild(row);
+}
+
+function renderCommerceResult(res) {
+  const resultBox = $("commerce-result");
+  const badges = $("commerce-badges");
+  const breakdown = $("commerce-breakdown");
+  const summary = $("commerce-summary");
+  const handoff = $("commerce-signet-handoff");
+  const loadBtn = $("btn-commerce-load-signet");
+  const note = $("commerce-signet-note");
+  if (!resultBox || !badges || !breakdown || !summary) return;
+
+  lastInspectedCommerce = res && res.ok ? res : null;
+  badges.replaceChildren();
+  breakdown.replaceChildren();
+  resultBox.classList.remove("hidden");
+  if (handoff) handoff.classList.add("hidden");
+  if (loadBtn) loadBtn.classList.add("hidden");
+  if (note) note.textContent = "";
+
+  if (!res.ok) {
+    appendCommerceBadge(badges, "Rejected (fail-closed)", "warn");
+    appendCommerceRow(breakdown, "Error", res.error || "Invalid commerce payload");
+    summary.textContent = JSON.stringify(res, null, 2);
+    return;
+  }
+
+  if (res.kind === "selective_receipt") {
+    appendCommerceBadge(badges, "Verified Offline (RFC 9162)", "ok");
+    appendCommerceBadge(badges, "Split Conservation Valid", "ok");
+    if (res.receiptId) appendCommerceRow(breakdown, "Receipt ID", res.receiptId, true);
+    appendCommerceRow(breakdown, "Asset", res.asset);
+    appendCommerceRow(
+      breakdown,
+      "Total amount",
+      `${res.totalFormatted} ${res.asset} (${res.totalAtomic} atomic)`,
+      true
+    );
+    appendCommerceRow(
+      breakdown,
+      "Merkle inclusion",
+      `leaf #${res.merkle.leafIndex} of ${res.merkle.treeSize} (${res.merkle.pathLength} siblings)`,
+      true
+    );
+    appendCommerceRow(breakdown, "Merkle root", res.merkle.merkleRootHex, true);
+    for (const s of res.splits) {
+      appendCommerceRow(
+        breakdown,
+        `Split: ${s.label}`,
+        `${s.amountFormatted} ${res.asset} (${s.amountAtomic} atomic)`,
+        true
+      );
+    }
+  } else if (res.kind === "subscription_mandate") {
+    const badgeVariant = res.trustClass === TRUST_SIGNED_LINK ? "ok" : "draft";
+    appendCommerceBadge(badges, res.trustLabel, badgeVariant);
+    appendCommerceBadge(badges, "Protocol fee: 0 bps", "ok");
+    appendCommerceRow(breakdown, "Network", res.network);
+    appendCommerceRow(breakdown, "Asset", res.asset);
+    if (res.merchantLabel) appendCommerceRow(breakdown, "Merchant", res.merchantLabel);
+    if (res.merchantAddress) appendCommerceRow(breakdown, "Merchant address", res.merchantAddress, true);
+    appendCommerceRow(
+      breakdown,
+      "Per-cycle cap",
+      `${res.perCycleCapFormatted} ${res.asset} (${res.perCycleCapAtomic} atomic)`,
+      true
+    );
+    appendCommerceRow(breakdown, "Max renewals", String(res.maxRenewals), true);
+    appendCommerceRow(
+      breakdown,
+      "Lifetime cap",
+      `${res.lifetimeCapFormatted} ${res.asset} (${res.lifetimeCapAtomic} atomic)`,
+      true
+    );
+    appendCommerceRow(
+      breakdown,
+      "Worst-case total spend",
+      `${res.worstCaseSpendFormatted} ${res.asset} (${res.worstCaseSpendAtomic} atomic · ${res.bindingConstraint})`,
+      true
+    );
+  } else {
+    const badgeVariant = res.trustClass === TRUST_SIGNED_LINK ? "ok" : "draft";
+    appendCommerceBadge(badges, res.trustLabel, badgeVariant);
+    appendCommerceBadge(badges, res.kind === "escrow" ? "Escrow Checkout" : "Direct Pay", "ok");
+    appendCommerceRow(breakdown, "Network", res.network);
+    appendCommerceRow(breakdown, "Asset", res.asset);
+    appendCommerceRow(
+      breakdown,
+      "Amount",
+      `${res.amountFormatted} ${res.asset} (${res.amountAtomic} atomic)`,
+      true
+    );
+    if (res.recipient) appendCommerceRow(breakdown, "Recipient", res.recipient, true);
+    if (res.merchantPubkey) appendCommerceRow(breakdown, "Merchant pubkey", res.merchantPubkey, true);
+    if (res.rails && res.rails.length) appendCommerceRow(breakdown, "Rails", res.rails.join(", "));
+    if (res.expiryUnix) appendCommerceRow(breakdown, "Expires (unix)", res.expiryUnix, true);
+    if (res.memo) appendCommerceRow(breakdown, "Memo", res.memo);
+    if (res.escrow) {
+      appendCommerceRow(breakdown, "Arbiter pubkey", res.escrow.arbiterPubkey, true);
+      appendCommerceRow(breakdown, "Escrow timeout", `${res.escrow.timeoutBlocks} blocks`, true);
+      appendCommerceRow(
+        breakdown,
+        "Arbiter fee",
+        `${res.escrow.arbiterFeeBps} bps (${res.escrow.arbiterFeeFormatted} ${res.asset})`,
+        true
+      );
+      appendCommerceRow(
+        breakdown,
+        "Net to merchant",
+        `${res.escrow.netToMerchantFormatted} ${res.asset} (${res.escrow.netToMerchantAtomic} atomic)`,
+        true
+      );
+    }
+    if (res.trustClass === TRUST_UNVERIFIED_DRAFT) {
+      appendCommerceBadge(badges, "Unsigned — verify out-of-band", "warn");
+    }
+    if (handoff && note && loadBtn) {
+      const signetPlan = buildSignetSendParamsFromCommerce(res);
+      handoff.classList.remove("hidden");
+      if (signetPlan.ok) {
+        loadBtn.classList.remove("hidden");
+        note.textContent =
+          "Experimental Signet/regtest only — loads fields into Send for manual 2-step review & local signing (never auto-signs or auto-broadcasts).";
+      } else {
+        loadBtn.classList.add("hidden");
+        note.textContent = signetPlan.error;
+      }
+    }
+  }
+
+  summary.textContent = JSON.stringify(res, null, 2);
+}
+
+function wireCommercePanel() {
+  const inspectBtn = $("btn-commerce-inspect");
+  const clearBtn = $("btn-commerce-clear");
+  const loadSignetBtn = $("btn-commerce-load-signet");
+  const input = $("commerce-input");
+  const netSelect = $("commerce-network");
+  if (!inspectBtn || !clearBtn || !input) return;
+
+  inspectBtn.addEventListener("click", () => {
+    const activeNetwork = netSelect ? netSelect.value : "signet";
+    const res = inspectCommerceInput(input.value, { activeNetwork });
+    renderCommerceResult(res);
+  });
+  clearBtn.addEventListener("click", () => {
+    clearCommercePanel();
+  });
+  if (loadSignetBtn) {
+    loadSignetBtn.addEventListener("click", () => {
+      const note = $("commerce-signet-note");
+      const signetPlan = buildSignetSendParamsFromCommerce(lastInspectedCommerce);
+      if (!signetPlan.ok) {
+        if (note) note.textContent = signetPlan.error;
+        return;
+      }
+      if (!session) {
+        if (note) note.textContent = "Unlock your wallet first to load Signet Send.";
+        return;
+      }
+      const p = signetPlan.sendParams;
+      if ($("send-kind")) $("send-kind").value = p.kind;
+      if ($("send-to")) $("send-to").value = p.to;
+      if (p.kind === "btc") {
+        if ($("send-amount")) $("send-amount").value = String(p.amount_sats);
+        if ($("send-property")) $("send-property").value = "";
+      } else {
+        if ($("send-property")) $("send-property").value = String(p.property_id);
+        if ($("send-amount")) $("send-amount").value = String(p.amount);
+      }
+      invalidateSignetReview();
+      renderSignetWalletAddresses();
+      showPanel("send");
+      const banner = signetPlan.isDraft
+        ? `UNVERIFIED MERCHANT DRAFT — verify recipient & amount out-of-band before clicking Review.\n${signetPlan.summary}\nAdd your Signet UTXOs and click Review to build the unsigned transaction. This page never auto-signs or auto-broadcasts.`
+        : `Signed Commerce Link loaded for manual review.\n${signetPlan.summary}\nAdd your Signet UTXOs and click Review to build the unsigned transaction. This page never auto-signs or auto-broadcasts.`;
+      if ($("send-review")) $("send-review").textContent = banner;
+      if ($("send-review-box")) $("send-review-box").classList.remove("hidden");
+    });
+  }
+
+  // Safe read-only `#commerce=` URL hash prefill (never auto-signs or auto-broadcasts).
+  if (typeof window !== "undefined" && typeof window.location?.hash === "string") {
+    const hash = window.location.hash;
+    if (hash.startsWith("#commerce=")) {
+      try {
+        const decoded = decodeURIComponent(hash.slice("#commerce=".length));
+        if (decoded.length > 0 && decoded.length <= 4096) {
+          input.value = decoded;
+          if (session) {
+            showPanel("commerce");
+          }
+        }
+      } catch (_) {
+        // Ignore malformed percent-encoding in URL hash.
+      }
+    }
+  }
+}
+
 async function boot() {
   wireChrome();
   wireOfflineAnchorVerifier();
+  wireCommercePanel();
   if ("serviceWorker" in navigator) {
     // PWA auto-update, session-safe: check for a fresh service worker on
     // load, hourly, and whenever the tab becomes visible again — but a

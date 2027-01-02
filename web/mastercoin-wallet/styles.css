@@ -864,6 +864,46 @@ button.settings-row:hover { background: var(--surface-inset); }
   background: var(--ok-soft);
   border-color: color-mix(in srgb, var(--ok) 30%, transparent);
 }
+.risk-badge.draft {
+  color: var(--warn);
+  background: var(--warn-soft);
+  border-color: color-mix(in srgb, var(--warn) 32%, transparent);
+}
+
+.commerce-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+}
+.commerce-breakdown {
+  display: grid;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  background: var(--surface-2);
+}
+.commerce-breakdown:empty { display: none; }
+.commerce-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 1rem;
+  padding: 0.65rem 0.9rem;
+  border-bottom: 1px solid var(--line);
+  font-size: 0.84rem;
+  font-variant-numeric: tabular-nums;
+}
+.commerce-row:last-child { border-bottom: 0; }
+.commerce-row-key {
+  color: var(--muted);
+  font-weight: 550;
+  flex-shrink: 0;
+}
+.commerce-row-val {
+  color: var(--ink);
+  text-align: right;
+  word-break: break-all;
+}
 
 .lookup-sheet { max-width: 660px; }
 .lookup-sheet .lede + .lede { margin-top: 0.65rem; }

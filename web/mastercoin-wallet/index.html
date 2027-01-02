@@ -179,6 +179,11 @@
             <span class="nav-label-full">Check address</span>
             <span class="nav-label-short">Check</span>
           </button>
+          <button type="button" class="task-btn" data-nav="commerce">
+            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M5 7h14v12a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V7z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M9 7V5a3 3 0 0 1 6 0v2M9 12h6M9 15.5h4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+            <span class="nav-label-full">Commerce</span>
+            <span class="nav-label-short">Pay</span>
+          </button>
           <button type="button" class="task-btn" data-nav="more">
             <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 4.5v1.6M12 17.9v1.6M4.5 12h1.6M17.9 12h1.6M6.4 6.4l1.1 1.1M16.5 16.5l1.1 1.1M17.6 6.4l-1.1 1.1M7.5 16.5l-1.1 1.1" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
             Settings
@@ -326,6 +331,35 @@
             </label>
             <pre id="send-estimate" class="estimate-plain">Estimates appear after you open the wallet.</pre>
           </details>
+        </div>
+
+        <div id="panel-commerce" class="check-card hidden" data-panel="commerce">
+          <p class="kicker">Offline verifier — zero network calls</p>
+          <h2>Commerce Pay &amp; Receipts</h2>
+          <p class="lede">Paste a POS, Classifieds, or Subscription URI (<code>mastercoin://pay?</code>, <code>mastercoin://escrow?</code>, <code>mastercoin-draft://pay?</code>) or a selective-disclosure receipt JSON to inspect trust level, exact 8-decimal atomic amounts, and RFC 9162 Merkle proofs offline.</p>
+          <label>Active wallet network guard
+            <select id="commerce-network">
+              <option value="signet" selected>Signet (active wallet)</option>
+              <option value="mainnet">Mainnet</option>
+              <option value="regtest">Regtest</option>
+            </select>
+          </label>
+          <label>Commerce URI, Subscription Mandate, or Receipt JSON
+            <textarea id="commerce-input" rows="5" class="mono" placeholder="mastercoin://pay?... or {&quot;splits&quot;: [...], &quot;merkle&quot;: {...}}" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>
+          </label>
+          <div class="commerce-actions">
+            <button type="button" id="btn-commerce-inspect" class="btn primary">Inspect / Verify</button>
+            <button type="button" id="btn-commerce-clear" class="btn secondary">Clear</button>
+          </div>
+          <div id="commerce-result" class="stack hidden">
+            <div id="commerce-badges" class="roll-badges"></div>
+            <div id="commerce-breakdown" class="commerce-breakdown"></div>
+            <pre id="commerce-summary" class="mono-box"></pre>
+            <div id="commerce-signet-handoff" class="stack hidden">
+              <button type="button" id="btn-commerce-load-signet" class="btn primary hidden">Load into Signet Send (Review &amp; Sign)</button>
+              <p id="commerce-signet-note" class="quiet-note"></p>
+            </div>
+          </div>
         </div>
 
         <div id="panel-more" class="settings-stack hidden" data-panel="more">

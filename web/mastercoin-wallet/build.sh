@@ -10,7 +10,7 @@ cargo build --release --locked --target wasm32-unknown-unknown -p mastercoin-was
 
 rm -rf "$DIST"
 mkdir -p "$DIST"
-cp "$WEB/index.html" "$WEB/lookup.html" "$WEB/404.html" "$WEB/styles.css" "$WEB/app.js" "$WEB/lookup.js" "$WEB/rollover.js" "$WEB/manifest.webmanifest" "$WEB/sw.js" "$WEB/_headers" "$WEB/favicon.svg" "$DIST/"
+cp "$WEB/index.html" "$WEB/lookup.html" "$WEB/404.html" "$WEB/styles.css" "$WEB/app.js" "$WEB/commerce.js" "$WEB/lookup.js" "$WEB/rollover.js" "$WEB/manifest.webmanifest" "$WEB/sw.js" "$WEB/_headers" "$WEB/favicon.svg" "$DIST/"
 cp "$ROOT/rust/target/wasm32-unknown-unknown/release/mastercoin_wasm.wasm" "$DIST/mastercoin_wasm.wasm"
 : > "$DIST/.nojekyll"
 
@@ -85,7 +85,8 @@ not_found = (dist / "404.html").read_text(encoding="utf-8")
 assert "Content-Security-Policy" in not_found, "404.html missing meta CSP"
 assert "./" not in not_found, "404.html must not use relative asset links"
 
-build_fp = hashlib.sha256(wasm_bytes + styles_bytes + app_bytes + rollover_bytes + lookup_bytes + html.encode("utf-8") + lookup_html.encode("utf-8") + not_found.encode("utf-8") + favicon_bytes).hexdigest()[:12]
+commerce_bytes = (dist / "commerce.js").read_bytes()
+build_fp = hashlib.sha256(wasm_bytes + styles_bytes + app_bytes + commerce_bytes + rollover_bytes + lookup_bytes + html.encode("utf-8") + lookup_html.encode("utf-8") + not_found.encode("utf-8") + favicon_bytes).hexdigest()[:12]
 sw_path = dist / "sw.js"
 sw = sw_path.read_text(encoding="utf-8")
 # Match whatever CACHE name the source sw.js declares (v3 today) so a
@@ -104,9 +105,9 @@ PY
 (
   cd "$DIST"
   if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum mastercoin_wasm.wasm app.js lookup.js rollover.js index.html lookup.html 404.html styles.css sw.js manifest.webmanifest favicon.svg > SHA256SUMS.txt
+    sha256sum mastercoin_wasm.wasm app.js commerce.js lookup.js rollover.js index.html lookup.html 404.html styles.css sw.js manifest.webmanifest favicon.svg > SHA256SUMS.txt
   else
-    shasum -a 256 mastercoin_wasm.wasm app.js lookup.js rollover.js index.html lookup.html 404.html styles.css sw.js manifest.webmanifest favicon.svg > SHA256SUMS.txt
+    shasum -a 256 mastercoin_wasm.wasm app.js commerce.js lookup.js rollover.js index.html lookup.html 404.html styles.css sw.js manifest.webmanifest favicon.svg > SHA256SUMS.txt
   fi
 )
 
