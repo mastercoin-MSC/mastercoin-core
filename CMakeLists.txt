@@ -227,6 +227,12 @@ include(AddBoostIfNeeded)
 add_boost_if_needed()
 endif()
 
+if(ENABLE_OMNI AND TARGET Boost::headers)
+  # src/node/interface_ui.h exposes Omni boost::signals2 signals to targets
+  # (such as bitcoin_common) that link core_interface without Boost::headers.
+  target_link_libraries(core_interface INTERFACE Boost::headers)
+endif()
+
 if(ENABLE_WALLET)
   if(VCPKG_TARGET_TRIPLET)
     # Use of the `unofficial::` namespace is a vcpkg package manager convention.

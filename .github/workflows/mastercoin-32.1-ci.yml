@@ -219,7 +219,7 @@ jobs:
 
   build-macos:
     name: macOS CMake build + Omni unit tests + aliases
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 45
     defaults:
       run:
@@ -332,14 +332,14 @@ jobs:
         run: |
           set -euo pipefail
           # Match .github/ci-windows.py: x64-windows-release avoids building unused debug vcpkg ports.
-          # Restrict vcpkg manifest features to 'tests' (boost-multi-index + boost-test only).
+          # Restrict vcpkg manifest features to 'tests;omni' (boost-multi-index + boost-test + Omni Boost headers).
           cmake_args=(
             -B build
             --preset=vs2026
             -DVCPKG_HOST_TRIPLET=x64-windows-release
             -DVCPKG_TARGET_TRIPLET=x64-windows-release
             -DVCPKG_MANIFEST_NO_DEFAULT_FEATURES=ON
-            -DVCPKG_MANIFEST_FEATURES=tests
+            '-DVCPKG_MANIFEST_FEATURES=tests;omni'
             -DENABLE_IPC=OFF
             -DENABLE_OMNI=ON
             -DENABLE_WALLET=OFF
