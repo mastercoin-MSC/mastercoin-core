@@ -151,5 +151,7 @@ assert.match(js, /\/orderbook\//, "Missing /orderbook/ endpoint in app.js");
 assert.match(js, /build-dex-sell/, "Missing build-dex-sell CLI recipe in app.js");
 assert.match(js, /build-dex-accept/, "Missing build-dex-accept CLI recipe in app.js");
 assert.match(js, /build-dex-pay/, "Missing build-dex-pay CLI recipe in app.js");
+assert.match(js, /--expected-seller/, "Missing --expected-seller safety guard in buyer CLI");
+assert.ok(html.includes("PEGGED-CURRENCIES-GUIDE.md"), "Missing PEGGED-CURRENCIES-GUIDE.md link in index.html");
 
 console.log("mastercoin-signet smoke test: PASS");

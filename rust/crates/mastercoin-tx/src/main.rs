@@ -68,7 +68,7 @@ Usage:
   mastercoin-tx build-set-nft-data --property <id> --start <u64> --end <u64> --issuer-data <true|false> --data <str> --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
   mastercoin-tx build-dex-sell --property <id> [--action <new|update|cancel>] [--amount <willets>] [--btc-desired <sats>] [--time-limit <1..255>] [--min-fee <sats>] --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB> [--min-relay-kvb <3000>]
   mastercoin-tx build-dex-accept --property <id> --amount <willets> --seller <address> [--min-fee-sats <sats>] --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB> [--min-relay-kvb <3000>] [--ref-sats <n>]
-  mastercoin-tx build-dex-pay --seller <address> --amount-sats <sats> --utxo <...> [--utxo ...] --change <address> --rate <sat/vB> [--min-relay-kvb <3000>]
+  mastercoin-tx build-dex-pay --seller <address> --amount-sats <sats> [--expected-seller <address>] [--expected-amount-sats <sats>] --utxo <...> [--utxo ...] --change <address> --rate <sat/vB> [--min-relay-kvb <3000>]
   mastercoin-tx build-swap ...
   mastercoin-tx build-activate-feature --feature <id> --activation-block <h> [--min-version <v>] --utxo <...> --change <address> --rate <sat/vB>
   mastercoin-tx build-proposal-create --property <id> --snapshot-height <h> --close-height <h> --options <2..16> --quorum-bps <0..10000> --threshold-bps <5001..10000> --proposal-hash <64hex> [--allow-offchain] [--include-reserves] [--min-proposer-bps <0..10000>] --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
@@ -1067,6 +1067,8 @@ fn cmd_build_dex_accept(args: &[String]) -> Result<(), String> {
 fn build_dex_pay_json(args: &[String]) -> Result<String, String> {
     let mut seller: Option<Address> = None;
     let mut amount_sats: Option<u64> = None;
+    let mut expected_seller: Option<Address> = None;
+    let mut expected_amount_sats: Option<u64> = None;
     let mut buyer_inputs = Vec::new();
     let mut change_addr: Option<Address> = None;
     let mut fee_rate: Option<u64> = None;
@@ -1089,6 +1091,22 @@ fn build_dex_pay_json(args: &[String]) -> Result<String, String> {
                         .ok_or("missing --amount-sats")?
                         .parse()
                         .map_err(|_| "invalid --amount-sats u64")?,
+                );
+            }
+            "--expected-seller" => {
+                i += 1;
+                expected_seller = Some(
+                    Address::parse(args.get(i).ok_or("missing --expected-seller")?)
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+            "--expected-amount-sats" => {
+                i += 1;
+                expected_amount_sats = Some(
+                    args.get(i)
+                        .ok_or("missing --expected-amount-sats")?
+                        .parse()
+                        .map_err(|_| "invalid --expected-amount-sats u64")?,
                 );
             }
             "--utxo" => {
@@ -1124,9 +1142,31 @@ fn build_dex_pay_json(args: &[String]) -> Result<String, String> {
         i += 1;
     }
 
+    let seller_addr = seller.ok_or("--seller is required")?;
+    let pay_sats = amount_sats.ok_or("--amount-sats is required")?;
+    if let Some(exp_seller) = expected_seller {
+        if seller_addr.script_pubkey() != exp_seller.script_pubkey()
+            || seller_addr.network != exp_seller.network
+        {
+            return Err(format!(
+                "seller address {} does not match --expected-seller {}",
+                seller_addr.encode(),
+                exp_seller.encode()
+            ));
+        }
+    }
+    if let Some(exp_sats) = expected_amount_sats {
+        if pay_sats != exp_sats {
+            return Err(format!(
+                "amount {} sat does not match --expected-amount-sats {} sat",
+                pay_sats, exp_sats
+            ));
+        }
+    }
+
     let built = build_dex_pay_tx(&BuildDExPayRequest {
-        seller: seller.ok_or("--seller is required")?,
-        amount_sats: amount_sats.ok_or("--amount-sats is required")?,
+        seller: seller_addr,
+        amount_sats: pay_sats,
         buyer_inputs,
         change_address: change_addr.ok_or("--change is required")?,
         fee_rate_sat_vb: fee_rate.ok_or("--rate is required")?,
@@ -4813,15 +4853,81 @@ mod tests {
 
         // 3. Class A build-dex-pay JSON carries exodus_sats=546 and payment_sats=20000.
         let pay_json = build_dex_pay_json(&[
-            "--seller".into(), seller_addr,
+            "--seller".into(), seller_addr.clone(),
             "--amount-sats".into(), "20000".into(),
-            "--utxo".into(), buyer_utxo,
-            "--change".into(), buyer_addr,
+            "--expected-seller".into(), seller_addr.clone(),
+            "--expected-amount-sats".into(), "20000".into(),
+            "--utxo".into(), buyer_utxo.clone(),
+            "--change".into(), buyer_addr.clone(),
             "--rate".into(), "2".into(),
         ])
         .unwrap();
         assert!(pay_json.contains("\"signed\":true"), "got: {pay_json}");
         assert!(pay_json.contains("\"exodus_sats\":546"), "got: {pay_json}");
         assert!(pay_json.contains("\"payment_sats\":20000"), "got: {pay_json}");
+
+        // 4. B-2 / B-3 CLI attack refusals:
+        let wrong_seller = Address::p2wpkh_from_pubkey(
+            &SecretKey::from_bytes([0x43u8; 32], Network::Testnet).unwrap().compressed_pubkey(),
+            Network::Testnet,
+        )
+        .encode();
+        let err_exp_seller = build_dex_pay_json(&[
+            "--seller".into(), seller_addr.clone(),
+            "--amount-sats".into(), "20000".into(),
+            "--expected-seller".into(), wrong_seller,
+            "--utxo".into(), buyer_utxo.clone(),
+            "--change".into(), buyer_addr.clone(),
+            "--rate".into(), "2".into(),
+        ])
+        .unwrap_err();
+        assert!(err_exp_seller.contains("--expected-seller"), "got: {err_exp_seller}");
+
+        let err_exp_amt = build_dex_pay_json(&[
+            "--seller".into(), seller_addr.clone(),
+            "--amount-sats".into(), "20001".into(),
+            "--expected-amount-sats".into(), "20000".into(),
+            "--utxo".into(), buyer_utxo.clone(),
+            "--change".into(), buyer_addr.clone(),
+            "--rate".into(), "2".into(),
+        ])
+        .unwrap_err();
+        assert!(err_exp_amt.contains("--expected-amount-sats"), "got: {err_exp_amt}");
+
+        // Dust, MAX_MONEY+1, underfunded, and mixed-address inputs fail closed on CLI.
+        for bad_amt in ["0", "293", "2100000000000001", "99900"] {
+            assert!(
+                build_dex_pay_json(&[
+                    "--seller".into(), seller_addr.clone(),
+                    "--amount-sats".into(), bad_amt.into(),
+                    "--utxo".into(), buyer_utxo.clone(),
+                    "--change".into(), buyer_addr.clone(),
+                    "--rate".into(), "2".into(),
+                ])
+                .is_err(),
+                "dex-pay amount {bad_amt} must fail closed"
+            );
+        }
+        assert!(build_dex_pay_json(&[
+            "--seller".into(), seller_addr.clone(),
+            "--amount-sats".into(), "20000".into(),
+            "--utxo".into(), buyer_utxo.clone(),
+            "--utxo".into(), seller_utxo,
+            "--change".into(), buyer_addr,
+            "--rate".into(), "2".into(),
+        ])
+        .is_err());
+
+        // build-dex-accept refuses --change == --seller.
+        assert!(build_dex_accept_json(&[
+            "--property".into(), "1".into(),
+            "--amount".into(), "100000".into(),
+            "--seller".into(), seller_addr.clone(),
+            "--min-fee-sats".into(), "1000".into(),
+            "--utxo".into(), buyer_utxo,
+            "--change".into(), seller_addr,
+            "--rate".into(), "2".into(),
+        ])
+        .is_err());
     }
 }

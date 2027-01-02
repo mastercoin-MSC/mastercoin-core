@@ -1612,11 +1612,27 @@
         `./rust/target/release/mastercoin-tx build-dex-accept \\`,
         `  --property ${pid} --amount ${amtWillets} --seller ${shQuote(seller)} --min-fee-sats ${minFeeSats} \\`,
         `  --utxo "<buyer_txid>:<vout>:<sats>:p2wpkh:@buyer.wif" --change "<tb1q_buyer>" --rate 2`,
-        `# 2. Pay BTC (Class A Exodus-marked settlement; zero OP_RETURN)`,
+        `# 2. Pay BTC (Class A Exodus-marked settlement; zero OP_RETURN; pinned to seller & exact sats)`,
         `./rust/target/release/mastercoin-tx build-dex-pay \\`,
         `  --seller ${shQuote(seller)} --amount-sats ${btcSats} \\`,
+        `  --expected-seller ${shQuote(seller)} --expected-amount-sats ${btcSats} \\`,
         `  --utxo "<buyer_txid>:<vout>:<sats>:p2wpkh:@buyer.wif" --change "<tb1q_buyer>" --rate 2`,
       ].join("\n");
+      const actionRow = (amtWillets !== "0" && btcSats !== "0")
+        ? `
+        <tr>
+          <td colspan="7">
+            <details class="json-box">
+              <summary>Buy #${escapeHtml(pid)} for BTC &mdash; Copy <code>build-dex-accept</code> + <code>build-dex-pay</code> CLI</summary>
+              <div class="mt-sm">${copyBtn(buyerCli, "Copy Buyer CLI")}</div>
+              <pre class="code-block code-block-rounded mt-sm">${escapeHtml(buyerCli)}</pre>
+            </details>
+          </td>
+        </tr>`
+        : `
+        <tr>
+          <td colspan="7"><span class="summary-note">All units currently reserved in pending accepts.</span></td>
+        </tr>`;
       return `
         <tr>
           <td class="mono">#${escapeHtml(pid)} &middot; ${escapeHtml(pname)}</td>
@@ -1626,16 +1642,7 @@
           <td class="mono">${escapeHtml(String(s.unitprice || "0"))}</td>
           <td class="mono">${escapeHtml(String(s.timelimit || 0))} blk / ${escapeHtml(minFeeSats)} sat</td>
           <td><a class="mono-link" href="#/address/${encodeURIComponent(seller)}">${escapeHtml(shortHash(seller, 8, 6))}</a></td>
-        </tr>
-        <tr>
-          <td colspan="7">
-            <details class="json-box">
-              <summary>Buy #${escapeHtml(pid)} for BTC &mdash; Copy <code>build-dex-accept</code> + <code>build-dex-pay</code> CLI</summary>
-              <div class="mt-sm">${copyBtn(buyerCli, "Copy Buyer CLI")}</div>
-              <pre class="code-block code-block-rounded mt-sm">${escapeHtml(buyerCli)}</pre>
-            </details>
-          </td>
-        </tr>
+        </tr>${actionRow}
       `;
     }).join("");
     return `

@@ -1718,8 +1718,8 @@ def evm_reserve_report(chain_id, asset, vault, prop_id=None):
     prop_name = None
     prop_issuer = None
     if prop_id is not None:
-        if not isinstance(prop_id, int) or isinstance(prop_id, bool) or prop_id <= 0:
-            return 400, {"error": "property query parameter must be a positive integer"}
+        if not isinstance(prop_id, int) or isinstance(prop_id, bool) or prop_id <= 0 or prop_id > 0xFFFFFFFF:
+            return 400, {"error": "property query parameter must be an integer in 1..=4294967295"}
         try:
             pi = rpc("mc", "omni_getproperty", [prop_id])
             if isinstance(pi, dict):
@@ -1763,10 +1763,26 @@ def evm_reserve_report(chain_id, asset, vault, prop_id=None):
     }
 
 
+_UINT32_MAX = 0xFFFFFFFF
+_UINT32_RE = re.compile(r"\A[1-9][0-9]{0,9}\Z")
 _DEX_CACHE_LOCK = threading.Lock()
 _DEX_CACHE = {}
 _DEX_CACHE_TTL_S = 15.0
 _DEX_MAX_ITEMS = 200
+
+
+def _parse_uint32_id(raw):
+    """Parse a positive uint32 decimal string without triggering Python 4300-digit int() DoS."""
+    if not isinstance(raw, str) or not _UINT32_RE.fullmatch(raw):
+        return None
+    val = int(raw)
+    if val < 1 or val > _UINT32_MAX:
+        return None
+    return val
+
+
+def _is_valid_uint32_int(val):
+    return isinstance(val, int) and not isinstance(val, bool) and 1 <= val <= _UINT32_MAX
 
 
 def _safe_price_key(raw):
@@ -1786,7 +1802,7 @@ def _disclosures_by_property():
         except Exception:
             continue
         pid = norm.get("property_id")
-        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0 or pid in by_prop:
+        if not _is_valid_uint32_int(pid) or pid in by_prop:
             continue
         disc = build_backing_disclosure(norm)
         by_prop[pid] = {
@@ -1806,7 +1822,7 @@ def _fetch_dex_props_map():
             if not isinstance(p, dict):
                 continue
             pid = p.get("propertyid")
-            if isinstance(pid, int) and not isinstance(pid, bool):
+            if _is_valid_uint32_int(pid):
                 props[pid] = {
                     "propertyid": pid,
                     "name": p.get("name") or ("Property #%d" % pid),
@@ -1828,19 +1844,54 @@ def _enrich_dex_sell(sell, props_map, disc_map):
     return out
 
 
-def dex_orderbook_overview(prop_id=None, address=None):
-    """Return active L1 DEx (Token -> BTC) offers and MetaDEx markets from the local Signet node."""
-    cache_key = ("overview", prop_id, address)
+def _get_global_dex_snapshot():
+    """Fetch & cache (raw_sells, raw_markets, props_map, disc_map) once per TTL window."""
+    cache_key = ("global_snapshot",)
     now_m = time.monotonic()
     with _DEX_CACHE_LOCK:
         cached = _DEX_CACHE.get(cache_key)
         if cached and (now_m - cached[0]) < _DEX_CACHE_TTL_S:
-            return 200, cached[1]
+            return cached[1]
+    raw_sells = rpc("mc", "omni_getactivedexsells", [])
+    raw_markets = rpc("mc", "omni_getactivemarkets", [])
+    props_map = _fetch_dex_props_map()
+    disc_map = _disclosures_by_property()
+    snap = (raw_sells, raw_markets, props_map, disc_map)
+    with _DEX_CACHE_LOCK:
+        if len(_DEX_CACHE) > 64:
+            _DEX_CACHE.clear()
+        _DEX_CACHE[cache_key] = (now_m, snap)
+    return snap
+
+
+def dex_orderbook_overview(prop_id=None, address=None):
+    """Return active L1 DEx (Token -> BTC) offers and MetaDEx markets from the local Signet node."""
+    if prop_id is not None and not _is_valid_uint32_int(prop_id):
+        return 400, {"error": "property query parameter must be an integer in 1..=4294967295"}
 
     try:
-        raw_sells = rpc("mc", "omni_getactivedexsells", [address] if address else [])
-        raw_markets = rpc("mc", "omni_getactivemarkets", [])
-        props_map = _fetch_dex_props_map()
+        if address:
+            raw_sells = rpc("mc", "omni_getactivedexsells", [address])
+            _all_sells, raw_markets, props_map, disc_map = _get_global_dex_snapshot()
+        else:
+            raw_sells, raw_markets, props_map, disc_map = _get_global_dex_snapshot()
+    except RpcError as e:
+        msg = str(e)
+        if address and (getattr(e, "code", None) == -5 or "invalid address" in msg.lower()):
+            return 400, {"error": "invalid address query parameter"}
+        return 200, {
+            "network": "public Bitcoin Signet",
+            "available": False,
+            "freedex_active": True,
+            "metadex_active": True,
+            "error": msg[:180],
+            "property_filter": prop_id,
+            "address_filter": address,
+            "dex_btc_count": 0,
+            "dex_btc_sells": [],
+            "metadex_market_count": 0,
+            "metadex_markets": [],
+        }
     except Exception as e:
         return 200, {
             "network": "public Bitcoin Signet",
@@ -1856,7 +1907,6 @@ def dex_orderbook_overview(prop_id=None, address=None):
             "metadex_markets": [],
         }
 
-    disc_map = _disclosures_by_property()
     sells = []
     if isinstance(raw_sells, list):
         for s in raw_sells:
@@ -1885,7 +1935,7 @@ def dex_orderbook_overview(prop_id=None, address=None):
             markets.append(em)
     markets_capped = markets[:_DEX_MAX_ITEMS]
 
-    body = {
+    return 200, {
         "network": "public Bitcoin Signet",
         "available": True,
         "freedex_active": True,
@@ -1897,36 +1947,40 @@ def dex_orderbook_overview(prop_id=None, address=None):
         "metadex_market_count": len(markets),
         "metadex_markets": markets_capped,
     }
-    with _DEX_CACHE_LOCK:
-        if len(_DEX_CACHE) > 64:
-            _DEX_CACHE.clear()
-        _DEX_CACHE[cache_key] = (now_m, body)
-    return 200, body
 
 
 def pair_orderbook(prop_a, prop_b=None):
     """Return MetaDEx orderbook for prop_a (or two-sided prop_a <-> prop_b) plus L1 DEx BTC sells for prop_a."""
-    if not isinstance(prop_a, int) or isinstance(prop_a, bool) or prop_a <= 0:
-        return 400, {"error": "property ID must be a positive integer"}
+    if not _is_valid_uint32_int(prop_a):
+        return 400, {"error": "property ID must be an integer in 1..=4294967295"}
     if prop_b is not None:
-        if not isinstance(prop_b, int) or isinstance(prop_b, bool) or prop_b <= 0:
-            return 400, {"error": "counterparty property ID must be a positive integer"}
+        if not _is_valid_uint32_int(prop_b):
+            return 400, {"error": "counterparty property ID must be an integer in 1..=4294967295"}
         if prop_a == prop_b:
             return 400, {"error": "property IDs must differ for a trading pair"}
 
+    cache_key = ("pair", prop_a, prop_b)
+    now_m = time.monotonic()
+    with _DEX_CACHE_LOCK:
+        cached = _DEX_CACHE.get(cache_key)
+        if cached and (now_m - cached[0]) < _DEX_CACHE_TTL_S:
+            return cached[1]
+
     try:
-        props_map = _fetch_dex_props_map()
+        raw_sells, _raw_markets, props_map, disc_map = _get_global_dex_snapshot()
         if prop_b is not None:
             raw_asks = rpc("mc", "omni_getorderbook", [prop_a, prop_b])
             raw_bids = rpc("mc", "omni_getorderbook", [prop_b, prop_a])
         else:
             raw_asks = rpc("mc", "omni_getorderbook", [prop_a])
             raw_bids = []
-        raw_sells = rpc("mc", "omni_getactivedexsells", [])
     except RpcError as e:
         msg = str(e)
         low = msg.lower()
-        if getattr(e, "code", None) == -8 or "does not exist" in low or "not found" in low:
+        code_err = getattr(e, "code", None)
+        if "out of range" in low or code_err == -3:
+            return 400, {"error": msg[:180]}
+        if "does not exist" in low or "not found" in low:
             return 404, {"error": msg[:180]}
         return 200, {
             "network": "public Bitcoin Signet",
@@ -1950,7 +2004,6 @@ def pair_orderbook(prop_a, prop_b=None):
             "dex_btc_sells": [],
         }
 
-    disc_map = _disclosures_by_property()
     asks = raw_asks[:_DEX_MAX_ITEMS] if isinstance(raw_asks, list) else []
     bids = raw_bids[:_DEX_MAX_ITEMS] if isinstance(raw_bids, list) else []
     dex_sells = []
@@ -1960,7 +2013,7 @@ def pair_orderbook(prop_a, prop_b=None):
                 dex_sells.append(_enrich_dex_sell(s, props_map, disc_map))
     dex_sells.sort(key=lambda s: _safe_price_key(s.get("unitprice")))
 
-    return 200, {
+    res = (200, {
         "network": "public Bitcoin Signet",
         "available": True,
         "property_a": prop_a,
@@ -1974,7 +2027,12 @@ def pair_orderbook(prop_a, prop_b=None):
         "asks": asks,
         "bids": bids,
         "dex_btc_sells": dex_sells[:_DEX_MAX_ITEMS],
-    }
+    })
+    with _DEX_CACHE_LOCK:
+        if len(_DEX_CACHE) > 64:
+            _DEX_CACHE.clear()
+        _DEX_CACHE[cache_key] = (now_m, res)
+    return res
 
 
 def _try_run_issuer_por_verify(att_obj, report_canon_json, mcpr1_hex=None):
@@ -2803,45 +2861,45 @@ class ApiHandler(BaseHTTPRequestHandler):
             addr = None
             if u is not None:
                 qs = parse_qs(u.query or "")
-                raw_prop = (qs.get("property") or [""])[0].strip()
+                raw_prop = (qs.get("property") or [""])[0]
                 if raw_prop:
-                    if not re.match(r"^[1-9][0-9]*$", raw_prop):
-                        return self._send(400, {"error": "property query parameter must be a positive integer"})
-                    prop_id = int(raw_prop)
-                raw_addr = (qs.get("address") or [""])[0].strip()
+                    prop_id = _parse_uint32_id(raw_prop)
+                    if prop_id is None:
+                        return self._send(400, {"error": "property query parameter must be an integer in 1..=4294967295"})
+                raw_addr = (qs.get("address") or [""])[0]
                 if raw_addr:
-                    if not ADDR_RE.match(raw_addr):
+                    if not ADDR_RE.fullmatch(raw_addr):
                         return self._send(400, {"error": "invalid address query parameter"})
                     addr = raw_addr
             code, res = dex_orderbook_overview(prop_id=prop_id, address=addr)
             return self._send(code, res)
-        m = re.match(r"^/orderbook/([^/]+)(?:/([^/]+))?$", p)
+        m = re.fullmatch(r"/orderbook/([^/]+)(?:/([^/]+))?", p)
         if m:
-            raw_a = m.group(1)
-            raw_b = m.group(2)
-            if not re.match(r"^[1-9][0-9]*$", raw_a):
-                return self._send(400, {"error": "property ID must be a positive integer"})
-            prop_a = int(raw_a)
+            prop_a = _parse_uint32_id(m.group(1))
+            if prop_a is None:
+                return self._send(400, {"error": "property ID must be an integer in 1..=4294967295"})
             prop_b = None
-            if raw_b is not None:
-                if not re.match(r"^[1-9][0-9]*$", raw_b):
-                    return self._send(400, {"error": "counterparty property ID must be a positive integer"})
-                prop_b = int(raw_b)
+            if m.group(2) is not None:
+                prop_b = _parse_uint32_id(m.group(2))
+                if prop_b is None:
+                    return self._send(400, {"error": "counterparty property ID must be an integer in 1..=4294967295"})
             code, res = pair_orderbook(prop_a, prop_b)
             return self._send(code, res)
-        m = re.match(r"^/evm-reserve/(\d+)/([^/]+)/([^/]+)$", p)
+        m = re.fullmatch(r"/evm-reserve/([^/]+)/([^/]+)/([^/]+)", p)
         if m:
-            cid = int(m.group(1))
+            cid = _parse_uint32_id(m.group(1))
+            if cid is None:
+                return self._send(400, {"error": "chain_id must be a valid positive integer"})
             asset = m.group(2)
             vault = m.group(3)
             prop_id = None
             if u is not None:
                 qs = parse_qs(u.query or "")
-                raw_prop = (qs.get("property") or [""])[0].strip()
+                raw_prop = (qs.get("property") or [""])[0]
                 if raw_prop:
-                    if not re.match(r"^[1-9][0-9]*$", raw_prop):
-                        return self._send(400, {"error": "property query parameter must be a positive integer"})
-                    prop_id = int(raw_prop)
+                    prop_id = _parse_uint32_id(raw_prop)
+                    if prop_id is None:
+                        return self._send(400, {"error": "property query parameter must be an integer in 1..=4294967295"})
             code, res = evm_reserve_report(cid, asset, vault, prop_id=prop_id)
             return self._send(code, res)
         if p == "/blocks/tip/height":

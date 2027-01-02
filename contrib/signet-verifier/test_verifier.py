@@ -936,10 +936,14 @@ class TestSignetVerifierAllTypesDecode(unittest.TestCase):
             self.assertEqual(len(ob1["asks"]), 1)
             self.assertEqual(ob1["bids"], [])
 
-        # Identical or invalid IDs return HTTP 400
+        # Identical, out-of-range uint32, or invalid IDs return HTTP 400
         self.assertEqual(self.v.pair_orderbook(8, 8)[0], 400)
         self.assertEqual(self.v.pair_orderbook(0)[0], 400)
         self.assertEqual(self.v.pair_orderbook(8, 0)[0], 400)
+        self.assertEqual(self.v.pair_orderbook(0xFFFFFFFF + 1)[0], 400)
+        self.assertEqual(self.v.pair_orderbook(8, 0xFFFFFFFF + 1)[0], 400)
+        self.assertEqual(self.v.dex_orderbook_overview(prop_id=0xFFFFFFFF + 1)[0], 400)
+        self.assertEqual(self.v.evm_reserve_report(1, "usdc", "0x" + "55" * 20, prop_id=0xFFFFFFFF + 1)[0], 400)
 
         # RPC outage degrades gracefully without HTTP 500
         with self.v._DEX_CACHE_LOCK:
@@ -953,11 +957,24 @@ class TestSignetVerifierAllTypesDecode(unittest.TestCase):
             self.assertEqual(code_ob_down, 200)
             self.assertFalse(ob_down["available"])
 
-        # Missing property returns HTTP 404
+        # Invalid address rejected by node RPC (-5) returns HTTP 400 (never 200 available=False)
+        with self.v._DEX_CACHE_LOCK:
+            self.v._DEX_CACHE.clear()
+        with mock.patch.object(self.v, "rpc", side_effect=self.v.RpcError(-5, "Invalid address")):
+            code_bad_addr, _ = self.v.dex_orderbook_overview(address="aaaaaaaaaaaaaaaaaaaa")
+            self.assertEqual(code_bad_addr, 400)
+
+        # Missing property returns HTTP 404; out-of-range RPC error returns HTTP 400
+        with self.v._DEX_CACHE_LOCK:
+            self.v._DEX_CACHE.clear()
         with mock.patch.object(self.v, "rpc", side_effect=self.v.RpcError(-8, "Property identifier does not exist")):
             self.assertEqual(self.v.pair_orderbook(999)[0], 404)
+        with self.v._DEX_CACHE_LOCK:
+            self.v._DEX_CACHE.clear()
+        with mock.patch.object(self.v, "rpc", side_effect=self.v.RpcError(-8, "Property identifier is out of range")):
+            self.assertEqual(self.v.pair_orderbook(999)[0], 400)
 
-        # HTTP api_get query validation
+        # HTTP api_get validation (including B-1 5000-digit DoS, UINT32_MAX+1, trailing newline)
         class _DummyHandler:
             def __init__(self):
                 self.status = None
@@ -971,14 +988,27 @@ class TestSignetVerifierAllTypesDecode(unittest.TestCase):
         from urllib.parse import urlparse
         h = _DummyHandler()
         h.api_get = self.v.ApiHandler.api_get.__get__(h, self.v.ApiHandler)
-        h.api_get("/dex", urlparse("/dex?property=abc"))
-        self.assertEqual(h.status, 400)
-        h.api_get("/orderbook/0", urlparse("/orderbook/0"))
-        self.assertEqual(h.status, 400)
-        h.api_get("/orderbook/8/bad", urlparse("/orderbook/8/bad"))
-        self.assertEqual(h.status, 400)
-        h.api_get("/dex", urlparse("/dex?address=bad!addr"))
-        self.assertEqual(h.status, 400)
+        huge_num = "9" * 5000
+        for path, raw_url in [
+            ("/dex", "/dex?property=abc"),
+            ("/dex", f"/dex?property={huge_num}"),
+            ("/dex", "/dex?property=4294967296"),
+            ("/dex", "/dex?property=8%0A"),
+            ("/dex", "/dex?address=bad!addr"),
+            ("/dex", "/dex?address=tb1qvalidaddr00000000%0A"),
+            ("/orderbook/0", "/orderbook/0"),
+            (f"/orderbook/{huge_num}", f"/orderbook/{huge_num}"),
+            ("/orderbook/4294967296", "/orderbook/4294967296"),
+            ("/orderbook/8/4294967296", "/orderbook/8/4294967296"),
+            ("/orderbook/8/bad", "/orderbook/8/bad"),
+            ("/orderbook/8\n", "/orderbook/8"),
+            (f"/evm-reserve/{huge_num}/usdc/0x" + "11" * 20, f"/evm-reserve/{huge_num}/usdc/0x" + "11" * 20),
+            ("/evm-reserve/1/usdc/0x" + "11" * 20, f"/evm-reserve/1/usdc/0x{'11' * 20}?property={huge_num}"),
+            ("/evm-reserve/1/usdc/0x" + "11" * 20, f"/evm-reserve/1/usdc/0x{'11' * 20}?property=4294967296"),
+        ]:
+            h.status = None
+            h.api_get(path, urlparse(raw_url))
+            self.assertEqual(h.status, 400, f"expected 400 for {path!r} {raw_url!r}, got {h.status}")
 
 
 class TestFaucetAndFaviconHtml(unittest.TestCase):

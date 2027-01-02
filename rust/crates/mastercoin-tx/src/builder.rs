@@ -553,11 +553,24 @@ pub fn build_class_c_tx_with_min_fee(
                     .to_string(),
             );
         }
+        OmniPayload::DexAccept { .. } => {
+            let Some(ref rcpt) = req.recipient else {
+                return Err(
+                    "recipient reference address is required for reference-bearing Omni transaction types"
+                        .to_string(),
+                );
+            };
+            if rcpt.script_pubkey() == req.change_address.script_pubkey() {
+                return Err(
+                    "change_address must differ from seller on DexAccept (sending change to seller would silently transfer buyer BTC to seller)"
+                        .to_string(),
+                );
+            }
+        }
         OmniPayload::SimpleSend { .. }
         | OmniPayload::SimpleSendReversible { .. }
         | OmniPayload::SendAll { .. }
         | OmniPayload::SendNonFungible { .. }
-        | OmniPayload::DexAccept { .. }
         | OmniPayload::ChangeIssuer { .. }
         | OmniPayload::AddDelegate { .. }
         | OmniPayload::RemoveDelegate { .. } => {
@@ -632,7 +645,8 @@ pub fn build_class_c_tx_with_min_fee(
 pub struct BuildDExPayRequest {
     pub seller: Address,
     pub amount_sats: u64,
-    /// Buyer-owned UTXOs only (Omni derives `strSender` from the largest-value input address).
+    /// Buyer-owned UTXOs from a single buyer address (Omni Class A derives `strSender`
+    /// from the largest sum of input values per address; mixed-address inputs are rejected).
     pub buyer_inputs: Vec<UtxoInput>,
     pub change_address: Address,
     pub fee_rate_sat_vb: u64,
@@ -649,6 +663,9 @@ pub fn build_dex_pay_tx(req: &BuildDExPayRequest) -> Result<BuiltTransaction, St
     }
     if is_exodus_address(&req.seller) {
         return Err("ExodusAddress cannot be the DEx seller".to_string());
+    }
+    if is_exodus_address(&req.change_address) {
+        return Err("ExodusAddress cannot be the DEx payment change address".to_string());
     }
     if is_mainnet_witness_address(&req.seller) {
         return Err(format!(
@@ -676,6 +693,36 @@ pub fn build_dex_pay_tx(req: &BuildDExPayRequest) -> Result<BuiltTransaction, St
             "change_address must differ from seller (sending change to seller would overpay the DEx offer)"
                 .to_string(),
         );
+    }
+
+    // Class A DEx payments determine strSender by the largest sum of input values per address
+    // (`src/omnicore/omnicore.cpp:902-934`). Mixing UTXOs from multiple addresses risks attributing
+    // the payment to a non-accepting address, irreversibly sending BTC to the seller with zero
+    // tokens credited. Require every input in a multi-UTXO payment to be keyed and match input[0].
+    let mut first_buyer_spk: Option<Vec<u8>> = None;
+    for (idx, u) in req.buyer_inputs.iter().enumerate() {
+        let spk_opt = derive_input_script_pubkey(u)?;
+        if req.buyer_inputs.len() > 1 && spk_opt.is_none() {
+            return Err(format!(
+                "multi-UTXO DEx payment requires keyed inputs so single-buyer address ownership can be verified (input {} is unkeyed)",
+                idx
+            ));
+        }
+        if let Some(spk) = spk_opt {
+            if spk == seller_spk {
+                return Err("buyer input address cannot equal DEx seller address".to_string());
+            }
+            match &first_buyer_spk {
+                None => first_buyer_spk = Some(spk),
+                Some(expected) if *expected != spk => {
+                    return Err(format!(
+                        "mixed buyer input addresses in Class A DEx payment (input {} differs from input 0; omnicored picks strSender by largest input sum per address, risking uncredited BTC loss)",
+                        idx
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
     }
 
     let all_inputs: Vec<&UtxoInput> = req.buyer_inputs.iter().collect();
@@ -2570,5 +2617,124 @@ mod tests {
             min_relay_fee_sat_kvb: 3_000,
         })
         .is_err());
+
+        // 5. Committed B-2 / B-3 attack tests:
+        //    (a) Exodus change_address must fail closed
+        let exodus_test_change = Address {
+            network: Network::Testnet,
+            kind: AddressKind::P2pkh(EXODUS_TESTNET_PKH),
+        };
+        let err_ex_chg = build_dex_pay_tx(&BuildDExPayRequest {
+            seller: seller_addr.clone(),
+            amount_sats: 25_000,
+            buyer_inputs: vec![buyer_utxo.clone()],
+            change_address: exodus_test_change,
+            fee_rate_sat_vb: 2,
+            min_relay_fee_sat_kvb: 3_000,
+        })
+        .unwrap_err();
+        assert!(err_ex_chg.contains("ExodusAddress"), "got: {err_ex_chg}");
+
+        //    (b) Mixed buyer input addresses must fail closed (Class A largest-sum strSender hijack)
+        let other_sk = test_key(125, Network::Testnet);
+        let other_utxo = UtxoInput {
+            outpoint: OutPoint::from_display_hex(&hex::encode(&[0xc6u8; 32]), 0).unwrap(),
+            value_sats: 200_000,
+            kind: SpendingKind::P2wpkh,
+            secret_key: Some(other_sk),
+        };
+        let err_mixed = build_dex_pay_tx(&BuildDExPayRequest {
+            seller: seller_addr.clone(),
+            amount_sats: 25_000,
+            buyer_inputs: vec![buyer_utxo.clone(), other_utxo],
+            change_address: buyer_addr.clone(),
+            fee_rate_sat_vb: 2,
+            min_relay_fee_sat_kvb: 3_000,
+        })
+        .unwrap_err();
+        assert!(err_mixed.contains("mixed buyer input addresses"), "got: {err_mixed}");
+
+        //    (c) Multi-UTXO payment with an unkeyed input must fail closed
+        let unkeyed_utxo = UtxoInput {
+            outpoint: OutPoint::from_display_hex(&hex::encode(&[0xc7u8; 32]), 0).unwrap(),
+            value_sats: 50_000,
+            kind: SpendingKind::P2wpkh,
+            secret_key: None,
+        };
+        assert!(build_dex_pay_tx(&BuildDExPayRequest {
+            seller: seller_addr.clone(),
+            amount_sats: 25_000,
+            buyer_inputs: vec![buyer_utxo.clone(), unkeyed_utxo],
+            change_address: buyer_addr.clone(),
+            fee_rate_sat_vb: 2,
+            min_relay_fee_sat_kvb: 3_000,
+        })
+        .is_err());
+
+        //    (d) Multi-UTXO payment with SAME buyer address succeeds cleanly
+        let buyer_utxo_2 = UtxoInput {
+            outpoint: OutPoint::from_display_hex(&hex::encode(&[0xc8u8; 32]), 1).unwrap(),
+            value_sats: 50_000,
+            kind: SpendingKind::P2wpkh,
+            secret_key: Some(buyer_sk.clone()),
+        };
+        let multi_ok = build_dex_pay_tx(&BuildDExPayRequest {
+            seller: seller_addr.clone(),
+            amount_sats: 120_000,
+            buyer_inputs: vec![buyer_utxo.clone(), buyer_utxo_2],
+            change_address: buyer_addr.clone(),
+            fee_rate_sat_vb: 2,
+            min_relay_fee_sat_kvb: 3_000,
+        })
+        .unwrap();
+        assert!(multi_ok.signed);
+        assert_eq!(multi_ok.tx.inputs.len(), 2);
+        assert_eq!(multi_ok.tx.outputs[1].value, 120_000);
+
+        //    (e) Dust (0 and 293 sat < 294 sat P2WPKH dust), MAX_MONEY+1, and underfunded inputs fail closed
+        for bad_amt in [0u64, 293u64, MAX_MONEY_SATS + 1] {
+            assert!(
+                build_dex_pay_tx(&BuildDExPayRequest {
+                    seller: seller_addr.clone(),
+                    amount_sats: bad_amt,
+                    buyer_inputs: vec![buyer_utxo.clone()],
+                    change_address: buyer_addr.clone(),
+                    fee_rate_sat_vb: 2,
+                    min_relay_fee_sat_kvb: 3_000,
+                })
+                .is_err(),
+                "amount {bad_amt} must fail closed"
+            );
+        }
+        let err_under = build_dex_pay_tx(&BuildDExPayRequest {
+            seller: seller_addr.clone(),
+            amount_sats: 99_900,
+            buyer_inputs: vec![buyer_utxo.clone()],
+            change_address: buyer_addr.clone(),
+            fee_rate_sat_vb: 2,
+            min_relay_fee_sat_kvb: 3_000,
+        })
+        .unwrap_err();
+        assert!(err_under.contains("insufficient funds"), "got: {err_under}");
+
+        //    (f) DexAccept refuses change_address == seller
+        let err_acc_chg = build_class_c_tx_with_min_fee(
+            &BuildClassCRequest {
+                payload: OmniPayload::DexAccept {
+                    property_id: 8,
+                    amount: 10_000,
+                },
+                recipient: Some(seller_addr.clone()),
+                sender_inputs: vec![buyer_utxo],
+                fee_inputs: vec![],
+                change_address: seller_addr,
+                fee_rate_sat_vb: 2,
+                min_relay_fee_sat_kvb: 3_000,
+                reference_amount_sats: None,
+            },
+            1_000,
+        )
+        .unwrap_err();
+        assert!(err_acc_chg.contains("must differ from seller"), "got: {err_acc_chg}");
     }
 }
