@@ -18,7 +18,9 @@ use std::collections::{HashMap, HashSet};
 
 use mastercoin_tx::crypto::{validate_compressed_pubkey, verify_ecdsa_der, SecretKey};
 use mastercoin_wire::address::{Address, AddressKind, Network};
+use mastercoin_wire::ductor_anchor::{ductor_profile_digest, DuctorL1Anchor};
 use mastercoin_wire::hash::sha256;
+use mastercoin_wire::hex;
 use mastercoin_wire::tx::OutPoint;
 
 use crate::commerce_link::{
@@ -36,6 +38,10 @@ pub const FREEBAY_LISTING_UPDATE_DOMAIN: &[u8] = b"Mastercoin:FreebayListingUpda
 pub const FREEBAY_BID_DOMAIN: &[u8] = b"Mastercoin:FreebayBid:v1\0";
 pub const FREEBAY_ACCEPT_DOMAIN: &[u8] = b"Mastercoin:FreebayAccept:v1\0";
 pub const FREEBAY_CHECKOUT_MEMO_DOMAIN: &[u8] = b"Mastercoin:FreebayCheckoutMemo:v1\0";
+
+/// `DCAN` v1 16-byte `profile_digest` preimage for Ductor Record Contract v1 (`#931`),
+/// interoperable alongside [`crate::freebay_mirror::FREEBAY_DCAN_PROFILE`].
+pub const RECORD_CONTRACT_DCAN_PROFILE: &str = "mastercoin-record-contract/v1";
 
 pub const FREEBAY_VERSION_V1: u8 = 1;
 
@@ -469,6 +475,74 @@ pub enum FreebayListingKind {
     },
 }
 
+/// Optional 65-byte Bitcoin L1 `DCAN` `PropertyVault` provenance commitment bound directly
+/// inside [`SignedFreebayListing`] (`Ductor PropertyVault × SignedFreebayListing`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FreebayPropertyVaultBinding {
+    pub asset_vault_id: String,
+    pub dcan_anchor_bytes: [u8; 65],
+    pub l1_anchor_txid: Option<[u8; 32]>,
+}
+
+impl FreebayPropertyVaultBinding {
+    /// Construct and validate a [`FreebayPropertyVaultBinding`].
+    pub fn new(
+        asset_vault_id: String,
+        dcan_anchor_bytes: [u8; 65],
+        l1_anchor_txid: Option<[u8; 32]>,
+    ) -> Result<Self, String> {
+        let binding = Self {
+            asset_vault_id,
+            dcan_anchor_bytes,
+            l1_anchor_txid,
+        };
+        binding.validate()?;
+        Ok(binding)
+    }
+
+    /// Decode `self.dcan_anchor_bytes` as a 65-byte [`DuctorL1Anchor`] (`b"DCAN"`, `version == 1`,
+    /// `epoch_seq >= 1`, `1 <= entry_count <= MAX_DUCTOR_WITNESS_WINDOW`, non-zero `merkle_root`)
+    /// and verify `profile_digest` matches `"mastercoin-freebay-provenance/v1"` or
+    /// [`RECORD_CONTRACT_DCAN_PROFILE`] (`"mastercoin-record-contract/v1"`).
+    pub fn decode_anchor(&self) -> Result<DuctorL1Anchor, String> {
+        let anchor = DuctorL1Anchor::decode(&self.dcan_anchor_bytes)
+            .map_err(|e| format!("invalid PropertyVault DuctorL1Anchor: {e}"))?;
+        let freebay_profile = ductor_profile_digest(crate::freebay_mirror::FREEBAY_DCAN_PROFILE);
+        let record_contract_profile = ductor_profile_digest(RECORD_CONTRACT_DCAN_PROFILE);
+        if anchor.profile_digest != freebay_profile
+            && anchor.profile_digest != record_contract_profile
+        {
+            return Err(format!(
+                "PropertyVault DCAN profile_digest mismatch: expected {} or {}, got {}",
+                hex::encode(&freebay_profile),
+                hex::encode(&record_contract_profile),
+                hex::encode(&anchor.profile_digest)
+            ));
+        }
+        Ok(anchor)
+    }
+
+    /// Return the canonical 130-character lowercase hex encoding of `self.dcan_anchor_bytes`.
+    pub fn anchor_hex(&self) -> String {
+        hex::encode(&self.dcan_anchor_bytes)
+    }
+
+    /// Validate `asset_vault_id` (`1..=128` printable non-control ASCII with non-empty trim),
+    /// `dcan_anchor_bytes`, and optional non-zero `l1_anchor_txid`.
+    pub fn validate(&self) -> Result<DuctorL1Anchor, String> {
+        crate::freebay_mirror::validate_asset_vault_id(&self.asset_vault_id)?;
+        let anchor = self.decode_anchor()?;
+        if let Some(txid) = self.l1_anchor_txid {
+            if txid == [0u8; 32] {
+                return Err(
+                    "PropertyVault l1_anchor_txid must be non-zero when present".to_string()
+                );
+            }
+        }
+        Ok(anchor)
+    }
+}
+
 /// Portable, self-authenticating Freebay listing signed by `seller_pubkey`.
 ///
 /// Replicable across any P2P mirror, Tor hidden service, or local wallet directory with zero
@@ -493,6 +567,7 @@ pub struct SignedFreebayListing {
     pub kind: FreebayListingKind,
     pub created_at_unix: u64,
     pub expires_at_unix: u64,
+    pub property_vault: Option<FreebayPropertyVaultBinding>,
     pub signature: Vec<u8>,
 }
 
@@ -766,6 +841,16 @@ impl SignedFreebayListing {
             }
         }
 
+        if let Some(ref pv) = self.property_vault {
+            pv.validate()?;
+            if matches!(self.kind, FreebayListingKind::AtomicDigitalDownload { .. }) {
+                return Err(
+                    "property_vault DCAN commitment is not permitted on AtomicDigitalDownload listings"
+                        .to_string(),
+                );
+            }
+        }
+
         Ok(())
     }
 
@@ -775,7 +860,7 @@ impl SignedFreebayListing {
     /// every integer uses fixed-width big-endian bytes, and every `Option` carries an explicit
     /// `0x00`/`0x01` presence tag.
     pub fn signing_digest(&self) -> [u8; 32] {
-        let mut pre = Vec::with_capacity(512);
+        let mut pre = Vec::with_capacity(640);
         pre.extend_from_slice(FREEBAY_LISTING_DOMAIN);
         pre.push(self.version);
         pre.extend_from_slice(&self.listing_id);
@@ -861,7 +946,45 @@ impl SignedFreebayListing {
 
         pre.extend_from_slice(&self.created_at_unix.to_be_bytes());
         pre.extend_from_slice(&self.expires_at_unix.to_be_bytes());
+        match &self.property_vault {
+            None => pre.push(0x00),
+            Some(pv) => {
+                pre.push(0x01);
+                push_str_u32(&mut pre, &pv.asset_vault_id);
+                pre.extend_from_slice(&pv.dcan_anchor_bytes);
+                match &pv.l1_anchor_txid {
+                    None => pre.push(0x00),
+                    Some(txid) => {
+                        pre.push(0x01);
+                        pre.extend_from_slice(txid);
+                    }
+                }
+            }
+        }
         sha256(&pre)
+    }
+
+    /// Set (or clear) the optional 65-byte Bitcoin L1 `DCAN` [`FreebayPropertyVaultBinding`]
+    /// and atomically re-sign this listing with `seller_sk`.
+    pub fn set_property_vault(
+        &mut self,
+        seller_sk: &SecretKey,
+        binding: Option<FreebayPropertyVaultBinding>,
+    ) -> Result<(), String> {
+        if seller_sk.compressed_pubkey() != self.seller_pubkey {
+            return Err("seller_sk does not match listing.seller_pubkey".to_string());
+        }
+        if let Some(ref pv) = binding {
+            pv.validate()?;
+        }
+        let prev_pv = std::mem::replace(&mut self.property_vault, binding);
+        let prev_sig = self.signature.clone();
+        if let Err(e) = self.sign(seller_sk) {
+            self.property_vault = prev_pv;
+            self.signature = prev_sig;
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Sign this listing with `seller_sk`, validating all fields and self-verifying low-S DER.
@@ -2400,6 +2523,7 @@ pub struct RankedFreebayListing {
     pub wot_eval: TrustEvaluation,
     pub ranking_score: u64,
     pub trust_badge: String,
+    pub has_property_vault: bool,
 }
 
 fn verdict_rank_tier(verdict: TrustVerdict) -> u8 {
@@ -2445,6 +2569,8 @@ fn derive_trust_badge(listing: &SignedFreebayListing, eval: &TrustEvaluation) ->
 pub struct FreebayDirectory {
     listings: HashMap<[u8; 32], SignedFreebayListing>,
     updates: HashMap<[u8; 32], SignedListingStateUpdate>,
+    legal_hold_fenced: HashSet<[u8; 32]>,
+    pub(crate) dcan_ledger: HashMap<[u8; 32], crate::freebay_mirror::ListingDcanState>,
 }
 
 impl FreebayDirectory {
@@ -2462,6 +2588,23 @@ impl FreebayDirectory {
 
     pub fn get_listing(&self, listing_id: &[u8; 32]) -> Option<&SignedFreebayListing> {
         self.listings.get(listing_id)
+    }
+
+    pub fn is_legal_hold_fenced(&self, listing_id: &[u8; 32]) -> bool {
+        self.legal_hold_fenced.contains(listing_id)
+    }
+
+    /// Update the Bitcoin L1 `DCAN` active legal-hold fence status for an ingested `listing_id`.
+    /// When `active_hold` is `true`, [`FreebayDirectory::search`] blocks the listing until a
+    /// higher-sequence release proof sets `active_hold` back to `false`.
+    pub fn set_legal_hold_fence(&mut self, listing_id: [u8; 32], active_hold: bool) {
+        if self.listings.contains_key(&listing_id) {
+            if active_hold {
+                self.legal_hold_fenced.insert(listing_id);
+            } else {
+                self.legal_hold_fenced.remove(&listing_id);
+            }
+        }
     }
 
     pub fn lifecycle_state(&self, listing_id: &[u8; 32]) -> Option<ListingLifecycleState> {
@@ -2507,6 +2650,8 @@ impl FreebayDirectory {
         for id in dead_ids {
             self.listings.remove(&id);
             self.updates.remove(&id);
+            self.legal_hold_fenced.remove(&id);
+            self.dcan_ledger.remove(&id);
         }
     }
 
@@ -2591,6 +2736,8 @@ impl FreebayDirectory {
                 if let Some(vid) = victim {
                     self.listings.remove(&vid);
                     self.updates.remove(&vid);
+                    self.legal_hold_fenced.remove(&vid);
+                    self.dcan_ledger.remove(&vid);
                 } else {
                     return Err(format!(
                         "FreebayDirectory capacity ({MAX_DIRECTORY_LISTINGS}) reached"
@@ -2603,7 +2750,14 @@ impl FreebayDirectory {
             }
         }
 
-        self.listings.insert(listing.listing_id, listing);
+        let lid = listing.listing_id;
+        if listing.property_vault.is_some() {
+            self.dcan_ledger.insert(
+                lid,
+                crate::freebay_mirror::ListingDcanState::for_listing(&listing),
+            );
+        }
+        self.listings.insert(lid, listing);
         Ok(())
     }
 
@@ -2695,6 +2849,9 @@ impl FreebayDirectory {
             if now_unix >= listing.expires_at_unix {
                 continue;
             }
+            if self.legal_hold_fenced.contains(id) {
+                continue;
+            }
             let state = match self.updates.get(id) {
                 Some(u) => u.new_state.clone(),
                 None => ListingLifecycleState::Active {
@@ -2759,6 +2916,7 @@ impl FreebayDirectory {
 
             let ranking_score = compute_composite_ranking_score(&wot_eval);
             let trust_badge = derive_trust_badge(listing, &wot_eval).to_string();
+            let has_property_vault = listing.property_vault.is_some();
 
             results.push(RankedFreebayListing {
                 listing: listing.clone(),
@@ -2766,6 +2924,7 @@ impl FreebayDirectory {
                 wot_eval,
                 ranking_score,
                 trust_badge,
+                has_property_vault,
             });
         }
 
@@ -2866,6 +3025,7 @@ mod tests {
             },
             created_at_unix,
             expires_at_unix: created_at_unix + 86_400 * 14,
+            property_vault: None,
             signature: Vec::new(),
         };
         listing.sign(seller_sk).expect("sign BuyItNow listing");
@@ -3172,6 +3332,7 @@ mod tests {
             },
             created_at_unix: created,
             expires_at_unix: created + 86_400,
+            property_vault: None,
             signature: Vec::new(),
         };
         listing.sign(&seller_sk).unwrap();
@@ -4892,5 +5053,240 @@ mod tests {
         )
         .unwrap();
         assert!(dir.apply_state_update(inflated_qty_update).is_err());
+    }
+
+    #[test]
+    fn property_vault_binding_injective_signing_search_flag_and_adversarial_rejections() {
+        use mastercoin_wire::ductor_anchor::{DUCTOR_BATCH_PROFILE_V1, MAX_DUCTOR_WITNESS_WINDOW};
+
+        let net = Network::Mainnet;
+        let seller_sk = sk(91, net);
+        let other_sk = sk(92, net);
+        let arbiter_sk = sk(93, net);
+        let adaptor_sk = sk(94, net);
+        let now = 1_800_000_500;
+
+        let make_anchor_bytes = |epoch_seq: u64, entry_count: u32, root: [u8; 32], profile: &str| {
+            let anchor = DuctorL1Anchor {
+                epoch_seq,
+                entry_count,
+                merkle_root: root,
+                profile_digest: ductor_profile_digest(profile),
+            };
+            let vec = anchor.encode().expect("encode valid DCAN anchor");
+            let mut arr = [0u8; 65];
+            arr.copy_from_slice(&vec);
+            arr
+        };
+
+        let anchor_freebay = make_anchor_bytes(
+            3,
+            5,
+            sha256(b"freebay-vault-root-1"),
+            crate::freebay_mirror::FREEBAY_DCAN_PROFILE,
+        );
+        let anchor_record_contract = make_anchor_bytes(
+            7,
+            12,
+            sha256(b"record-contract-root-1"),
+            RECORD_CONTRACT_DCAN_PROFILE,
+        );
+
+        let pv_freebay = FreebayPropertyVaultBinding::new(
+            "VAULT-MAINNET-DEED-001".to_string(),
+            anchor_freebay,
+            Some([0x5c; 32]),
+        )
+        .expect("valid Freebay provenance PropertyVault binding");
+        assert_eq!(pv_freebay.anchor_hex().len(), 130);
+        assert_eq!(pv_freebay.decode_anchor().unwrap().epoch_seq, 3);
+
+        let pv_record = FreebayPropertyVaultBinding::new(
+            "VAULT-RECORD-CONTRACT-77".to_string(),
+            anchor_record_contract,
+            None,
+        )
+        .expect("valid RecordContract PropertyVault binding");
+        assert_eq!(pv_record.decode_anchor().unwrap().epoch_seq, 7);
+
+        // 1. Happy path across BuyItNow, MilestoneCustomService, and EnglishAuction + search flag
+        let base_listing = base_buy_it_now_listing(&seller_sk, Some(&arbiter_sk), net, 91);
+        let digest_none = base_listing.signing_digest();
+
+        let mut bin_with_pv = base_listing.clone();
+        bin_with_pv
+            .set_property_vault(&seller_sk, Some(pv_freebay.clone()))
+            .expect("set_property_vault on BuyItNow");
+        bin_with_pv.verify(now).expect("verify BuyItNow with PropertyVault");
+        let digest_with_txid = bin_with_pv.signing_digest();
+        assert_ne!(digest_none, digest_with_txid);
+
+        let mut bin_no_txid = base_listing.clone();
+        bin_no_txid
+            .set_property_vault(
+                &seller_sk,
+                Some(
+                    FreebayPropertyVaultBinding::new(
+                        "VAULT-MAINNET-DEED-001".to_string(),
+                        anchor_freebay,
+                        None,
+                    )
+                    .unwrap(),
+                ),
+            )
+            .unwrap();
+        assert_ne!(digest_with_txid, bin_no_txid.signing_digest());
+        assert_ne!(digest_none, bin_no_txid.signing_digest());
+
+        let mut milestone_pv = base_listing.clone();
+        milestone_pv.listing_id = [0x92; 32];
+        milestone_pv.kind = FreebayListingKind::MilestoneCustomService {
+            total_price_atomic: 90_000_000,
+            tranche_shares_bps: vec![4_000, 6_000],
+            arbiter: sample_arbiter_terms(&arbiter_sk),
+        };
+        milestone_pv
+            .set_property_vault(&seller_sk, Some(pv_record.clone()))
+            .expect("set_property_vault on MilestoneCustomService");
+        milestone_pv.verify(now).unwrap();
+
+        let mut auction_pv = base_listing.clone();
+        auction_pv.listing_id = [0x93; 32];
+        auction_pv.kind = FreebayListingKind::EnglishAuction {
+            starting_bid_atomic: 25_000_000,
+            reserve_atomic: Some(50_000_000),
+            buy_it_now_atomic: None,
+            min_increment_bps: 500,
+            ends_at_unix: auction_pv.created_at_unix + 7_200,
+            anti_snipe_window_secs: 120,
+            anti_snipe_extend_secs: 120,
+            optional_arbiter: Some(sample_arbiter_terms(&arbiter_sk)),
+        };
+        auction_pv
+            .set_property_vault(&seller_sk, Some(pv_freebay.clone()))
+            .expect("set_property_vault on EnglishAuction");
+        auction_pv.verify(now).unwrap();
+
+        let wot = WotGraph::new();
+        let mut dir = FreebayDirectory::new();
+        dir.ingest_listing(base_listing.clone(), &wot, now).unwrap();
+        let mut bin_with_pv_distinct = bin_with_pv.clone();
+        bin_with_pv_distinct.listing_id = [0x94; 32];
+        bin_with_pv_distinct.sign(&seller_sk).unwrap();
+        dir.ingest_listing(bin_with_pv_distinct.clone(), &wot, now)
+            .unwrap();
+        assert_eq!(
+            dir.dcan_ledger[&bin_with_pv_distinct.listing_id].established_vault_id,
+            Some("VAULT-MAINNET-DEED-001".to_string())
+        );
+
+        let hits = dir.search(&FreebaySearchQuery::default(), &wot, now);
+        assert_eq!(hits.len(), 2);
+        let hit_plain = hits
+            .iter()
+            .find(|h| h.listing.listing_id == base_listing.listing_id)
+            .unwrap();
+        let hit_pv = hits
+            .iter()
+            .find(|h| h.listing.listing_id == bin_with_pv_distinct.listing_id)
+            .unwrap();
+        assert!(!hit_plain.has_property_vault);
+        assert!(hit_pv.has_property_vault);
+
+        // 2. Adversarial: tampering with asset_vault_id, dcan_anchor_bytes, or l1_anchor_txid breaks ECDSA signature
+        let mut tampered_vid = bin_with_pv.clone();
+        tampered_vid
+            .property_vault
+            .as_mut()
+            .unwrap()
+            .asset_vault_id = "VAULT-MAINNET-DEED-002".to_string();
+        assert!(tampered_vid.verify_signature_only().is_err());
+
+        let mut tampered_anchor = bin_with_pv.clone();
+        tampered_anchor.property_vault.as_mut().unwrap().dcan_anchor_bytes[20] ^= 0x01;
+        assert!(tampered_anchor.verify_signature_only().is_err());
+
+        let mut tampered_txid = bin_with_pv.clone();
+        tampered_txid.property_vault.as_mut().unwrap().l1_anchor_txid = Some([0x99; 32]);
+        assert!(tampered_txid.verify_signature_only().is_err());
+
+        let mut stripped_pv = bin_with_pv.clone();
+        stripped_pv.property_vault = None;
+        assert!(stripped_pv.verify_signature_only().is_err());
+
+        // Wrong secret key rejected on set_property_vault without mutating listing
+        assert!(bin_with_pv.set_property_vault(&other_sk, None).is_err());
+        assert_eq!(bin_with_pv.property_vault, Some(pv_freebay.clone()));
+        bin_with_pv.verify(now).unwrap();
+
+        // 3. Adversarial: AtomicDigitalDownload MUST reject property_vault (and roll back set_property_vault)
+        let mut digital = base_listing.clone();
+        digital.listing_id = [0x95; 32];
+        digital.kind = FreebayListingKind::AtomicDigitalDownload {
+            price_atomic: 5_000_000,
+            adaptor_point_t: adaptor_sk.compressed_pubkey(),
+            ciphertext_sha256: sha256(b"ct"),
+            plaintext_sha256: sha256(b"pt"),
+        };
+        digital.sign(&seller_sk).unwrap();
+        assert!(digital
+            .set_property_vault(&seller_sk, Some(pv_freebay.clone()))
+            .is_err());
+        assert!(digital.property_vault.is_none());
+        digital.verify(now).expect("failed set_property_vault must preserve valid digital listing");
+
+        let mut forced_digital = digital.clone();
+        forced_digital.property_vault = Some(pv_freebay);
+        assert!(forced_digital.validate_fields().is_err());
+        assert!(forced_digital.sign(&seller_sk).is_err());
+
+        // 4. Adversarial: malformed DCAN magic, version, epoch_seq=0, entry_count out of bounds,
+        //    zero merkle_root, wrong profile_digest, zero l1_anchor_txid, and invalid asset_vault_id
+        let mut bad_magic = anchor_freebay;
+        bad_magic[0] = b'X';
+        assert!(FreebayPropertyVaultBinding::new("VAULT-1".into(), bad_magic, None).is_err());
+
+        let mut bad_ver = anchor_freebay;
+        bad_ver[4] = 2;
+        assert!(FreebayPropertyVaultBinding::new("VAULT-1".into(), bad_ver, None).is_err());
+
+        let mut zero_epoch = anchor_freebay;
+        zero_epoch[5..13].copy_from_slice(&0u64.to_be_bytes());
+        assert!(FreebayPropertyVaultBinding::new("VAULT-1".into(), zero_epoch, None).is_err());
+
+        let mut over_count = anchor_freebay;
+        over_count[13..17]
+            .copy_from_slice(&((MAX_DUCTOR_WITNESS_WINDOW as u32) + 1).to_be_bytes());
+        assert!(FreebayPropertyVaultBinding::new("VAULT-1".into(), over_count, None).is_err());
+
+        let mut zero_root = anchor_freebay;
+        zero_root[17..49].copy_from_slice(&[0u8; 32]);
+        assert!(FreebayPropertyVaultBinding::new("VAULT-1".into(), zero_root, None).is_err());
+
+        let wrong_profile = make_anchor_bytes(
+            1,
+            1,
+            sha256(b"wrong-profile-root"),
+            DUCTOR_BATCH_PROFILE_V1,
+        );
+        assert!(FreebayPropertyVaultBinding::new("VAULT-1".into(), wrong_profile, None).is_err());
+
+        assert!(FreebayPropertyVaultBinding::new(
+            "VAULT-1".into(),
+            anchor_freebay,
+            Some([0u8; 32])
+        )
+        .is_err());
+
+        assert!(FreebayPropertyVaultBinding::new("   ".into(), anchor_freebay, None).is_err());
+        assert!(
+            FreebayPropertyVaultBinding::new("VAULT\nINJECT".into(), anchor_freebay, None).is_err()
+        );
+        assert!(FreebayPropertyVaultBinding::new(
+            "V".repeat(crate::freebay_mirror::MAX_ASSET_VAULT_ID_LEN + 1),
+            anchor_freebay,
+            None
+        )
+        .is_err());
     }
 }

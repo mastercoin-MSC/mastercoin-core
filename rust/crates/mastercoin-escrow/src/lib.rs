@@ -21,6 +21,7 @@ pub mod dispute;
 pub mod dlc;
 pub mod flow;
 pub mod freebay;
+pub mod freebay_mirror;
 pub mod fulfillment_routing;
 pub mod funding_policy;
 pub mod multisig;
@@ -80,12 +81,12 @@ pub use flow::{
 };
 pub use freebay::{
     AuctionBook, AuctionResolution, BidOrOfferKind, BidSubmitOutcome, FreebayCategory,
-    FreebayDirectory, FreebayListingKind, FreebaySearchQuery, ItemCondition, ListingLifecycleState,
-    RankedFreebayListing, SignedBidOrOffer, SignedFreebayListing, SignedListingStateUpdate,
-    SignedOfferAcceptance, StateUpdateOutcome, BADGE_ATOMIC_DIGITAL_ZERO_FEE,
-    BADGE_ESCROW_RECOMMENDED, BADGE_TRUSTED_DIRECT_ZERO_FEE, FREEBAY_ACCEPT_DOMAIN,
-    FREEBAY_BID_DOMAIN, FREEBAY_CHECKOUT_MEMO_DOMAIN, FREEBAY_LISTING_DOMAIN,
-    FREEBAY_LISTING_UPDATE_DOMAIN, FREEBAY_VERSION_V1, MAX_ACCEPTED_RAILS,
+    FreebayDirectory, FreebayListingKind, FreebayPropertyVaultBinding, FreebaySearchQuery,
+    ItemCondition, ListingLifecycleState, RankedFreebayListing, SignedBidOrOffer,
+    SignedFreebayListing, SignedListingStateUpdate, SignedOfferAcceptance, StateUpdateOutcome,
+    BADGE_ATOMIC_DIGITAL_ZERO_FEE, BADGE_ESCROW_RECOMMENDED, BADGE_TRUSTED_DIRECT_ZERO_FEE,
+    FREEBAY_ACCEPT_DOMAIN, FREEBAY_BID_DOMAIN, FREEBAY_CHECKOUT_MEMO_DOMAIN,
+    FREEBAY_LISTING_DOMAIN, FREEBAY_LISTING_UPDATE_DOMAIN, FREEBAY_VERSION_V1, MAX_ACCEPTED_RAILS,
     MAX_ANTI_SNIPE_EXTEND_SECS, MAX_ANTI_SNIPE_WINDOW_SECS, MAX_ARBITER_FEE_BPS,
     MAX_AUCTION_EXTENSIONS, MAX_AUCTION_INCREMENT_BPS, MAX_BIDS_PER_AUCTION, MAX_BID_TTL_SECS,
     MAX_CLOCK_SKEW_SECS, MAX_DIRECTORY_LISTINGS, MAX_LISTING_MEDIA_HASHES,
@@ -94,6 +95,19 @@ pub use freebay::{
     MAX_SHIPS_FROM_REGION_CHARS, MAX_TRUSTED_LISTINGS_PER_SELLER,
     MAX_UNVERIFIED_LISTINGS_PER_SELLER, MIN_AUCTION_INCREMENT_BPS,
     MIN_AUCTION_SETTLEMENT_GRACE_SECS,
+};
+pub use freebay_mirror::{
+    decode_freebay_dcan_anchor, ensure_provenance_clear_for_checkout,
+    ensure_provenance_clear_for_checkout_with_wot, parse_address_for_network,
+    sync_mirror_into_directory, verify_freebay_dcan_provenance_proof, FreebayDcanProvenanceClaim,
+    FreebayDcanProvenanceLog, FreebayDcanProvenanceProof, FreebayFeedArtifact, FreebayFeedPage,
+    FreebayMirrorClient, FreebayMirrorServer, FreebayProvenanceEventKind, FreebaySyncReport,
+    DEFAULT_FREEBAY_FEED_LIMIT, FREEBAY_DCAN_CHAIN_DOMAIN, FREEBAY_DCAN_CLAIM_DOMAIN,
+    FREEBAY_DCAN_PROFILE, GENESIS_FREEBAY_DCAN_CHAIN_HASH, MAX_ASSET_VAULT_ID_LEN,
+    MAX_DCAN_MERKLE_SIBLINGS, MAX_FREEBAY_ARTIFACT_JSON_BYTES, MAX_FREEBAY_CONCURRENT_CONNS,
+    MAX_FREEBAY_DCAN_LOG_CLAIMS, MAX_FREEBAY_FEED_FILE_BYTES, MAX_FREEBAY_FEED_ITEMS,
+    MAX_FREEBAY_FEED_LIMIT, MAX_FREEBAY_HTTP_HEADER_BYTES, MAX_FREEBAY_ITEMS_PER_SIGNER,
+    MAX_FREEBAY_REQUEST_BODY_BYTES, MAX_FREEBAY_RESPONSE_BYTES, MAX_PROVENANCE_SUMMARY_CHARS,
 };
 pub use fulfillment_routing::{
     compute_return_weight_tolerance_grams, CarrierEventKind, CarrierEventOutcome,
