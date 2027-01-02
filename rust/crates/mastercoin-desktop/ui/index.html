@@ -343,9 +343,17 @@
                 <span><strong>Gasless Auto-Sponsor</strong> (no native BTC/ETH gas token required)</span>
               </label>
             </div>
-            <div class="row" style="margin-top:10px;">
-              <button class="btn" id="btn-ex-quote" type="button">Calculate Best Private Route</button>
+            <div class="row" style="margin-top:8px;">
+              <label class="field grow">
+                <span>Live Maker Endpoints (optional, comma-separated; Tor <code>.onion</code> or literal <code>127.0.0.1</code>)</span>
+                <input id="ex-maker-endpoints" type="text" autocomplete="off" spellcheck="false" placeholder="127.0.0.1:18800 or &lt;56-char&gt;.onion:18800" />
+              </label>
             </div>
+            <div class="row" style="margin-top:10px; gap:8px; flex-wrap:wrap;">
+              <button class="btn" id="btn-ex-quote" type="button">Calculate Best Private Route</button>
+              <button class="btn ghost" id="btn-ex-inspect-maker" type="button">Inspect First Live Maker</button>
+            </div>
+            <div class="muted" id="ex-live-maker-status" style="margin-top:8px;"></div>
           </article>
 
           <article class="card">
@@ -379,6 +387,83 @@
               <div class="card-kicker">Execution Steps</div>
               <ol id="ex-steps-list" style="margin:6px 0 0 18px; padding:0;"></ol>
             </div>
+          </article>
+        </div>
+
+        <div class="studio-grid" style="margin-top:16px;">
+          <article class="card" id="swap-preflight-card">
+            <div class="row" style="justify-content:space-between; align-items:center; margin-bottom:8px;">
+              <h3 style="margin:0;">Pre-Flight Cryptographic Safety Receipt</h3>
+              <span class="badge" id="swap-preflight-verdict">Not Verified</span>
+            </div>
+            <p class="muted" style="margin:0 0 10px;">Verify keys, rogue-key collapse resistance, network parity, fee/dust bounds, Poisson CSV timeout ordering, and the mainnet audit gate <strong>before signing or funding</strong>.</p>
+            <div class="row">
+              <label class="field grow">
+                <span>BTC Network</span>
+                <select id="pf-btc-net">
+                  <option value="signet">signet</option>
+                  <option value="testnet">testnet</option>
+                  <option value="regtest">regtest</option>
+                  <option value="mainnet">mainnet (audit-gated)</option>
+                </select>
+              </label>
+              <label class="field grow">
+                <span>Monero Network</span>
+                <select id="pf-xmr-net">
+                  <option value="stagenet">stagenet</option>
+                  <option value="testnet">testnet</option>
+                  <option value="mainnet">mainnet (audit-gated)</option>
+                </select>
+              </label>
+            </div>
+            <div class="row">
+              <label class="field grow">
+                <span>BTC Amount (sats)</span>
+                <input id="pf-btc-sats" type="text" autocomplete="off" value="100000" />
+              </label>
+              <label class="field grow">
+                <span>BTC Fee (sats)</span>
+                <input id="pf-btc-fee" type="text" autocomplete="off" value="500" />
+              </label>
+              <label class="field">
+                <span>CSV Refund Blocks</span>
+                <input id="pf-csv-blocks" type="number" min="1" max="65535" value="144" />
+              </label>
+            </div>
+            <label class="field">
+              <span>Maker Internal x-only Pubkey (64 hex)</span>
+              <input id="pf-maker-internal" type="text" autocomplete="off" spellcheck="false" placeholder="64 lowercase/uppercase hex chars" />
+            </label>
+            <label class="field">
+              <span>Maker Refund x-only Pubkey (64 hex)</span>
+              <input id="pf-maker-refund" type="text" autocomplete="off" spellcheck="false" placeholder="64 lowercase/uppercase hex chars" />
+            </label>
+            <label class="field">
+              <span>Adaptor Point T (64-hex x-only or 66-hex compressed)</span>
+              <input id="pf-adaptor-t" type="text" autocomplete="off" spellcheck="false" placeholder="64 or 66 hex chars (public point only)" />
+            </label>
+            <div class="row" style="margin-top:10px; gap:8px; flex-wrap:wrap;">
+              <button class="btn" id="btn-swap-preflight" type="button">Verify Pre-Flight Safety Receipt</button>
+              <button class="btn ghost" id="btn-swap-preflight-download" type="button" disabled>Download Receipt JSON</button>
+            </div>
+            <p class="muted" id="swap-preflight-exit" style="margin:10px 0 6px;"></p>
+            <ul id="swap-preflight-checks" style="margin:4px 0 8px 18px; padding:0;"></ul>
+            <ul id="swap-preflight-risks" class="muted" style="margin:4px 0 0 18px; padding:0;"></ul>
+          </article>
+
+          <article class="card" id="swap-recovery-card">
+            <div class="row" style="justify-content:space-between; align-items:center; margin-bottom:8px;">
+              <h3 style="margin:0;">Live Swaps &amp; Crash-Recovery Watchtower</h3>
+              <button class="btn ghost" id="btn-swap-recovery-refresh" type="button">Refresh Swaps &amp; Recovery Health</button>
+            </div>
+            <div class="row" style="gap:6px; flex-wrap:wrap; margin-bottom:10px;">
+              <span class="badge" id="swap-health-journal">Journal: unknown</span>
+              <span class="badge" id="swap-health-tor">Tor SOCKS5: unknown</span>
+              <span class="badge" id="swap-health-inflight">In-Flight: 0</span>
+            </div>
+            <div class="compliance-box warn" id="swap-health-warnings" style="display:none; margin-bottom:10px;"></div>
+            <div class="card-kicker" style="margin-bottom:6px;">Secret-Redacted Swap Journal</div>
+            <div id="swap-active-list" class="muted">Click "Refresh Swaps &amp; Recovery Health" to inspect persisted swaps.</div>
           </article>
         </div>
       </section>
