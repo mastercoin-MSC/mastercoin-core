@@ -21,6 +21,7 @@
     { group: "Updates & Community", title: "Issue #001: Mastercoin enters 2027", sub: "Revival recap, shipped stack & roadmap", href: "/updates/001-entering-2027.html", keys: "001 entering 2027 video revival" },
     { group: "Updates & Community", title: "Docs & Specifications Hub", sub: "All 19 rendered protocol specs & guides", href: "/docs/", keys: "docs documentation specs guides reference" },
     { group: "Updates & Community", title: "Hall of Contributors", sub: "People behind Mastercoin, Omni & Core", href: "/contributors.html", keys: "contributors hall people david bernardo alexis" },
+    { group: "Updates & Community", title: "Award 2027-001 — Alexis (Mastercoin Record)", sub: "1 MSC award, GPG-signed & anchored in BTC #982,651", href: "/contributors/awards/2027-001-alexis/", keys: "alexis award 2027-001 record hypothesis-next ots 982651 proof" },
     { group: "Updates & Community", title: "Contribute", sub: "Four ways to test, build, review & sponsor", href: "/contribute.html", keys: "contribute pr issue attack cards sponsor" },
     { group: "Updates & Community", title: "Integrate in 5 Minutes", sub: "Exchange checkpoints, RPCs & Rust indexer", href: "/integrate.html", keys: "integrate exchange rpc indexer api checkpoint" },
 

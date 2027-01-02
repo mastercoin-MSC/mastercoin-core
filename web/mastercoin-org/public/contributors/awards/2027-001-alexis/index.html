@@ -8,22 +8,22 @@
 <meta name="color-scheme" content="light dark">
 <meta name="theme-color" content="#005b99">
 <meta name="referrer" content="no-referrer">
-<meta name="description" content="Recorded award 2027-001 for Alexis (hypothesis-next).">
-<title>Award 2027-001 — Alexis — Mastercoin</title>
+<meta name="description" content="Mastercoin Record 2027-001: 1 MSC recorded award for Alexis (hypothesis-next), GPG-signed and anchored in Bitcoin block 982,651.">
+<title>Award 2027-001 — Alexis — Mastercoin Record</title>
 <link rel="stylesheet" href="/contributors.css">
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <link rel="canonical" href="https://mastercoin.org/contributors/awards/2027-001-alexis/" />
   <meta property="og:type" content="website" />
   <meta property="og:site_name" content="Mastercoin" />
-  <meta property="og:title" content="Award 2027-001 — Alexis — Mastercoin" />
-  <meta property="og:description" content="Recorded award 2027-001 for Alexis (hypothesis-next) with GPG signature and OpenTimestamps proof." />
+  <meta property="og:title" content="Award 2027-001 — Alexis — Mastercoin Record" />
+  <meta property="og:description" content="Recorded contributor award 2027-001 for Alexis (hypothesis-next): 1 MSC personal gift, GPG-signed and anchored in Bitcoin block 982,651." />
   <meta property="og:url" content="https://mastercoin.org/contributors/awards/2027-001-alexis/" />
   <meta property="og:image" content="https://mastercoin.org/og/contributors.png" />
   <meta property="og:image:width" content="1200" />
   <meta property="og:image:height" content="630" />
   <meta name="twitter:card" content="summary_large_image" />
-  <meta name="twitter:title" content="Award 2027-001 — Alexis — Mastercoin" />
-  <meta name="twitter:description" content="Recorded award 2027-001 for Alexis (hypothesis-next) with GPG signature and OpenTimestamps proof." />
+  <meta name="twitter:title" content="Award 2027-001 — Alexis — Mastercoin Record" />
+  <meta name="twitter:description" content="Recorded contributor award 2027-001 for Alexis (hypothesis-next), GPG-signed and anchored in Bitcoin block 982,651." />
   <meta name="twitter:image" content="https://mastercoin.org/og/contributors.png" />
 </head>
 <body>
@@ -33,6 +33,7 @@
   <nav aria-label="Primary navigation">
    <ul>
     <li><a href="/">Overview</a></li>
+    <li><a href="/docs/">Docs</a></li>
     <li><a href="/updates/">Updates</a></li>
     <li><a href="/contributors.html#recorded-awards">Hall of Contributors</a></li>
    </ul>
@@ -44,24 +45,168 @@
   </div>
  </div>
 </header>
+
 <main class="sheet" id="main">
-<section id="recorded-awards">
- <div class="margin"><p class="dated">1 January 2027</p></div>
- <div class="content prose placard">
-<h2>Award 2027-001 — Alexis (hypothesis-next)</h2>
-<p>1 MSC as a personal gift, not compensation. State: promised; the award completes when 1 MSC is sent to Alexis.</p>
-<ul>
-<li><a href="alexis-award-record.json">alexis-award-record.json</a></li>
-<li><a href="alexis-award-record.json.asc">alexis-award-record.json.asc</a> — GPG signature, key fingerprint <code>1507464E056535359A5AB43F3A9BF5AC2D3312B6</code></li>
-<li><a href="alexis-award-record.json.ots">alexis-award-record.json.ots</a> — OpenTimestamps proof; timestamped, Bitcoin confirmation pending</li>
-</ul>
-<p>JSON SHA-256: <code>7b715cca14127aabc232ac35fdf6ca57dd020a9d708a816c2af094677e47d4a9</code></p>
-<p>How to verify: run <code>sha256sum alexis-award-record.json</code>, <code>gpg --verify alexis-award-record.json.asc alexis-award-record.json</code> and <code>ots verify alexis-award-record.json.ots</code> in the folder containing the downloaded files.</p>
-<p><a href="/contributors.html#recorded-awards">← Back to Recorded awards in the Hall of Contributors</a></p>
+<section id="recorded-awards" aria-labelledby="award-h">
+ <div class="margin">
+  <p class="dated">1 January 2027</p>
+  <p class="record-side-note">Award 2027-001<br>Genesis record</p>
+ </div>
+ <div class="content">
+  <article class="record-cert">
+   <div class="record-badges">
+    <span class="record-badge record-badge-schema">mastercoin.records/award/v1</span>
+    <span class="record-badge record-badge-state">State: Promised</span>
+    <span class="record-badge record-badge-btc">Anchored · Bitcoin #982,651</span>
+   </div>
+   <h1 id="award-h" class="record-title">Award 2027-001 — Alexis <span class="handle"><a href="https://github.com/hypothesis-next">@hypothesis-next</a></span></h1>
+   <p class="record-sub">1 MSC · Personal gift. A token of contribution, not compensation.</p>
+
+   <dl class="record-meta-grid">
+    <div class="record-meta-cell">
+     <dt>Recipient</dt>
+     <dd><strong>Alexis</strong> · <a href="https://github.com/hypothesis-next">github.com/hypothesis-next</a></dd>
+    </div>
+    <div class="record-meta-cell">
+     <dt>Issuer</dt>
+     <dd><strong>Antony Vo</strong> · <code>antonyvo@mastercoin.org</code><br><span class="record-dim">Maintainer, Mastercoin (in stewardship)</span></dd>
+    </div>
+    <div class="record-meta-cell">
+     <dt>Award</dt>
+     <dd><strong>1 MSC</strong><br><span class="record-dim">Personal gift, not compensation</span></dd>
+    </div>
+    <div class="record-meta-cell">
+     <dt>Issued &amp; Chain</dt>
+     <dd><strong>2027-01-01</strong><br><span class="record-dim"><code>prev: null</code> (genesis record)</span></dd>
+    </div>
+   </dl>
+
+   <div class="record-section">
+    <h2>The Deed</h2>
+    <p>In adversarial review of the shielded settlement stack (PR #703, SR-2 / SingleUseStore), found seven bypasses before the code could merge — including cases permitting Schnorr nonce reuse leading to issuer and oracle key recovery, WOTS+ leaf reuse across runs, and a symlink/hardlink double-claim — plus an eighth case (cross-registry leaf re-signing) found while delivering the test suite. The findings became the acceptance bar the rebuild had to clear.</p>
+    <div class="record-evidence">
+     <a class="record-chip" href="https://github.com/mastercoin-MSC/mastercoin-core/pull/703#issuecomment-7887314871" target="_blank" rel="noopener">Review comment on PR #703 ↗</a>
+     <a class="record-chip" href="https://github.com/mastercoin-MSC/mastercoin-core/pull/714" target="_blank" rel="noopener">PR #714 ↗</a>
+     <a class="record-chip" href="https://github.com/mastercoin-MSC/mastercoin-core/issues/299" target="_blank" rel="noopener">Issue #299 ↗</a>
+    </div>
+   </div>
+
+   <div class="record-section">
+    <h2>Delivery Contract &amp; Record Chain</h2>
+    <div class="record-chain">
+     <div class="record-chain-step record-chain-done">
+      <span class="record-chain-tag">01 · Promised (Current)</span>
+      <strong>Signed &amp; anchored in Bitcoin block #982,651</strong>
+      <span>Canonical JSON committed by EdDSA PGP signature and OpenTimestamps Merkle proof.</span>
+     </div>
+     <div class="record-chain-step">
+      <span class="record-chain-tag">02 · Delivery (Pending)</span>
+      <strong>1 MSC transfer &amp; chained completion record</strong>
+      <span>When Alexis provides a Mastercoin address on Issue #299, 1 MSC is sent and a chained record (<code>prev</code> → this SHA-256) binds it to the delivery transaction.</span>
+     </div>
+    </div>
+    <p class="record-terms"><strong>Terms:</strong> A recorded award, made at the issuer's personal discretion under the standing practice announced in <a href="/updates/002-phases-0-2-complete.html">Updates Issue 002</a>. Not a bounty: no award is automatic, and this record creates no entitlement to any future award. Eligibility excludes insiders and peers of the project.</p>
+    <p class="record-terms"><strong>Scope note:</strong> Mainnet Mastercoin L1 recording is not live yet and <code>mastercoind</code> does not speak records yet — today this award exists as a signed canonical JSON record with a confirmed Bitcoin mainnet OpenTimestamps anchor (block <code>982,651</code>).</p>
+   </div>
+
+   <div class="record-section verify-panel" id="verify-panel"
+        data-record="alexis-award-record.json"
+        data-ots="alexis-award-record.json.ots"
+        data-expected-sha="7b715cca14127aabc232ac35fdf6ca57dd020a9d708a816c2af094677e47d4a9"
+        data-expected-height="982651"
+        data-expected-merkle="95e24ef4ff2889bff016d2159ea58c6437e92ca96a910a16f3791ce3395efecb">
+    <div class="verify-head">
+     <div>
+      <h2>Cryptographic Verification</h2>
+      <p class="record-dim">Recomputed 100% locally in your browser using Web Crypto — zero external API calls.</p>
+     </div>
+     <button type="button" class="record-btn js-only" id="btn-verify-record">Re-verify locally</button>
+    </div>
+
+    <div class="verify-row">
+     <div class="verify-row-top">
+      <strong>1. Canonical JSON SHA-256</strong>
+      <span class="verify-pill verify-pill-pending" id="verify-sha-status">Static record</span>
+     </div>
+     <code class="verify-code" id="verify-sha-val">7b715cca14127aabc232ac35fdf6ca57dd020a9d708a816c2af094677e47d4a9</code>
+    </div>
+
+    <div class="verify-row">
+     <div class="verify-row-top">
+      <strong>2. OpenTimestamps Bitcoin Merkle Proof</strong>
+      <span class="verify-pill verify-pill-pending" id="verify-ots-status">BTC #982,651</span>
+     </div>
+     <p class="verify-detail" id="verify-ots-detail">Detached OTS proof (2,587 bytes) upgraded with Bitcoin block header attestation for mainnet block #982,651.</p>
+     <code class="verify-code" id="verify-merkle-root">95e24ef4ff2889bff016d2159ea58c6437e92ca96a910a16f3791ce3395efecb</code>
+     <div class="verify-links">
+      <a href="https://mempool.space/block/00000000000000000001e6732470f02850842a3d021692369041550b0efe7f7c" target="_blank" rel="noopener">Cross-check BTC #982,651 on mempool.space ↗</a>
+      <a href="https://blockstream.info/block/00000000000000000001e6732470f02850842a3d021692369041550b0efe7f7c" target="_blank" rel="noopener">blockstream.info ↗</a>
+     </div>
+    </div>
+
+    <div class="verify-row">
+     <div class="verify-row-top">
+      <strong>3. OpenPGP Detached Signature</strong>
+      <span class="verify-pill verify-pill-static">Verify offline via GPG</span>
+     </div>
+     <p class="verify-detail">Signed <code>2027-01-01 17:24:28 UTC</code> by EdDSA key <code>1507 464E 0565 3535 9A5A B43F 3A9B F5AC 2D33 12B6</code> (<code>antonyvo@mastercoin.org</code>).</p>
+     <div class="verify-links">
+      <a href="/pgp-updates.asc">Download /pgp-updates.asc</a>
+      <a href="alexis-award-record.json.asc">Download .asc signature</a>
+     </div>
+    </div>
+   </div>
+
+   <div class="record-section">
+    <h2>Artifacts &amp; Offline Verification</h2>
+    <div class="record-artifacts">
+     <a class="record-chip" href="alexis-award-record.json">alexis-award-record.json</a>
+     <a class="record-chip" href="alexis-award-record.json.asc">alexis-award-record.json.asc</a>
+     <a class="record-chip" href="alexis-award-record.json.ots">alexis-award-record.json.ots (2.6 KB)</a>
+    </div>
+
+    <details class="record-details">
+     <summary>Inspect full JSON record (<code>alexis-award-record.json</code>)</summary>
+     <pre class="record-pre" id="raw-json-pre">{
+  "schema": "mastercoin.records/award/v1",
+  "record_type": "contributor-award",
+  "state": "promised",
+  "issued": "2027-01-01",
+  "prev": null,
+  "award": {
+    "amount": "1",
+    "asset": "MSC",
+    "kind": "Personal gift. A token of contribution, not compensation."
+  },
+  "recipient": {
+    "name": "Alexis",
+    "github": "hypothesis-next"
+  },
+  "issuer": {
+    "id": "antonyvo@mastercoin.org",
+    "name": "Antony Vo",
+    "role": "Maintainer, Mastercoin (in stewardship)"
+  }
+}</pre>
+    </details>
+
+    <pre class="record-pre">curl -fsSLO https://mastercoin.org/pgp-updates.asc
+curl -fsSLO https://mastercoin.org/contributors/awards/2027-001-alexis/alexis-award-record.json
+curl -fsSLO https://mastercoin.org/contributors/awards/2027-001-alexis/alexis-award-record.json.asc
+curl -fsSLO https://mastercoin.org/contributors/awards/2027-001-alexis/alexis-award-record.json.ots
+gpg --import pgp-updates.asc
+gpg --verify alexis-award-record.json.asc alexis-award-record.json
+sha256sum alexis-award-record.json
+ots verify alexis-award-record.json.ots</pre>
+   </div>
+
+   <p class="record-back"><a href="/contributors.html#recorded-awards">← Back to Recorded awards in the Hall of Contributors</a></p>
+  </article>
  </div>
 </section>
 </main>
 <script src="/contributors.js"></script>
+<script src="/contributors/awards/award-viewer.js?v=20270102d"></script>
   <script src="/ux.js?v=20270102c"></script>
 </body>
 </html>
