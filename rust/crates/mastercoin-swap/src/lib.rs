@@ -14,11 +14,14 @@
 pub mod adapter;
 pub mod btc_evm_swap;
 pub mod btc_rpc;
+pub mod canary_policy;
 pub mod clearinghouse;
 pub mod daemon;
 pub mod dest_rule;
 pub mod dleq;
 pub mod easy_exchange;
+pub mod evm_journal;
+pub mod evm_watchtower;
 pub mod journal;
 pub mod live;
 pub mod ln_leg;
