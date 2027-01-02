@@ -1,0 +1,287 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; base-uri 'none'">
+  <title>Mastercoin Merchant POS &amp; Tap-to-Pay Checkout</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="app-header">
+    <div class="header-inner">
+      <div>
+        <p class="eyebrow">Mastercoin Commerce · Zero-Dependency POS</p>
+        <h1>Merchant Point-of-Sale &amp; Tap-to-Pay</h1>
+        <p class="subtitle">Exact <code>BigInt</code> 8-decimal atomic math, canonical <code>mastercoin-draft://pay?</code> QR checkout, N-way split conservation, and 45-minute void window.</p>
+      </div>
+      <div class="header-badges" aria-label="Security properties">
+        <span class="badge badge-accent">BigInt Atomic</span>
+        <span class="badge badge-teal">Zero Dependencies</span>
+        <span class="badge badge-ok">Strict CSP</span>
+        <span class="badge">45m Undo Window</span>
+      </div>
+    </div>
+
+    <section class="merchant-bar" aria-label="Merchant configuration">
+      <div class="merchant-fields">
+        <label class="field">
+          <span>Merchant Name</span>
+          <input id="merchant-name" type="text" maxlength="80" value="Sapphire Roasters" autocomplete="off">
+        </label>
+        <label class="field field-wide">
+          <span>Receiving Address</span>
+          <input id="merchant-address" type="text" maxlength="120" value="bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh" autocomplete="off" spellcheck="false">
+        </label>
+        <div class="field">
+          <span>Settlement Asset</span>
+          <div id="asset-selector" class="pill-group" role="group" aria-label="Settlement asset"></div>
+        </div>
+      </div>
+      <p id="address-status" class="status-line" role="status"></p>
+    </section>
+  </header>
+
+  <main class="app-main">
+    <div class="pos-grid">
+      <!-- Left Column: SKU Catalog + Exact Keypad -->
+      <section class="panel" aria-label="Catalog and keypad">
+        <div class="panel-header">
+          <h2>Quick-Tap SKU Catalog</h2>
+          <span id="catalog-asset-badge" class="badge badge-accent">sUSDT</span>
+        </div>
+        <div id="sku-grid" class="sku-grid"></div>
+
+        <div class="divider"></div>
+
+        <div class="panel-header">
+          <h2>Custom Amount Keypad</h2>
+          <span class="muted">8-decimal exact string entry</span>
+        </div>
+        <div class="keypad-wrap">
+          <div class="keypad-inputs">
+            <label class="field">
+              <span>Item Label</span>
+              <input id="custom-label" type="text" maxlength="80" placeholder="Custom Sale" autocomplete="off">
+            </label>
+            <div class="keypad-readout" aria-live="polite">
+              <span id="keypad-display" class="keypad-amount">0</span>
+              <span id="keypad-asset" class="keypad-unit">sUSDT</span>
+            </div>
+          </div>
+          <div id="keypad-grid" class="keypad-grid" role="group" aria-label="Numeric keypad">
+            <button type="button" class="key-btn" data-key="7">7</button>
+            <button type="button" class="key-btn" data-key="8">8</button>
+            <button type="button" class="key-btn" data-key="9">9</button>
+            <button type="button" class="key-btn" data-key="4">4</button>
+            <button type="button" class="key-btn" data-key="5">5</button>
+            <button type="button" class="key-btn" data-key="6">6</button>
+            <button type="button" class="key-btn" data-key="1">1</button>
+            <button type="button" class="key-btn" data-key="2">2</button>
+            <button type="button" class="key-btn" data-key="3">3</button>
+            <button type="button" class="key-btn" data-key=".">.</button>
+            <button type="button" class="key-btn" data-key="0">0</button>
+            <button type="button" class="key-btn key-muted" data-key="back" aria-label="Backspace">&#9003;</button>
+          </div>
+          <div class="keypad-actions">
+            <button type="button" id="keypad-clear" class="btn btn-secondary">Clear</button>
+            <button type="button" id="keypad-add" class="btn btn-primary">Add to Cart</button>
+          </div>
+          <p id="keypad-error" class="error-line" role="alert"></p>
+        </div>
+      </section>
+
+      <!-- Right Column: Active Cart, Tax/Tip, Split-Bill, Checkout -->
+      <section class="panel" aria-label="Active cart and invoice">
+        <div class="panel-header">
+          <h2>Active Cart</h2>
+          <button type="button" id="clear-cart-btn" class="btn btn-ghost btn-sm">Clear Cart</button>
+        </div>
+        <div id="cart-list" class="cart-list"></div>
+
+        <div class="divider"></div>
+
+        <div class="controls-grid">
+          <div class="control-block">
+            <div class="control-label">
+              <span>Tax Rate (bps)</span>
+              <span id="tax-pct-readout" class="mono muted">8.25%</span>
+            </div>
+            <div id="tax-presets" class="pill-group">
+              <button type="button" class="pill" data-tax-bps="0">0%</button>
+              <button type="button" class="pill" data-tax-bps="500">5%</button>
+              <button type="button" class="pill active" data-tax-bps="825">8.25%</button>
+              <button type="button" class="pill" data-tax-bps="1000">10%</button>
+            </div>
+            <label class="field field-inline">
+              <span>Custom bps</span>
+              <input id="tax-bps-input" type="number" min="0" max="10000" step="1" value="825">
+            </label>
+          </div>
+
+          <div class="control-block">
+            <div class="control-label">
+              <span>Tip</span>
+              <div class="pill-group">
+                <button type="button" id="tip-mode-bps" class="pill pill-sm active">%</button>
+                <button type="button" id="tip-mode-fixed" class="pill pill-sm">Fixed</button>
+              </div>
+            </div>
+            <div id="tip-bps-panel">
+              <div id="tip-presets" class="pill-group">
+                <button type="button" class="pill" data-tip-bps="0">0%</button>
+                <button type="button" class="pill" data-tip-bps="1000">10%</button>
+                <button type="button" class="pill active" data-tip-bps="1500">15%</button>
+                <button type="button" class="pill" data-tip-bps="2000">20%</button>
+              </div>
+            </div>
+            <div id="tip-fixed-panel" class="hidden">
+              <label class="field field-inline">
+                <span>Fixed amount</span>
+                <input id="tip-fixed-input" type="text" inputmode="decimal" placeholder="0.00" autocomplete="off">
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <label class="field">
+          <span>Invoice Memo (optional, max 128 chars)</span>
+          <input id="invoice-memo" type="text" maxlength="128" placeholder="Table 4 · Dine-in" autocomplete="off">
+        </label>
+
+        <div class="divider"></div>
+
+        <!-- Split-Bill Panel -->
+        <div class="split-panel">
+          <div class="panel-header">
+            <h3>N-Way Split-Bill Calculator</h3>
+            <span id="split-conservation-badge" class="badge badge-ok">Exact Conservation</span>
+          </div>
+          <div class="split-controls">
+            <div id="split-presets" class="pill-group">
+              <button type="button" class="pill active" data-split="1">1</button>
+              <button type="button" class="pill" data-split="2">2</button>
+              <button type="button" class="pill" data-split="3">3</button>
+              <button type="button" class="pill" data-split="4">4</button>
+              <button type="button" class="pill" data-split="5">5</button>
+              <button type="button" class="pill" data-split="7">7</button>
+            </div>
+            <label class="field field-inline">
+              <span>Ways</span>
+              <input id="split-ways-input" type="number" min="1" max="100" step="1" value="1">
+            </label>
+          </div>
+          <div id="split-breakdown" class="split-breakdown"></div>
+        </div>
+
+        <div class="divider"></div>
+
+        <!-- Invoice Totals -->
+        <dl class="totals-list">
+          <div class="total-row">
+            <dt>Subtotal</dt>
+            <dd id="subtotal-val" class="mono">0.00 sUSDT</dd>
+          </div>
+          <div class="total-row">
+            <dt>Tax</dt>
+            <dd id="tax-val" class="mono">0.00 sUSDT</dd>
+          </div>
+          <div class="total-row">
+            <dt>Tip</dt>
+            <dd id="tip-val" class="mono">0.00 sUSDT</dd>
+          </div>
+          <div class="total-row total-grand">
+            <dt>Grand Total</dt>
+            <dd id="total-val" class="mono">0.00 sUSDT</dd>
+          </div>
+          <div class="total-row total-atomic">
+            <dt>Exact Atomic Integer</dt>
+            <dd id="total-atomic-val" class="mono muted">0</dd>
+          </div>
+        </dl>
+
+        <p id="checkout-error" class="error-line" role="alert"></p>
+        <button type="button" id="open-checkout-btn" class="btn btn-primary btn-lg" disabled>
+          Generate Tap-to-Pay QR Checkout
+        </button>
+      </section>
+    </div>
+
+    <!-- Order History, 45-Min Undo/Void & Exports -->
+    <section class="panel history-panel" aria-label="Order history and exports">
+      <div class="panel-header history-header">
+        <div>
+          <h2>Order History &amp; Ledger Exports</h2>
+          <p class="muted">Orders can be voided within the 45-minute undo window. CSV export neutralizes spreadsheet formula injection.</p>
+        </div>
+        <div class="export-actions">
+          <button type="button" id="export-csv-btn" class="btn btn-secondary">Export CSV Ledger</button>
+          <button type="button" id="download-export-btn" class="btn btn-ghost hidden">Download File</button>
+        </div>
+      </div>
+
+      <div class="disclosure-bar" aria-label="Selective disclosure receipt options">
+        <span class="disclosure-title">Receipt Disclosure Fields:</span>
+        <label class="chk"><input type="checkbox" id="disc-merchant" checked> Merchant</label>
+        <label class="chk"><input type="checkbox" id="disc-address"> Address</label>
+        <label class="chk"><input type="checkbox" id="disc-items" checked> Line Items</label>
+        <label class="chk"><input type="checkbox" id="disc-taxtip" checked> Tax &amp; Tip</label>
+        <label class="chk"><input type="checkbox" id="disc-memo"> Memo</label>
+        <label class="chk"><input type="checkbox" id="disc-splits"> Splits</label>
+        <label class="chk"><input type="checkbox" id="disc-uri"> Payment URI</label>
+      </div>
+
+      <div id="orders-list" class="orders-list"></div>
+
+      <div id="export-preview-wrap" class="export-preview hidden">
+        <div class="panel-header">
+          <h3 id="export-preview-title">Export Preview</h3>
+          <button type="button" id="copy-export-btn" class="btn btn-ghost btn-sm">Copy</button>
+        </div>
+        <pre id="export-preview-out" class="code-out"></pre>
+      </div>
+    </section>
+  </main>
+
+  <!-- Live Tap-to-Pay QR Checkout Modal -->
+  <div id="checkout-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal-card">
+      <div class="panel-header">
+        <div>
+          <p class="eyebrow">Tap-to-Pay Unsigned Draft</p>
+          <h2 id="modal-title">Scan to Pay</h2>
+        </div>
+        <button type="button" id="modal-close-btn" class="btn btn-ghost btn-sm" aria-label="Close modal">Close</button>
+      </div>
+
+      <div id="modal-split-tabs" class="pill-group hidden" role="tablist" aria-label="Split shares"></div>
+
+      <div class="modal-body">
+        <div class="qr-frame">
+          <div id="modal-qr-host" class="qr-host" aria-label="Payment QR code"></div>
+          <p id="modal-qr-meta" class="muted mono"></p>
+        </div>
+        <div class="modal-details">
+          <div class="modal-amount-box">
+            <span class="muted">Amount Due</span>
+            <strong id="modal-amount-decimal" class="modal-amount">0.00 sUSDT</strong>
+            <span id="modal-amount-atomic" class="mono muted">0 atomic</span>
+          </div>
+          <p id="modal-uri-status" class="badge badge-ok">Canonical URI Verified</p>
+          <label class="field">
+            <span>Canonical Payment URI</span>
+            <textarea id="modal-uri-text" class="uri-box mono" rows="3" readonly></textarea>
+          </label>
+          <div class="modal-btn-row">
+            <button type="button" id="modal-copy-uri-btn" class="btn btn-secondary">Copy URI</button>
+            <button type="button" id="modal-record-btn" class="btn btn-primary">Record Payment &amp; Issue Receipt</button>
+          </div>
+          <p id="modal-feedback" class="status-line" role="status"></p>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>
