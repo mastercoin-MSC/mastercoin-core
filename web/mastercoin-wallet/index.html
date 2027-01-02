@@ -362,16 +362,16 @@
     </header>
     <article class="dev-doc">
       <h2>About this wallet</h2>
-      <p>This is a browser wallet. Keys are created here and sealed with your passphrase. The wallet itself does not send payments. A separate read-only page can look up a public Bitcoin address. That page never opens the saved wallet.</p>
+      <p>This is a browser wallet. Keys are created here and sealed with your passphrase. Sending is Signet-only and experimental (and never auto-broadcasts); mainnet sending is not enabled here. A separate read-only page can look up a public Bitcoin address without opening your saved wallet.</p>
       <p id="about-engine">Starting…</p>
       <p>The Signet receive address is a canonical smsc1 address derived from this wallet. The prototype pool address stays available so existing saved wallets keep opening. Extra v2 addresses are signet-only until an outside audit.</p>
       <p>After the first visit, the wallet can open offline.</p>
       <h3>Other apps</h3>
-      <p>Desktop and phone apps use the same backup file. Ready-made installers are not published yet; those apps are built from source for now.</p>
+      <p>Desktop and phone apps use the same backup file. Pre-built Desktop installers (macOS, Windows, Linux) with GPG-signed checksums are published on the Downloads and Releases pages; phone apps are built from source for now.</p>
       <ul class="dev-links">
-        <li><a href="https://github.com/mastercoin-MSC/mastercoin-core#readme" target="_blank" rel="noopener noreferrer">Desktop build notes</a></li>
+        <li><a href="https://mastercoin.org/download.html" target="_blank" rel="noopener noreferrer">Desktop downloads (macOS / Windows / Linux)</a></li>
+        <li><a href="https://github.com/mastercoin-MSC/mastercoin-core/releases" target="_blank" rel="noopener noreferrer">GitHub Releases &amp; SHA256SUMS</a></li>
         <li><a href="https://github.com/mastercoin-MSC/mastercoin-core/tree/main/mobile/mastercoin_wallet" target="_blank" rel="noopener noreferrer">Phone app source</a></li>
-        <li><a href="https://github.com/mastercoin-MSC/mastercoin-core/releases" target="_blank" rel="noopener noreferrer">Release page</a></li>
       </ul>
     </article>
   </div>
