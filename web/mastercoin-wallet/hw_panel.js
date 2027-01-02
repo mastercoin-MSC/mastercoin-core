@@ -104,15 +104,30 @@ function getHwWasm() {
   return hwWasmPromise;
 }
 
+function parseStrictUint(raw, label, allowZero = false) {
+  const s = String(raw ?? "").trim();
+  if (!/^\d+$/.test(s)) {
+    throw new Error(`${label} must be a non-negative integer`);
+  }
+  const n = Number(s);
+  if (!Number.isSafeInteger(n) || (allowZero ? n < 0 : n <= 0)) {
+    throw new Error(
+      allowZero
+        ? `${label} must be a safe non-negative integer`
+        : `${label} must be a positive safe integer`
+    );
+  }
+  return n;
+}
+
 function openHwView() {
   const app = $("app-wallet");
   const hw = $("view-hw");
   if (!hw) return;
   if (app) app.classList.add("hidden");
-  const dev = $("view-dev");
-  const about = $("view-about");
-  if (dev) dev.classList.add("hidden");
-  if (about) about.classList.add("hidden");
+  for (const el of document.querySelectorAll(".dev-shell")) {
+    el.classList.add("hidden");
+  }
   hw.classList.remove("hidden");
   clearHwBanner();
 }
@@ -216,18 +231,22 @@ function initHwPanel() {
       clearHwBanner();
       try {
         const wasm = await getHwWasm();
+        const prevTxHex = ($("hw-prev-tx")?.value || "").trim();
         const payload = {
           network: $("hw-network")?.value || "mainnet",
-          property_id: Number($("hw-prop-id")?.value || 0),
-          amount_atomic: Number($("hw-amount")?.value || 0),
+          property_id: parseStrictUint($("hw-prop-id")?.value, "Property ID", false),
+          amount_atomic: parseStrictUint($("hw-amount")?.value, "Amount (atomic)", false),
           recipient: ($("hw-recipient")?.value || "").trim(),
           txid: ($("hw-txid")?.value || "").trim(),
-          vout: Number($("hw-vout")?.value || 0),
-          input_sats: Number($("hw-input-sats")?.value || 0),
+          vout: parseStrictUint($("hw-vout")?.value, "Funding UTXO vout", true),
+          input_sats: parseStrictUint($("hw-input-sats")?.value, "Funding UTXO value (sats)", false),
           input_address: ($("hw-input-addr")?.value || "").trim(),
           change_address: ($("hw-change-addr")?.value || "").trim(),
-          fee_sats: Number($("hw-fee-sats")?.value || 0),
+          fee_sats: parseStrictUint($("hw-fee-sats")?.value, "Miner fee (sats)", false),
         };
+        if (prevTxHex) {
+          payload.prev_tx_hex = prevTxHex;
+        }
         const res = wasm.call(wasm.e.wasm_hw_build_class_c_psbt, JSON.stringify(payload));
         if ($("hw-psbt-out")) $("hw-psbt-out").value = res.psbt_base64;
         if ($("hw-psbt-box")) $("hw-psbt-box").classList.remove("hidden");

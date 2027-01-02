@@ -159,4 +159,53 @@ test("live mastercoin_wasm.wasm hardware wallet watch-only & Class C PSBT roundt
   });
   assert.equal(badExodus.ok, false);
   assert.match(badExodus.error, /ExodusAddress/);
+
+  // 5. Legacy P2PKH funding input without prev_tx_hex MUST fail closed (CVE-2020-14199)
+  const boatPrevTx =
+    "01000000011111111111111111111111111111111111111111111111111111111111111111ffffffff0111feffffff0120a10700000000001976a9147680adec8eabcabac676be9e83854ade0bd22cdb88ac00000000";
+  const boatTxid = "b626a601da0f25d18e6f6651af5c324f4b0cdb1cc0606970ccf20a0803af6b4b";
+  const legacyNoPrev = call(e.wasm_hw_build_class_c_psbt, {
+    network: "mainnet",
+    property_id: 31,
+    amount_atomic: 100000000,
+    recipient: "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+    txid: boatTxid,
+    vout: 0,
+    input_sats: 500000,
+    input_address: "1BoatSLRHtKNngkdXEeobR76b53LETtpyT",
+    change_address: "1BoatSLRHtKNngkdXEeobR76b53LETtpyT",
+    fee_sats: 1000,
+  });
+  assert.equal(legacyNoPrev.ok, false);
+  assert.match(legacyNoPrev.error, /prev_tx_hex/i);
+
+  // 6. Legacy P2PKH funding input WITH valid prev_tx_hex succeeds and inspects cleanly
+  const legacyOk = call(e.wasm_hw_build_class_c_psbt, {
+    network: "mainnet",
+    property_id: 31,
+    amount_atomic: 100000000,
+    recipient: "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+    txid: boatTxid,
+    vout: 0,
+    input_sats: 500000,
+    input_address: "1BoatSLRHtKNngkdXEeobR76b53LETtpyT",
+    change_address: "1BoatSLRHtKNngkdXEeobR76b53LETtpyT",
+    fee_sats: 1000,
+    prev_tx_hex: boatPrevTx,
+  });
+  assert.equal(legacyOk.ok, true);
+  assert.equal(legacyOk.recipient_vout, 2);
+  const legacyInspected = call(e.wasm_hw_inspect_psbt, { psbt_base64: legacyOk.psbt_base64 });
+  assert.equal(legacyInspected.ok, true);
+  assert.equal(legacyInspected.recipient_vout, 2);
+
+  // 7. Trailing garbage byte after last PSBT output map MUST fail canonical inspection
+  const withTrailing = new Uint8Array(psbtBytes.length + 1);
+  withTrailing.set(psbtBytes, 0);
+  withTrailing[psbtBytes.length] = 0x00;
+  const badTrailing = call(e.wasm_hw_inspect_psbt, {
+    psbt_base64: bytesToPsbtBase64(withTrailing),
+  });
+  assert.equal(badTrailing.ok, false);
+  assert.match(badTrailing.error, /trailing/i);
 });

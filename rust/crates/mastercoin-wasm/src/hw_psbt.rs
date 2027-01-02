@@ -8,7 +8,9 @@
 //!   recipient reference output ALWAYS highest vout (never misroutes tokens to change).
 //! - Explicit refusal of `ExodusAddress` (`1EXoDus...` / `mpexoDu...`) as recipient or change.
 //! - Watch-only validator strictly rejects private keys (`xprv`/`tprv`/WIF/BIP-39/`mscseed1`).
-//! - Bounded PSBT decode (`MAX_PSBT_DECODED_BYTES = 65_536`).
+//! - Bounded PSBT decode (`MAX_PSBT_DECODED_BYTES = 262_144`).
+
+use std::collections::BTreeSet;
 
 use mastercoin_wire::address::{Address, Network};
 use mastercoin_wire::dust::{omni_dust_threshold, DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB};
@@ -23,7 +25,16 @@ use mastercoin_wire::tx::{
 use crate::{json_escape, json_opt_str, json_opt_u64};
 
 const PSBT_MAGIC: &[u8; 5] = b"psbt\xff";
-const MAX_PSBT_DECODED_BYTES: usize = 65_536;
+const MAX_PSBT_DECODED_BYTES: usize = 262_144;
+const MAX_PREV_TX_BYTES: usize = 100_000;
+const MAX_PSBT_IO_COUNT: usize = 256;
+const MAX_PSBT_MAP_ENTRIES: usize = 256;
+
+fn is_native_segwit(spk: &[u8]) -> bool {
+    (spk.len() == 22 && spk[0] == 0x00 && spk[1] == 0x14) // P2WPKH
+        || (spk.len() == 34 && spk[0] == 0x00 && spk[1] == 0x20) // P2WSH
+        || (spk.len() == 34 && spk[0] == 0x51 && spk[1] == 0x20) // P2TR
+}
 
 const EXODUS_MAINNET: &str = "1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P";
 const EXODUS_TESTNET: &str = "mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv";
@@ -191,7 +202,11 @@ fn parse_bip32_path(path: &str) -> Result<Vec<u32>, String> {
         if out.len() >= 10 {
             return Err("derivation path exceeds max depth (10)".to_string());
         }
-        let (num_str, hardened) = if let Some(s) = part.strip_suffix('\'').or_else(|| part.strip_suffix('h')) {
+        let (num_str, hardened) = if let Some(s) = part
+            .strip_suffix('\'')
+            .or_else(|| part.strip_suffix('h'))
+            .or_else(|| part.strip_suffix('H'))
+        {
             (s, true)
         } else {
             (part, false)
@@ -360,6 +375,50 @@ pub fn build_class_c_psbt_impl(params_json: &str) -> Result<String, String> {
         return Err("must provide either 'input_address' or 'input_script_pubkey_hex'".to_string());
     };
 
+    let prev_tx_bytes: Option<Vec<u8>> = match json_opt_str(params_json, "prev_tx_hex")? {
+        Some(raw_hex) => {
+            let trimmed = raw_hex.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                if trimmed.len() > MAX_PREV_TX_BYTES * 2 {
+                    return Err(format!(
+                        "prev_tx_hex exceeds {MAX_PREV_TX_BYTES} byte limit"
+                    ));
+                }
+                let bytes = hex_decode(trimmed)
+                    .map_err(|_| "invalid hex 'prev_tx_hex'".to_string())?;
+                let prev_tx = Transaction::deserialize(&bytes)
+                    .map_err(|e| format!("failed to parse prev_tx_hex: {e}"))?;
+                if prev_tx.txid_hex() != txid_hex.trim().to_ascii_lowercase() {
+                    return Err(
+                        "prev_tx_hex txid does not match funding UTXO txid".to_string()
+                    );
+                }
+                let prev_out = prev_tx
+                    .outputs
+                    .get(vout as usize)
+                    .ok_or_else(|| "prev_tx_hex has no output at funding UTXO vout".to_string())?;
+                if prev_out.value != input_sats || prev_out.script_pubkey != input_spk {
+                    return Err(
+                        "prev_tx_hex output value or script_pubkey does not match funding UTXO"
+                            .to_string(),
+                    );
+                }
+                Some(bytes)
+            }
+        }
+        None => None,
+    };
+
+    let segwit = is_native_segwit(&input_spk);
+    if !segwit && prev_tx_bytes.is_none() {
+        return Err(
+            "non-SegWit funding input (e.g. legacy P2PKH 1... or P2SH 3...) requires 'prev_tx_hex' (full previous transaction hex) for BIP-174 hardware-wallet safety (CVE-2020-14199)"
+                .to_string(),
+        );
+    }
+
     let fee_sats = json_opt_u64(params_json, "fee_sats")?
         .ok_or_else(|| "missing 'fee_sats'".to_string())?;
     if fee_sats == 0 {
@@ -456,12 +515,19 @@ pub fn build_class_c_psbt_impl(params_json: &str) -> Result<String, String> {
     write_psbt_kv(&mut psbt, &[0x00], &unsigned_tx_bytes);
     psbt.push(0x00); // end global map
 
-    // Input 0 map: 0x01 = PSBT_IN_WITNESS_UTXO
-    let mut witness_utxo = Vec::with_capacity(8 + 1 + input_spk.len());
-    witness_utxo.extend_from_slice(&input_sats.to_le_bytes());
-    write_compact_size(&mut witness_utxo, input_spk.len());
-    witness_utxo.extend_from_slice(&input_spk);
-    write_psbt_kv(&mut psbt, &[0x01], &witness_utxo);
+    // Input 0 map:
+    // - 0x00 = PSBT_IN_NON_WITNESS_UTXO (required for non-SegWit inputs per BIP-174 / CVE-2020-14199)
+    // - 0x01 = PSBT_IN_WITNESS_UTXO (native SegWit inputs only; never on legacy non-SegWit inputs)
+    if let Some(ref prev_bytes) = prev_tx_bytes {
+        write_psbt_kv(&mut psbt, &[0x00], prev_bytes);
+    }
+    if segwit {
+        let mut witness_utxo = Vec::with_capacity(8 + 1 + input_spk.len());
+        witness_utxo.extend_from_slice(&input_sats.to_le_bytes());
+        write_compact_size(&mut witness_utxo, input_spk.len());
+        witness_utxo.extend_from_slice(&input_spk);
+        write_psbt_kv(&mut psbt, &[0x01], &witness_utxo);
+    }
 
     // Optional BIP-32 derivation (0x06 || compressed_pubkey_33 -> fingerprint_4 || path_le32*)
     if let (Some(pk_hex), Some(fp_hex), Some(path_str)) = (
@@ -507,6 +573,7 @@ pub fn build_class_c_psbt_impl(params_json: &str) -> Result<String, String> {
 
 fn read_psbt_map(raw: &[u8], cursor: &mut usize) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
     let mut entries = Vec::new();
+    let mut seen_keys = BTreeSet::new();
     loop {
         if *cursor >= raw.len() {
             return Err("unexpected EOF while parsing PSBT map".to_string());
@@ -515,11 +582,17 @@ fn read_psbt_map(raw: &[u8], cursor: &mut usize) -> Result<Vec<(Vec<u8>, Vec<u8>
         if key_len == 0 {
             break;
         }
+        if entries.len() >= MAX_PSBT_MAP_ENTRIES {
+            return Err("PSBT map exceeds 256 entry limit".to_string());
+        }
         if *cursor + key_len > raw.len() {
             return Err("PSBT key truncated".to_string());
         }
         let key = raw[*cursor..*cursor + key_len].to_vec();
         *cursor += key_len;
+        if !seen_keys.insert(key.clone()) {
+            return Err("duplicate key in PSBT map".to_string());
+        }
 
         let val_len = read_compact_size(raw, cursor).map_err(|e| format!("PSBT val_len: {e}"))? as usize;
         if *cursor + val_len > raw.len() {
@@ -551,6 +624,9 @@ pub fn inspect_psbt_impl(params_json: &str) -> Result<String, String> {
 
     let tx = Transaction::deserialize(unsigned_tx_bytes)
         .map_err(|e| format!("failed to parse unsigned tx in PSBT: {e}"))?;
+    if tx.inputs.len() > MAX_PSBT_IO_COUNT || tx.outputs.len() > MAX_PSBT_IO_COUNT {
+        return Err("PSBT exceeds 256 inputs/outputs limit".to_string());
+    }
 
     let mut partial_sig_count: usize = 0;
     let mut finalized_count: usize = 0;
@@ -576,6 +652,12 @@ pub fn inspect_psbt_impl(params_json: &str) -> Result<String, String> {
     }
     for _ in 0..tx.outputs.len() {
         let _ = read_psbt_map(&raw, &mut cursor)?;
+    }
+    if cursor != raw.len() {
+        return Err(format!(
+            "trailing unexpected bytes in PSBT ({} extra bytes)",
+            raw.len() - cursor
+        ));
     }
 
     let is_signed = !tx.inputs.is_empty() && (partial_sig_count > 0 || finalized_count > 0);
@@ -681,5 +763,88 @@ mod tests {
         ))
         .unwrap_err();
         assert!(exodus_err.contains("ExodusAddress"), "got: {exodus_err}");
+    }
+
+    #[test]
+    fn legacy_p2pkh_enforces_non_witness_utxo_and_prev_tx_match() {
+        let boat_prev_tx =
+            "01000000011111111111111111111111111111111111111111111111111111111111111111ffffffff0111feffffff0120a10700000000001976a9147680adec8eabcabac676be9e83854ade0bd22cdb88ac00000000";
+        let boat_txid = "b626a601da0f25d18e6f6651af5c324f4b0cdb1cc0606970ccf20a0803af6b4b";
+
+        // Missing prev_tx_hex on legacy P2PKH MUST fail closed (CVE-2020-14199).
+        let err = build_class_c_psbt_impl(&format!(
+            r#"{{"network":"mainnet","property_id":31,"amount_atomic":100000000,"recipient":"bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4","txid":"{boat_txid}","vout":0,"input_sats":500000,"input_address":"1BoatSLRHtKNngkdXEeobR76b53LETtpyT","change_address":"1BoatSLRHtKNngkdXEeobR76b53LETtpyT","fee_sats":1000}}"#
+        ))
+        .unwrap_err();
+        assert!(err.contains("prev_tx_hex") && err.contains("CVE-2020-14199"), "got: {err}");
+
+        // Valid prev_tx_hex emits PSBT_IN_NON_WITNESS_UTXO (0x00) and NOT PSBT_IN_WITNESS_UTXO (0x01).
+        let built = build_class_c_psbt_impl(&format!(
+            r#"{{"network":"mainnet","property_id":31,"amount_atomic":100000000,"recipient":"bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4","txid":"{boat_txid}","vout":0,"input_sats":500000,"input_address":"1BoatSLRHtKNngkdXEeobR76b53LETtpyT","change_address":"1BoatSLRHtKNngkdXEeobR76b53LETtpyT","fee_sats":1000,"prev_tx_hex":"{boat_prev_tx}"}}"#
+        ))
+        .expect("legacy p2pkh with prev_tx_hex");
+        let b64 = json_opt_str(&built, "psbt_base64").unwrap().unwrap();
+        let raw = decode_b64_standard(&b64, MAX_PSBT_DECODED_BYTES).unwrap();
+        let mut cur = 5usize;
+        let _global = read_psbt_map(&raw, &mut cur).unwrap();
+        let in0 = read_psbt_map(&raw, &mut cur).unwrap();
+        assert!(in0.iter().any(|(k, _)| k.as_slice() == [0x00]), "missing NON_WITNESS_UTXO");
+        assert!(!in0.iter().any(|(k, _)| k.as_slice() == [0x01]), "must not emit WITNESS_UTXO for legacy P2PKH");
+
+        let inspected = inspect_psbt_impl(&format!(r#"{{"psbt_base64":"{b64}"}}"#)).unwrap();
+        assert!(inspected.contains("\"recipient_vout\":2"), "got: {inspected}");
+
+        // Wrong txid MUST be rejected.
+        let wrong_txid = build_class_c_psbt_impl(&format!(
+            r#"{{"network":"mainnet","property_id":31,"amount_atomic":100000000,"recipient":"bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4","txid":"{}","vout":0,"input_sats":500000,"input_address":"1BoatSLRHtKNngkdXEeobR76b53LETtpyT","fee_sats":1000,"prev_tx_hex":"{boat_prev_tx}"}}"#,
+            "22".repeat(32)
+        ))
+        .unwrap_err();
+        assert!(wrong_txid.contains("txid does not match"), "got: {wrong_txid}");
+
+        // Wrong input_sats MUST be rejected.
+        let wrong_sats = build_class_c_psbt_impl(&format!(
+            r#"{{"network":"mainnet","property_id":31,"amount_atomic":100000000,"recipient":"bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4","txid":"{boat_txid}","vout":0,"input_sats":499999,"input_address":"1BoatSLRHtKNngkdXEeobR76b53LETtpyT","fee_sats":1000,"prev_tx_hex":"{boat_prev_tx}"}}"#
+        ))
+        .unwrap_err();
+        assert!(wrong_sats.contains("does not match"), "got: {wrong_sats}");
+    }
+
+    #[test]
+    fn inspect_rejects_trailing_bytes_and_duplicate_map_keys() {
+        let txid = "1111111111111111111111111111111111111111111111111111111111111111";
+        let built = build_class_c_psbt_impl(&format!(
+            r#"{{"network":"mainnet","property_id":31,"amount_atomic":100000000,"recipient":"bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4","txid":"{txid}","vout":0,"input_sats":50000,"input_address":"bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4","fee_sats":1000}}"#
+        ))
+        .unwrap();
+        let b64 = json_opt_str(&built, "psbt_base64").unwrap().unwrap();
+        let raw = decode_b64_standard(&b64, MAX_PSBT_DECODED_BYTES).unwrap();
+
+        // Append unexpected trailing byte.
+        let mut with_trailing = raw.clone();
+        with_trailing.push(0x00);
+        let err = inspect_psbt_impl(&format!(
+            r#"{{"psbt_base64":"{}"}}"#,
+            encode_b64_standard(&with_trailing)
+        ))
+        .unwrap_err();
+        assert!(err.contains("trailing unexpected bytes"), "got: {err}");
+
+        // Duplicate global unsigned tx key (0x00).
+        let mut cur = 5usize;
+        let global = read_psbt_map(&raw, &mut cur).unwrap();
+        let unsigned_tx = &global[0].1;
+        let mut dup_psbt = Vec::new();
+        dup_psbt.extend_from_slice(PSBT_MAGIC);
+        write_psbt_kv(&mut dup_psbt, &[0x00], unsigned_tx);
+        write_psbt_kv(&mut dup_psbt, &[0x00], unsigned_tx);
+        dup_psbt.push(0x00);
+        dup_psbt.extend_from_slice(&raw[cur..]);
+        let dup_err = inspect_psbt_impl(&format!(
+            r#"{{"psbt_base64":"{}"}}"#,
+            encode_b64_standard(&dup_psbt)
+        ))
+        .unwrap_err();
+        assert!(dup_err.contains("duplicate key"), "got: {dup_err}");
     }
 }
