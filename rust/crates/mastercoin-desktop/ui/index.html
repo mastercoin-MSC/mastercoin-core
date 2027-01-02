@@ -1129,14 +1129,348 @@
       <!-- PRIVATE COMMERCE & SETTLEMENT -->
       <section class="view" id="view-commerce">
         <header class="view-header">
-          <h1>Private Commerce &amp; Settlement</h1>
-          <p><strong>Super private by default:</strong> merchant payments settle via Hybrid PQ Shielded Epoch Batching (0 vB on L1, encrypted invoice memos, uniform cover traffic) and escrow uses fresh unlinkable per-trade ephemeral keys.</p>
+          <h1>Private Commerce, POS &amp; Order Hub</h1>
+          <p><strong>Super private by default:</strong> trust-adaptive 1-tap checkout, zero-gas pay-in-anything routing, instant merchant POS QR with auto-splits, E2EE order chat, selective-disclosure warranty/tax receipts, and optional 45-min Undo protection.</p>
           <div class="posture-badges">
             <span class="badge emerald">Default Rail: Shielded PQ · Epoch Batched · 0 vB L1</span>
             <span class="badge emerald">Escrow: Ephemeral Per-Trade Keys (Zero Key Reuse)</span>
             <span class="badge cyan">Receipts: Blinded Selective-Disclosure Commitments</span>
           </div>
         </header>
+
+        <div class="grid-2" style="margin-bottom:16px;">
+          <article class="card">
+            <div class="card-kicker">Trust-Adaptive 1-Tap Checkout · Zero Gas Friction</div>
+            <h3>Evaluate Commerce Link &amp; Pay in Anything</h3>
+            <p class="muted">Verifies signed <code>mastercoin://pay</code> / <code>mastercoin://escrow</code> invoices against your Web of Trust, dual-signed trade receipts, and MSC badge tier — routing automatically even with <strong>0 BTC</strong> gas.</p>
+            <label class="field">
+              <span>Signed Commerce Link (<code>mastercoin://pay?...</code> or <code>mastercoin://escrow?...</code>)</span>
+              <textarea id="cm-chk-uri" rows="3" placeholder="mastercoin://pay?pk=...&amp;asset=sUSDT&amp;amt=2500000000&amp;net=mainnet&amp;rails=msc-shielded,btc-l1&amp;exp=...&amp;sig=...&amp;cs=..."></textarea>
+            </label>
+            <div class="row">
+              <label class="field grow">
+                <span>Pay With Asset</span>
+                <select id="cm-chk-asset">
+                  <option value="msc-shielded" selected>msc-shielded (0 vB L1)</option>
+                  <option value="sUSDT">sUSDT (Zero-Gas Sponsored)</option>
+                  <option value="MSC">MSC</option>
+                  <option value="BTC">BTC</option>
+                </select>
+              </label>
+              <label class="field grow">
+                <span>Buyer BTC Gas (sats)</span>
+                <input id="cm-chk-btc-gas" type="number" min="0" value="0" />
+              </label>
+            </div>
+            <label class="field">
+              <span>Optional Signed L1 MSC Badge (<code>MCBG-L1-V1</code> BIP-340 Schnorr JSON)</span>
+              <textarea id="cm-chk-signed-badge" rows="2" autocomplete="off" spellcheck="false" placeholder='Optional signed MCBG-L1-V1 badge JSON ({"network_tag":"mainnet","scope_id":"...","tier":"Whale","holder_pubkey_xonly":"...","posting_pubkey_xonly":"...","signature":"..."})'></textarea>
+            </label>
+            <div class="row">
+              <label class="field grow">
+                <span>Optional Swap Rate (e8, cross-asset)</span>
+                <input id="cm-chk-rate" type="text" placeholder="e.g. 25000000 (0.25 pay per 1 settle)" />
+              </label>
+              <label class="field">
+                <span>Max Slippage (bps)</span>
+                <input id="cm-chk-slip" type="number" min="0" max="1000" value="50" />
+              </label>
+            </div>
+            <div class="row">
+              <button class="btn" id="btn-cm-chk-eval" type="button">Evaluate Trust Strip &amp; Zero-Gas Plan</button>
+            </div>
+            <div class="compliance-box" id="cm-chk-strip-banner" style="margin-top:8px;">Paste a signed mastercoin:// link to see your personalized Trust Strip…</div>
+            <pre class="out" id="out-cm-chk-eval">Zero-gas checkout route &amp; buyer-protection recommendation appear here…</pre>
+          </article>
+
+          <article class="card">
+            <div class="card-kicker">Instant Merchant POS Mode · Auto-Splits · ISO QR</div>
+            <h3>Create Signed POS Invoice &amp; QR</h3>
+            <p class="muted">Exact 8-decimal integer math (zero float rounding), Class C recipient safety (blocks Exodus &amp; mainnet witness), and exact split conservation.</p>
+            <div class="row">
+              <label class="field grow">
+                <span>Amount (exact decimal)</span>
+                <input id="pos-inv-amount" type="text" value="25.00" placeholder="25.00" />
+              </label>
+              <label class="field">
+                <span>Settle Asset</span>
+                <input id="pos-inv-asset" type="text" value="sUSDT" />
+              </label>
+              <label class="field grow">
+                <span>Invoice Label</span>
+                <input id="pos-inv-label" type="text" value="Counter Checkout" />
+              </label>
+            </div>
+            <label class="field">
+              <span>Merchant Payout Address (P2PKH / P2SH Class C recipient)</span>
+              <input id="pos-inv-addr" type="text" placeholder="1…, 3…, or testnet/regtest recipient address" />
+            </label>
+            <div class="row">
+              <label class="field grow">
+                <span>Optional Split Recipient Address</span>
+                <input id="pos-split-addr" type="text" placeholder="Optional tip / affiliate / tax vault address" />
+              </label>
+              <label class="field">
+                <span>Split Label</span>
+                <input id="pos-split-label" type="text" value="Tip Pool" />
+              </label>
+              <label class="field">
+                <span>Share (bps)</span>
+                <input id="pos-split-bps" type="number" min="1" max="10000" value="1000" />
+              </label>
+            </div>
+            <div class="row">
+              <button class="btn" id="btn-pos-create" type="button">Generate Signed POS QR</button>
+              <button class="btn secondary" id="btn-pos-use-in-chk" type="button">Test in Checkout</button>
+            </div>
+            <div class="row" style="align-items:center; margin-top:8px;">
+              <img id="pos-qr-img" alt="Signed POS QR Code" width="148" height="148" style="display:none; border-radius:8px; background:#ffffff; padding:4px;" />
+              <pre class="out" id="out-pos-invoice" style="flex:1; margin:0;">Signed mastercoin://pay URI &amp; split conservation breakdown appear here…</pre>
+            </div>
+          </article>
+        </div>
+
+        <article class="card" style="margin-bottom:16px;">
+          <div class="card-kicker">Order Hub · 45-Min "Oops" Undo Window · E2EE Chat · Selective-Disclosure Receipts</div>
+          <h3>Active Orders, Reversible Holds, Private Shipping Chat &amp; CPA Export</h3>
+          <p class="muted">New orders start in <strong>PendingPayment</strong> (or <strong>Pending &middot; Final in X min</strong> when Undo is enabled, <code>recipient_spendable: false</code>) and transition to <strong>Paid</strong> only after verified funding + dual-signed settlement receipt confirmation. Selective-disclosure receipts require caller-pinned witness &amp; receipt-signer keys.</p>
+          <div class="row">
+            <label class="field grow">
+              <span>Merchant Label</span>
+              <input id="oh-merchant-label" type="text" value="Sovereign Hardware Shop" />
+            </label>
+            <label class="field grow">
+              <span>Merchant Pubkey (66 hex)</span>
+              <input id="oh-merchant-pk" type="text" value="02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5" />
+            </label>
+            <label class="field grow">
+              <span>Buyer Pubkey (66 hex)</span>
+              <input id="oh-buyer-pk" type="text" value="0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798" />
+            </label>
+          </div>
+          <div class="row">
+            <label class="field">
+              <span>Amount (exact decimal)</span>
+              <input id="oh-amount-dec" type="text" value="49.95" />
+            </label>
+            <label class="field">
+              <span>Asset</span>
+              <input id="oh-asset" type="text" value="sUSDT" />
+            </label>
+            <label class="toggle" style="align-self:flex-end; margin-bottom:6px;">
+              <input id="oh-enable-undo" type="checkbox" checked />
+              <span><strong>45-Min "Oops" Undo Window</strong> (reversible pre-finality hold)</span>
+            </label>
+            <button class="btn" id="btn-oh-create" type="button" style="align-self:flex-end;">Create Order</button>
+            <button class="btn secondary" id="btn-oh-refresh" type="button" style="align-self:flex-end;">Refresh Orders</button>
+            <button class="btn secondary" id="btn-oh-csv" type="button" style="align-self:flex-end;">Export CPA CSV</button>
+          </div>
+          <div class="row" style="margin-top:8px;">
+            <label class="field">
+              <span>Selected Order ID</span>
+              <input id="oh-selected-id" type="text" placeholder="ord-000001" />
+            </label>
+            <button class="btn secondary" id="btn-oh-undo" type="button" style="align-self:flex-end;">1-Tap Undo Hold</button>
+            <button class="btn secondary" id="btn-oh-finalize" type="button" style="align-self:flex-end;">Finalize Matured</button>
+            <button class="btn secondary" id="btn-oh-shipped" type="button" style="align-self:flex-end;">Mark Shipped</button>
+            <button class="btn" id="btn-oh-confirm" type="button" style="align-self:flex-end;">Confirm Delivery</button>
+            <button class="btn secondary" id="btn-oh-claim" type="button" style="align-self:flex-end;">Open Claim</button>
+            <button class="btn secondary" id="btn-oh-receipt" type="button" style="align-self:flex-end;">Selective Receipt Proof</button>
+          </div>
+          <div class="row" style="margin-top:8px;">
+            <label class="field grow">
+              <span>Verified Funding Confirmation JSON (<code>funding_txid</code>, <code>funding_vout</code>, dual-signed <code>settlement_receipt</code>)</span>
+              <textarea id="oh-funding-json" rows="2" autocomplete="off" spellcheck="false" placeholder='{"funding_txid":"...","funding_vout":2,"settlement_receipt":{"mode":"direct_payment",...}}'></textarea>
+            </label>
+            <button class="btn" id="btn-oh-confirm-funding" type="button" style="align-self:flex-end;">Confirm Verified Funding</button>
+          </div>
+          <div class="row" style="margin-top:8px;">
+            <label class="field grow">
+              <span>Pinned Witness Pubkey (66 hex)</span>
+              <input id="oh-witness-pk" type="text" autocomplete="off" spellcheck="false" placeholder="Caller-pinned trusted witness pubkey" />
+            </label>
+            <label class="field grow">
+              <span>Pinned Receipt Signer Pubkey (66 hex)</span>
+              <input id="oh-signer-pk" type="text" autocomplete="off" spellcheck="false" placeholder="Caller-pinned trusted receipt signer pubkey" />
+            </label>
+            <label class="field grow">
+              <span>Witness Secret Key (64 hex, local)</span>
+              <input id="oh-witness-sk" type="password" autocomplete="off" spellcheck="false" placeholder="64-hex witness signing key" />
+            </label>
+            <label class="field grow">
+              <span>Receipt Signer Secret Key (64 hex, local)</span>
+              <input id="oh-signer-sk" type="password" autocomplete="off" spellcheck="false" placeholder="64-hex receipt signing key" />
+            </label>
+          </div>
+          <div class="row" style="margin-top:8px;">
+            <label class="field grow">
+              <span>Sender Secret Key (64 hex, local E2EE seal only)</span>
+              <input id="oh-chat-sk" type="password" autocomplete="off" spellcheck="false" placeholder="64-hex key for local ECDH PrivateCommerceEnvelope encryption" />
+            </label>
+            <label class="field grow">
+              <span>Recipient Pubkey (66 hex)</span>
+              <input id="oh-chat-rcpt" type="text" value="02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5" />
+            </label>
+            <label class="field grow">
+              <span>E2EE Note (Shipping / Tracking / Claim)</span>
+              <input id="oh-chat-msg" type="text" placeholder="Encrypted end-to-end via PrivateCommerceEnvelope" />
+            </label>
+            <button class="btn secondary" id="btn-oh-chat-send" type="button" style="align-self:flex-end;">Send E2EE Note</button>
+          </div>
+          <pre class="out" id="out-order-hub">Orders, active Undo holds, E2EE chat envelopes, and selective-disclosure Merkle proofs appear here…</pre>
+        </article>
+
+        <div class="grid-2 commerce-block-gap" id="stealth-privacy-dial-grid">
+          <article class="card" id="card-stealth-comm">
+            <div class="card-kicker">MSCM1 · ML-KEM-768 + secp256k1 · O(1) View-Key Inbox</div>
+            <h3>Hybrid-PQ Stealth Messaging &amp; Arbiter Audit Key</h3>
+            <p class="muted">Encrypt buyer&harr;seller inquiries, quotes, and dispute proofs directly to any <code>msc1...</code> / <code>tmsc1...</code> / <code>rmsc1...</code> subaddress in fixed <code>2048</code> / <code>4096</code> / <code>16384</code>-byte buckets. Scan in <strong>O(1)</strong> with a read-only view key, or reveal one message's <code>msg_audit_key</code> to a 2-of-3 arbiter.</p>
+            <label class="field">
+              <span>Recipient Subaddress (<code>msc1...</code> / <code>tmsc1...</code> / <code>rmsc1...</code>)</span>
+              <textarea id="st-recipient-subaddr" rows="2" class="mono" placeholder="msc1..."></textarea>
+            </label>
+            <div class="row">
+              <label class="field grow">
+                <span>Message Kind</span>
+                <select id="st-msg-kind">
+                  <option value="inquiry" selected>Inquiry</option>
+                  <option value="private_quote">Private Quote</option>
+                  <option value="order_chat">Order Chat</option>
+                  <option value="selective_proof_bundle">Selective Proof Bundle</option>
+                  <option value="dispute_evidence">Dispute Evidence</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>Padding Bucket</span>
+                <select id="st-bucket-bytes">
+                  <option value="2048" selected>2048 B</option>
+                  <option value="4096">4096 B</option>
+                  <option value="16384">16384 B</option>
+                </select>
+              </label>
+              <label class="field grow">
+                <span>Sender Auth</span>
+                <select id="st-auth-mode">
+                  <option value="anonymous" selected>Anonymous (0x00)</option>
+                  <option value="subaddress_spend_key">Subaddress Spend Key Schnorr (0x01)</option>
+                  <option value="seller_identity_key">Seller Identity Key ECDSA (0x02)</option>
+                </select>
+              </label>
+            </div>
+            <div class="row">
+              <label class="field grow">
+                <span>Optional Reply Subaddress (<code>msc1...</code>)</span>
+                <input id="st-reply-subaddr" type="text" class="mono" placeholder="Optional fresh reply subaddress" />
+              </label>
+              <label class="field grow">
+                <span>Optional Auth Seed / Identity Key (64 hex, scrubbed immediately)</span>
+                <input id="st-auth-secret" type="password" autocomplete="off" spellcheck="false" class="mono" placeholder="64-hex seed or identity secret key" />
+              </label>
+            </div>
+            <label class="field">
+              <span>Confidential Message Body</span>
+              <textarea id="st-body" rows="2" placeholder="Encrypted under FIPS 203 ML-KEM-768 + secp256k1 hybrid stealth KEM"></textarea>
+            </label>
+            <div class="row">
+              <button class="btn" id="btn-st-seal" type="button">Seal MSCM1 Envelope</button>
+              <button class="btn secondary" id="btn-st-audit-open" type="button">Arbiter Open (1 Msg)</button>
+            </div>
+            <div class="row">
+              <label class="field grow">
+                <span>MSCM1 Envelope Hex</span>
+                <textarea id="st-envelope-hex" rows="2" class="mono" placeholder="Auto-filled on Seal, or paste batch/single MSCM1 envelope hex"></textarea>
+              </label>
+              <label class="field grow">
+                <span>Single-Message <code>msg_audit_key</code> (64 hex)</span>
+                <input id="st-audit-key-hex" type="password" autocomplete="off" spellcheck="false" class="mono" placeholder="Auto-filled on Seal for 1-message arbiter disclosure" />
+              </label>
+            </div>
+            <hr class="sep" />
+            <div class="row">
+              <label class="field grow">
+                <span>O(1) Scan Wallet Seed (64 hex) or View Key</span>
+                <input id="st-scan-seed" type="password" autocomplete="off" spellcheck="false" class="mono" placeholder="64-hex wallet seed (derives read-only SubaddressViewKey &amp; scrubs)" />
+              </label>
+              <button class="btn secondary" id="btn-st-scan" type="button">O(1) View-Key Scan</button>
+            </div>
+            <pre class="out" id="out-stealth-comm">Ready — seal an MSCM1 hybrid-PQ envelope, scan with O(1) view key, or verify a single-message arbiter key.</pre>
+          </article>
+
+          <article class="card" id="card-privacy-dial">
+            <div class="card-kicker">3-Axis Freebay Policy · Cryptographic Field Redaction</div>
+            <h3>Wallet Programmable Privacy Dial</h3>
+            <p class="muted">Preview exact disclosed vs. redacted reputation fields before publishing a listing or sending a private quote — proving <strong>0 L1 txids</strong> and <strong>0 trade amounts</strong> leak across every setting.</p>
+            <label class="field">
+              <span>Seller Identity Pubkey (66 hex)</span>
+              <input id="pd-seller-pk" type="text" class="mono" value="02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5" />
+            </label>
+            <div class="row">
+              <label class="field grow">
+                <span>1. Listing Audience</span>
+                <select id="pd-audience">
+                  <option value="public" selected>Public Storefront</option>
+                  <option value="trusted_circle">Trusted Circle (Symmetric Key Commitment)</option>
+                  <option value="direct_subaddress_only">Direct Buyer Subaddress Only (msc1…)</option>
+                </select>
+              </label>
+              <label class="field grow">
+                <span>2. Reputation Disclosure</span>
+                <select id="pd-reputation">
+                  <option value="zero_history">Zero History (Maximum Anonymity)</option>
+                  <option value="threshold_only" selected>Threshold Only (Boolean Attestations)</option>
+                  <option value="curated_blind_reviews">Curated Blind Reviews</option>
+                  <option value="full_passport">Full Pseudonymous Passport</option>
+                </select>
+              </label>
+            </div>
+            <div class="row">
+              <label class="field grow">
+                <span>3. Contact Channel</span>
+                <select id="pd-contact-mode">
+                  <option value="stealth_subaddress_only" selected>Stealth Subaddress Only (Hide .onion)</option>
+                  <option value="stealth_plus_onion">Stealth Subaddress + .onion Endpoint</option>
+                  <option value="arbiter_escrow_only">2-of-3 Escrow Thread Only</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>Min Happy Trades</span>
+                <input id="pd-min-trades" type="number" min="0" value="5" />
+              </label>
+              <label class="field">
+                <span>Min Rating (milli)</span>
+                <input id="pd-min-rating" type="number" min="0" max="5000" value="4500" />
+              </label>
+            </div>
+            <div class="row">
+              <label class="field grow">
+                <span>Circle Name / Direct Buyer <code>msc1...</code></span>
+                <input id="pd-target-param" type="text" class="mono" placeholder="Circle name or buyer msc1... subaddress" />
+              </label>
+              <label class="field grow">
+                <span>Optional Circle Key (64 hex, never echoed)</span>
+                <input id="pd-circle-key" type="password" autocomplete="off" spellcheck="false" class="mono" placeholder="64-hex circle key (committed via SHA3-256)" />
+              </label>
+            </div>
+            <div class="row">
+              <label class="field">
+                <span>Max Blind Reviews</span>
+                <input id="pd-max-reviews" type="number" min="0" max="64" value="3" />
+              </label>
+              <label class="toggle">
+                <input id="pd-include-comments" type="checkbox" />
+                <span>Include Verified Review Comments</span>
+              </label>
+              <label class="toggle">
+                <input id="pd-include-badge" type="checkbox" checked />
+                <span>Include L1 Badge</span>
+              </label>
+            </div>
+            <div class="row">
+              <button class="btn" id="btn-pd-preview" type="button">Preview Disclosed vs. Redacted Fields</button>
+            </div>
+            <pre class="out" id="out-privacy-dial">Select your 3-axis Freebay Privacy Dial policy and click Preview to verify exact field redaction…</pre>
+          </article>
+        </div>
 
         <div class="grid-2">
           <article class="card">

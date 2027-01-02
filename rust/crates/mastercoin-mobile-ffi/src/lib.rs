@@ -33,6 +33,8 @@ use mastercoin_wire::hex;
 use mastercoin_wire::{decode_qsb_address, Address, AddressKind, Network, OutPoint};
 
 mod batcher_bridge;
+mod commerce_bridge;
+mod stealth_comm_bridge;
 
 const ABI_VERSION: u32 = 1;
 const MAX_FFI_INPUT_BYTES: usize = 256 * 1024;
@@ -1625,6 +1627,96 @@ pub extern "C" fn mastercoin_mobile_batcher_auto_split_plan(
     })
 }
 
+#[no_mangle]
+pub extern "C" fn mastercoin_mobile_commerce_evaluate_checkout(
+    params_json: *const c_char,
+) -> *mut c_char {
+    ffi_guard(|| {
+        let s = read_c_str(params_json, "params_json")?;
+        commerce_bridge::commerce_evaluate_checkout_impl(s)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn mastercoin_mobile_commerce_pos_invoice(
+    params_json: *const c_char,
+) -> *mut c_char {
+    ffi_guard(|| {
+        let s = read_c_str(params_json, "params_json")?;
+        commerce_bridge::commerce_pos_invoice_impl(s)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn mastercoin_mobile_commerce_chat_seal(
+    params_json: *const c_char,
+) -> *mut c_char {
+    ffi_guard(|| {
+        let s = read_c_str(params_json, "params_json")?;
+        commerce_bridge::commerce_chat_seal_impl(s)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn mastercoin_mobile_commerce_chat_open(
+    params_json: *const c_char,
+) -> *mut c_char {
+    ffi_guard(|| {
+        let s = read_c_str(params_json, "params_json")?;
+        commerce_bridge::commerce_chat_open_impl(s)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn mastercoin_mobile_commerce_selective_receipt(
+    params_json: *const c_char,
+) -> *mut c_char {
+    ffi_guard(|| {
+        let s = read_c_str(params_json, "params_json")?;
+        commerce_bridge::commerce_selective_receipt_impl(s)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn mastercoin_mobile_stealth_comm_seal(
+    params_json: *const c_char,
+) -> *mut c_char {
+    ffi_guard(|| {
+        let s = read_c_str(params_json, "params_json")?;
+        stealth_comm_bridge::stealth_comm_seal_impl(s)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn mastercoin_mobile_stealth_comm_scan(
+    params_json: *const c_char,
+) -> *mut c_char {
+    ffi_guard(|| {
+        let s = read_c_str_with_limit(params_json, "params_json", 2_621_440)?;
+        stealth_comm_bridge::stealth_comm_scan_impl(s)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn mastercoin_mobile_stealth_comm_audit_open(
+    params_json: *const c_char,
+) -> *mut c_char {
+    ffi_guard(|| {
+        let s = read_c_str(params_json, "params_json")?;
+        stealth_comm_bridge::stealth_comm_audit_open_impl(s)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn mastercoin_mobile_privacy_dial_preview(
+    params_json: *const c_char,
+) -> *mut c_char {
+    ffi_guard(|| {
+        let s = read_c_str(params_json, "params_json")?;
+        stealth_comm_bridge::privacy_dial_preview_impl(s)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2048,5 +2140,926 @@ mod tests {
         );
 
         let _ = wallet_lock_impl(handle);
+    }
+
+    #[test]
+    fn c_abi_commerce_pos_checkout_trust_zero_gas_e2ee_chat_and_selective_receipt() {
+        use mastercoin_escrow::reputation::{ReceiptOutcome, TradeReceipt};
+        use mastercoin_escrow::wot::{AttestationKind, WotAttestation, WotRole};
+
+        // Null pointer & malformed JSON negative cases across all 5 C-ABI entrypoints
+        for f in [
+            mastercoin_mobile_commerce_evaluate_checkout
+                as extern "C" fn(*const c_char) -> *mut c_char,
+            mastercoin_mobile_commerce_pos_invoice,
+            mastercoin_mobile_commerce_chat_seal,
+            mastercoin_mobile_commerce_chat_open,
+            mastercoin_mobile_commerce_selective_receipt,
+        ] {
+            let null_resp = take_c_str(f(std::ptr::null()));
+            assert!(null_resp.contains("\"ok\":false"), "null_resp: {null_resp}");
+            let bad_json = CString::new("{malformed-json").unwrap();
+            let bad_resp = take_c_str(f(bad_json.as_ptr()));
+            assert!(bad_resp.contains("\"ok\":false"), "bad_resp: {bad_resp}");
+        }
+
+        let sk = |seed: u8| -> SecretKey {
+            let mut b = [0u8; 32];
+            b[31] = seed;
+            SecretKey::from_bytes(b, Network::Mainnet).unwrap()
+        };
+        let sk_hex = |seed: u8| -> String {
+            let mut b = [0u8; 32];
+            b[31] = seed;
+            hex::encode(&b)
+        };
+
+        let seed_sk = sk(11);
+        let merchant_sk = sk(22);
+        let buyer_sk = sk(33);
+        let agent_sk = sk(44);
+        let split_sk = sk(55);
+        let now = 1_765_000_000u64;
+
+        let merchant_p2pkh =
+            Address::p2pkh_from_pubkey(&merchant_sk.compressed_pubkey(), Network::Mainnet).encode();
+        let split_p2sh =
+            Address::p2sh_p2wpkh_from_pubkey(&split_sk.compressed_pubkey(), Network::Mainnet)
+                .encode();
+        let mainnet_wpkh =
+            Address::p2wpkh_from_pubkey(&split_sk.compressed_pubkey(), Network::Mainnet).encode();
+
+        // 1. Mobile POS Invoice + SVG QR + Split Conservation + Class C Recipient Safety
+        let pos_req = CString::new(format!(
+            r#"{{
+                "merchant_sk_hex": "{}",
+                "network": "mainnet",
+                "settle_asset": "sUSDT",
+                "amount_decimal": "125.50",
+                "invoice_label": "Mobile POS Counter",
+                "merchant_payout_address": "{}",
+                "now_unix": {},
+                "splits": [
+                    {{"label": "Tip 10%", "recipient_address": "{}", "share_bps": 1000}}
+                ]
+            }}"#,
+            sk_hex(22),
+            merchant_p2pkh,
+            now,
+            split_p2sh
+        ))
+        .unwrap();
+        let pos_resp = take_c_str(mastercoin_mobile_commerce_pos_invoice(pos_req.as_ptr()));
+        assert!(pos_resp.contains("\"ok\":true"), "pos_resp: {pos_resp}");
+        assert!(pos_resp.contains("\"total_amount_atomic\":12550000000"));
+        assert!(pos_resp.contains("\"merchant_net_atomic\":11295000000"));
+        assert!(pos_resp.contains("\"amount_atomic\":1255000000"));
+        assert!(pos_resp.contains("<svg "));
+        assert!(!pos_resp.contains(&sk_hex(22)), "POS response must never leak merchant_sk_hex");
+        let uri = json_str(&pos_resp, "uri").unwrap();
+        assert!(uri.starts_with("mastercoin://pay?"));
+
+        // POS adversarial: ExodusAddress & Mainnet native witness rejected
+        let bad_ex = CString::new(format!(
+            r#"{{"amount_decimal":"10.00","merchant_payout_address":"1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P","now_unix":{now}}}"#
+        ))
+        .unwrap();
+        assert!(take_c_str(mastercoin_mobile_commerce_pos_invoice(bad_ex.as_ptr()))
+            .contains("\"ok\":false"));
+
+        let bad_wit = CString::new(format!(
+            r#"{{"amount_decimal":"10.00","merchant_payout_address":"{mainnet_wpkh}","now_unix":{now}}}"#
+        ))
+        .unwrap();
+        assert!(take_c_str(mastercoin_mobile_commerce_pos_invoice(bad_wit.as_ptr()))
+            .contains("\"ok\":false"));
+
+        // 2. Mobile Checkout Evaluation: Unknown -> BuyerProtection, Trusted + dual-signed -> PayDirect,
+        // Revoked -> BlockedRevoked, Tampered URI signature -> Error!
+        let chk_unknown = CString::new(format!(
+            r#"{{"uri":"{uri}","now_unix":{now},"buyer_pay_asset":"sUSDT","buyer_btc_gas_sats":0}}"#
+        ))
+        .unwrap();
+        let chk1 = take_c_str(mastercoin_mobile_commerce_evaluate_checkout(
+            chk_unknown.as_ptr(),
+        ));
+        assert!(chk1.contains("\"ok\":true"), "chk1: {chk1}");
+        assert!(chk1.contains("\"recommendation\":\"buyer_protection\""));
+        assert!(chk1.contains("\"rail\":\"community_sponsor_zero_btc\""));
+        assert!(chk1.contains("\"user_btc_miner_fee_sats\":0"));
+
+        let vouch = WotAttestation::create_signed(
+            &seed_sk,
+            merchant_sk.compressed_pubkey(),
+            WotRole::Seller,
+            AttestationKind::Vouch { weight: 90 },
+            now,
+            [0x11; 32],
+        )
+        .unwrap();
+
+        let mut dual_rec = TradeReceipt::new(
+            [0xa1; 32],
+            [0xa2; 32],
+            31,
+            1_000_000_000,
+            buyer_sk.compressed_pubkey(),
+            merchant_sk.compressed_pubkey(),
+            agent_sk.compressed_pubkey(),
+            ReceiptOutcome::HappyPath,
+        );
+        dual_rec.sign_as_buyer(&buyer_sk).unwrap();
+        dual_rec.sign_as_seller(&merchant_sk).unwrap();
+
+        let mut seller_only_rec = TradeReceipt::new(
+            [0xb1; 32],
+            [0xb2; 32],
+            31,
+            1_000_000_000,
+            buyer_sk.compressed_pubkey(),
+            merchant_sk.compressed_pubkey(),
+            agent_sk.compressed_pubkey(),
+            ReceiptOutcome::HappyPath,
+        );
+        seller_only_rec.sign_as_seller(&merchant_sk).unwrap();
+
+        let make_signed_badge_json = |holder_sk: &SecretKey,
+                                      net_tag: &str,
+                                      tier: &str,
+                                      min_willets: u64,
+                                      posting_x: [u8; 32]|
+         -> String {
+            let scope = "commerce:seller-badge";
+            let epoch = 1u64;
+            let block_height = 890_500u32;
+            let min_age = 1_008u32;
+            let handle = "verified_vendor";
+            let holder_x = holder_sk.xonly_pubkey();
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"MCBG-L1-V1\x00");
+            buf.extend_from_slice(&(net_tag.len() as u16).to_be_bytes());
+            buf.extend_from_slice(net_tag.as_bytes());
+            buf.extend_from_slice(&(scope.len() as u16).to_be_bytes());
+            buf.extend_from_slice(scope.as_bytes());
+            buf.extend_from_slice(&epoch.to_be_bytes());
+            buf.extend_from_slice(&block_height.to_be_bytes());
+            buf.extend_from_slice(&min_age.to_be_bytes());
+            buf.extend_from_slice(&min_willets.to_be_bytes());
+            buf.extend_from_slice(&(handle.len() as u16).to_be_bytes());
+            buf.extend_from_slice(handle.as_bytes());
+            buf.extend_from_slice(&posting_x);
+            buf.extend_from_slice(&holder_x);
+            let sig = holder_sk.sign_bip340(&sha256(&buf)).unwrap();
+            format!(
+                r#"{{"network_tag":"{net_tag}","scope_id":"{scope}","epoch":{epoch},"block_height":{block_height},"min_age_blocks":{min_age},"tier":"{tier}","handle":"{handle}","holder_pubkey_xonly":"{}","posting_pubkey_xonly":"{}","signature":"{}"}}"#,
+                hex::encode(&holder_x),
+                hex::encode(&posting_x),
+                hex::encode(&sig)
+            )
+        };
+
+        // Adversarial: bare unverified `badge_tier` string MUST fail closed!
+        let chk_bare_badge = CString::new(format!(
+            r#"{{"uri":"{uri}","now_unix":{now},"badge_tier":"Whale"}}"#
+        ))
+        .unwrap();
+        assert!(
+            take_c_str(mastercoin_mobile_commerce_evaluate_checkout(
+                chk_bare_badge.as_ptr()
+            ))
+            .contains("\"ok\":false"),
+            "bare badge_tier must be rejected fail-closed"
+        );
+
+        // Adversarial: forged `signed_badge` signed by another key MUST fail closed!
+        let forged_badge_json = make_signed_badge_json(
+            &agent_sk,
+            "mainnet",
+            "Whale",
+            1_000 * 100_000_000,
+            agent_sk.xonly_pubkey(),
+        );
+        let chk_forged_badge = CString::new(format!(
+            r#"{{"uri":"{uri}","now_unix":{now},"signed_badge":{forged_badge_json}}}"#
+        ))
+        .unwrap();
+        assert!(
+            take_c_str(mastercoin_mobile_commerce_evaluate_checkout(
+                chk_forged_badge.as_ptr()
+            ))
+            .contains("\"ok\":false"),
+            "forged signed_badge must be rejected fail-closed"
+        );
+
+        // Genuine BIP-340 Schnorr signed Veteran badge for `merchant_sk` verifies!
+        let genuine_badge_json = make_signed_badge_json(
+            &merchant_sk,
+            "mainnet",
+            "Veteran",
+            10 * 100_000_000,
+            merchant_sk.xonly_pubkey(),
+        );
+
+        let chk_trusted = CString::new(format!(
+            r#"{{
+                "uri": "{}",
+                "now_unix": {},
+                "signed_badge": {},
+                "buyer_pay_asset": "msc-shielded",
+                "buyer_asset_balance_atomic": "50000000000",
+                "buyer_btc_gas_sats": 0,
+                "trusted_seeds": ["{}"],
+                "wot_bundle_json": "{}",
+                "direct_receipts": [
+                    {{
+                        "funding_txid": "{}",
+                        "settlement_txid": "{}",
+                        "property_id": 31,
+                        "amount": 1000000000,
+                        "buyer_pubkey": "{}",
+                        "seller_pubkey": "{}",
+                        "agent_pubkey": "{}",
+                        "outcome": "happy_path",
+                        "buyer_sig": "{}",
+                        "seller_sig": "{}"
+                    }},
+                    {{
+                        "funding_txid": "{}",
+                        "settlement_txid": "{}",
+                        "property_id": 31,
+                        "amount": 1000000000,
+                        "buyer_pubkey": "{}",
+                        "seller_pubkey": "{}",
+                        "agent_pubkey": "{}",
+                        "outcome": "happy_path",
+                        "seller_sig": "{}"
+                    }}
+                ]
+            }}"#,
+            uri,
+            now,
+            genuine_badge_json,
+            hex::encode(&seed_sk.compressed_pubkey()),
+            json_escape(&vouch.to_json()),
+            hex::encode(&dual_rec.funding_txid),
+            hex::encode(&dual_rec.settlement_txid),
+            hex::encode(&buyer_sk.compressed_pubkey()),
+            hex::encode(&merchant_sk.compressed_pubkey()),
+            hex::encode(&agent_sk.compressed_pubkey()),
+            hex::encode(dual_rec.buyer_sig.as_ref().unwrap()),
+            hex::encode(dual_rec.seller_sig.as_ref().unwrap()),
+            hex::encode(&seller_only_rec.funding_txid),
+            hex::encode(&seller_only_rec.settlement_txid),
+            hex::encode(&buyer_sk.compressed_pubkey()),
+            hex::encode(&merchant_sk.compressed_pubkey()),
+            hex::encode(&agent_sk.compressed_pubkey()),
+            hex::encode(seller_only_rec.seller_sig.as_ref().unwrap()),
+        ))
+        .unwrap();
+        let chk2 = take_c_str(mastercoin_mobile_commerce_evaluate_checkout(
+            chk_trusted.as_ptr(),
+        ));
+        assert!(chk2.contains("\"ok\":true"), "chk2: {chk2}");
+        assert!(chk2.contains("\"recommendation\":\"pay_direct\""));
+        assert!(chk2.contains("\"verified\":true"));
+        assert!(chk2.contains("Veteran [Long-Term MSC]"));
+        assert!(chk2.contains("\"verified_trades\":1"));
+        assert!(chk2.contains("\"rejected_unsigned_receipts\":1"));
+        assert!(chk2.contains("\"rail\":\"zero_fee_batcher_or_shielded_pool\""));
+
+        // Tampered URI checksum/amount rejected fail-closed!
+        let tampered_uri = uri.replacen("amt=12550000000", "amt=100", 1);
+        let chk_bad_uri =
+            CString::new(format!(r#"{{"uri":"{tampered_uri}","now_unix":{now}}}"#)).unwrap();
+        assert!(take_c_str(mastercoin_mobile_commerce_evaluate_checkout(
+            chk_bad_uri.as_ptr()
+        ))
+        .contains("\"ok\":false"));
+
+        // 3 & 4. Mobile E2EE Order Chat seal & open + wrong key & tampered MAC rejection
+        let seal_req = CString::new(format!(
+            r#"{{
+                "sender_sk_hex": "{}",
+                "recipient_pubkey": "{}",
+                "plaintext": "Tracking #MSC-9942-XYZ · Leave at side gate"
+            }}"#,
+            sk_hex(33),
+            hex::encode(&merchant_sk.compressed_pubkey())
+        ))
+        .unwrap();
+        let sealed = take_c_str(mastercoin_mobile_commerce_chat_seal(seal_req.as_ptr()));
+        assert!(sealed.contains("\"ok\":true"), "sealed: {sealed}");
+        assert!(!sealed.contains("Leave at side gate"));
+        assert!(!sealed.contains(&sk_hex(33)));
+
+        let nonce = json_str(&sealed, "nonce").unwrap();
+        let ct_hex = json_str(&sealed, "ciphertext_hex").unwrap();
+        let mac_hex = json_str(&sealed, "mac_hex").unwrap();
+
+        let open_req = CString::new(format!(
+            r#"{{
+                "recipient_sk_hex": "{}",
+                "sender_pubkey": "{}",
+                "recipient_pubkey": "{}",
+                "nonce": "{}",
+                "ciphertext_hex": "{}",
+                "mac_hex": "{}"
+            }}"#,
+            sk_hex(22),
+            hex::encode(&buyer_sk.compressed_pubkey()),
+            hex::encode(&merchant_sk.compressed_pubkey()),
+            nonce,
+            ct_hex,
+            mac_hex
+        ))
+        .unwrap();
+        let opened = take_c_str(mastercoin_mobile_commerce_chat_open(open_req.as_ptr()));
+        assert!(opened.contains("\"ok\":true"), "opened: {opened}");
+        assert_eq!(
+            json_str(&opened, "plaintext").unwrap(),
+            "Tracking #MSC-9942-XYZ · Leave at side gate"
+        );
+
+        // Wrong recipient key fails closed
+        let wrong_key_open = CString::new(format!(
+            r#"{{
+                "recipient_sk_hex": "{}",
+                "sender_pubkey": "{}",
+                "recipient_pubkey": "{}",
+                "nonce": "{}",
+                "ciphertext_hex": "{}",
+                "mac_hex": "{}"
+            }}"#,
+            sk_hex(44),
+            hex::encode(&buyer_sk.compressed_pubkey()),
+            hex::encode(&merchant_sk.compressed_pubkey()),
+            nonce,
+            ct_hex,
+            mac_hex
+        ))
+        .unwrap();
+        assert!(
+            take_c_str(mastercoin_mobile_commerce_chat_open(wrong_key_open.as_ptr()))
+                .contains("\"ok\":false")
+        );
+
+        // Tampered MAC fails constant-time verification
+        let bad_mac = format!(
+            "{:02x}{}",
+            u8::from_str_radix(&mac_hex[0..2], 16).unwrap() ^ 0xff,
+            &mac_hex[2..]
+        );
+        let tampered_open = CString::new(format!(
+            r#"{{
+                "recipient_sk_hex": "{}",
+                "sender_pubkey": "{}",
+                "recipient_pubkey": "{}",
+                "nonce": "{}",
+                "ciphertext_hex": "{}",
+                "mac_hex": "{}"
+            }}"#,
+            sk_hex(22),
+            hex::encode(&buyer_sk.compressed_pubkey()),
+            hex::encode(&merchant_sk.compressed_pubkey()),
+            nonce,
+            ct_hex,
+            bad_mac
+        ))
+        .unwrap();
+        assert!(
+            take_c_str(mastercoin_mobile_commerce_chat_open(tampered_open.as_ptr()))
+                .contains("\"ok\":false")
+        );
+
+        // 5. Mobile Selective-Disclosure Merkle Warranty/Tax Receipt Proof:
+        //    MUST fail closed without real funding_outpoint + dual-signed settlement_receipt +
+        //    explicit caller-pinned witness & receipt-signer keys!
+        let sr_unpaid = CString::new(format!(
+            r#"{{
+                "order_id": "ord-warranty-77",
+                "merchant_label": "Sovereign Audio Lab",
+                "merchant_pubkey": "{}",
+                "property_id": 31,
+                "asset_symbol": "sUSDT",
+                "amount_decimal": "399.00",
+                "now_unix": {}
+            }}"#,
+            hex::encode(&merchant_sk.compressed_pubkey()),
+            now
+        ))
+        .unwrap();
+        assert!(
+            take_c_str(mastercoin_mobile_commerce_selective_receipt(sr_unpaid.as_ptr()))
+                .contains("\"ok\":false"),
+            "receipt without funding/settlement proof and pinned witness must fail closed"
+        );
+
+        let witness_sk = sk(66);
+        let signer_sk = sk(77);
+        let funding_txid = [0x5au8; 32];
+        let mut direct_paid = mastercoin_escrow::reputation::DirectTradeReceipt::new_direct_payment(
+            funding_txid,
+            31,
+            39_900_000_000,
+            buyer_sk.compressed_pubkey(),
+            merchant_sk.compressed_pubkey(),
+        );
+        direct_paid.sign_as_seller(&merchant_sk).unwrap();
+
+        // Seller-only (missing buyer sig) settlement_receipt MUST fail closed!
+        let sr_unsigned_buyer = CString::new(format!(
+            r#"{{
+                "order_id": "ord-warranty-77",
+                "merchant_label": "Sovereign Audio Lab",
+                "merchant_pubkey": "{}",
+                "property_id": 31,
+                "asset_symbol": "sUSDT",
+                "amount_decimal": "399.00",
+                "funding_txid": "{}",
+                "funding_vout": 2,
+                "witness_sk_hex": "{}",
+                "receipt_signer_sk_hex": "{}",
+                "trusted_witness_pubkey": "{}",
+                "trusted_receipt_signer_pubkey": "{}",
+                "settlement_receipt": {{
+                    "mode": "direct_payment",
+                    "payment_txid": "{}",
+                    "property_id": 31,
+                    "amount": 39900000000,
+                    "buyer_pubkey": "{}",
+                    "seller_pubkey": "{}",
+                    "outcome": "happy_path",
+                    "seller_sig": "{}"
+                }},
+                "now_unix": {}
+            }}"#,
+            hex::encode(&merchant_sk.compressed_pubkey()),
+            hex::encode(&funding_txid),
+            sk_hex(66),
+            sk_hex(77),
+            hex::encode(&witness_sk.compressed_pubkey()),
+            hex::encode(&signer_sk.compressed_pubkey()),
+            hex::encode(&funding_txid),
+            hex::encode(&buyer_sk.compressed_pubkey()),
+            hex::encode(&merchant_sk.compressed_pubkey()),
+            hex::encode(direct_paid.seller_sig.as_ref().unwrap()),
+            now
+        ))
+        .unwrap();
+        assert!(take_c_str(mastercoin_mobile_commerce_selective_receipt(
+            sr_unsigned_buyer.as_ptr()
+        ))
+        .contains("\"ok\":false"));
+
+        // Now add buyer signature -> genuine dual-signed settlement receipt!
+        direct_paid.sign_as_buyer(&buyer_sk).unwrap();
+        let valid_settlement_json = format!(
+            r#"{{
+                "mode": "direct_payment",
+                "payment_txid": "{}",
+                "property_id": 31,
+                "amount": 39900000000,
+                "buyer_pubkey": "{}",
+                "seller_pubkey": "{}",
+                "outcome": "happy_path",
+                "buyer_sig": "{}",
+                "seller_sig": "{}"
+            }}"#,
+            hex::encode(&funding_txid),
+            hex::encode(&buyer_sk.compressed_pubkey()),
+            hex::encode(&merchant_sk.compressed_pubkey()),
+            hex::encode(direct_paid.buyer_sig.as_ref().unwrap()),
+            hex::encode(direct_paid.seller_sig.as_ref().unwrap()),
+        );
+
+        let sr_req = CString::new(format!(
+            r#"{{
+                "order_id": "ord-warranty-77",
+                "merchant_label": "Sovereign Audio Lab",
+                "merchant_pubkey": "{}",
+                "property_id": 31,
+                "asset_symbol": "sUSDT",
+                "amount_decimal": "399.00",
+                "captured_fee_atomic": 199500000,
+                "funding_txid": "{}",
+                "funding_vout": 2,
+                "witness_sk_hex": "{}",
+                "receipt_signer_sk_hex": "{}",
+                "trusted_witness_pubkey": "{}",
+                "trusted_receipt_signer_pubkey": "{}",
+                "settlement_receipt": {},
+                "sibling_amounts_atomic": [100000000, 250000000, 900000000],
+                "now_unix": {}
+            }}"#,
+            hex::encode(&merchant_sk.compressed_pubkey()),
+            hex::encode(&funding_txid),
+            sk_hex(66),
+            sk_hex(77),
+            hex::encode(&witness_sk.compressed_pubkey()),
+            hex::encode(&signer_sk.compressed_pubkey()),
+            valid_settlement_json,
+            now
+        ))
+        .unwrap();
+        let sr_resp =
+            take_c_str(mastercoin_mobile_commerce_selective_receipt(sr_req.as_ptr()));
+        assert!(sr_resp.contains("\"ok\":true"), "sr_resp: {sr_resp}");
+        assert!(sr_resp.contains("\"offline_verified\":true"));
+        assert!(sr_resp.contains("\"wallet_balance_exposed\":false"));
+        assert!(sr_resp.contains("\"total_journal_entries\":4"));
+        assert!(sr_resp.contains("\"disclosed_entries_count\":1"));
+        assert!(sr_resp.contains("\"sibling_orders_hidden\":3"));
+        assert!(sr_resp.contains(&format!("\"funding_txid\":\"{}\"", hex::encode(&funding_txid))));
+        assert!(sr_resp.contains("Paid 399.00000000 sUSDT to Sovereign Audio Lab"));
+
+        // Mismatched caller-pinned trusted_witness_pubkey fails offline verification!
+        let sr_bad_witness = CString::new(format!(
+            r#"{{
+                "order_id": "ord-warranty-77",
+                "merchant_label": "Sovereign Audio Lab",
+                "merchant_pubkey": "{}",
+                "property_id": 31,
+                "amount_decimal": "399.00",
+                "funding_txid": "{}",
+                "funding_vout": 2,
+                "witness_sk_hex": "{}",
+                "receipt_signer_sk_hex": "{}",
+                "trusted_witness_pubkey": "{}",
+                "trusted_receipt_signer_pubkey": "{}",
+                "settlement_receipt": {},
+                "now_unix": {}
+            }}"#,
+            hex::encode(&merchant_sk.compressed_pubkey()),
+            hex::encode(&funding_txid),
+            sk_hex(66),
+            sk_hex(77),
+            hex::encode(&agent_sk.compressed_pubkey()),
+            hex::encode(&signer_sk.compressed_pubkey()),
+            valid_settlement_json,
+            now
+        ))
+        .unwrap();
+        assert!(take_c_str(mastercoin_mobile_commerce_selective_receipt(
+            sr_bad_witness.as_ptr()
+        ))
+        .contains("\"ok\":false"));
+
+        // Mismatched expected_signer_pubkey fails offline verification!
+        let sr_bad_signer = CString::new(format!(
+            r#"{{
+                "order_id": "ord-warranty-77",
+                "merchant_label": "Sovereign Audio Lab",
+                "merchant_pubkey": "{}",
+                "property_id": 31,
+                "amount_decimal": "399.00",
+                "funding_txid": "{}",
+                "funding_vout": 2,
+                "witness_sk_hex": "{}",
+                "receipt_signer_sk_hex": "{}",
+                "trusted_witness_pubkey": "{}",
+                "expected_signer_pubkey": "{}",
+                "settlement_receipt": {},
+                "now_unix": {}
+            }}"#,
+            hex::encode(&merchant_sk.compressed_pubkey()),
+            hex::encode(&funding_txid),
+            sk_hex(66),
+            sk_hex(77),
+            hex::encode(&witness_sk.compressed_pubkey()),
+            hex::encode(&agent_sk.compressed_pubkey()),
+            valid_settlement_json,
+            now
+        ))
+        .unwrap();
+        assert!(take_c_str(mastercoin_mobile_commerce_selective_receipt(
+            sr_bad_signer.as_ptr()
+        ))
+        .contains("\"ok\":false"));
+    }
+
+    #[test]
+    fn c_abi_stealth_comm_mscm1_seal_o1_scan_audit_open_and_privacy_dial() {
+        use mastercoin_escrow::reputation::ReceiptOutcome;
+        use mastercoin_escrow::wot::{
+            AnonymousReview, AttestationKind, BlindReviewToken, BlindedTradeProof, IdentityCard,
+            WotAttestation, WotRole,
+        };
+        use mastercoin_shielded::subaddress::{ShieldedNetwork, SubaddressWallet};
+
+        // 1. Null-pointer, malformed-JSON, and input-ceiling enforcement on all 4 entrypoints
+        let oversized_256k =
+            CString::new(format!(r#"{{"pad":"{}"}}"#, "a".repeat(MAX_FFI_INPUT_BYTES + 16)))
+                .unwrap();
+        let oversized_scan =
+            CString::new(format!(r#"{{"pad":"{}"}}"#, "a".repeat(2_621_440 + 16))).unwrap();
+        for (f, over_payload) in [
+            (
+                mastercoin_mobile_stealth_comm_seal as extern "C" fn(*const c_char) -> *mut c_char,
+                &oversized_256k,
+            ),
+            (mastercoin_mobile_stealth_comm_scan, &oversized_scan),
+            (mastercoin_mobile_stealth_comm_audit_open, &oversized_256k),
+            (mastercoin_mobile_privacy_dial_preview, &oversized_256k),
+        ] {
+            let null_resp = take_c_str(f(std::ptr::null()));
+            assert!(null_resp.contains("\"ok\":false"), "null_resp: {null_resp}");
+
+            let bad_json = CString::new("{unterminated").unwrap();
+            let bad_resp = take_c_str(f(bad_json.as_ptr()));
+            assert!(bad_resp.contains("\"ok\":false"), "bad_resp: {bad_resp}");
+
+            let over_resp = take_c_str(f(over_payload.as_ptr()));
+            assert!(
+                over_resp.contains("\"ok\":false") && over_resp.contains("exceeds maximum size"),
+                "over_resp: {over_resp}"
+            );
+        }
+
+        // 2. Derive buyer & seller PQ subaddresses + exported read-only SubaddressViewKey
+        let buyer_seed = [0x37u8; 32];
+        let seller_seed = [0x48u8; 32];
+        let stranger_seed = [0x59u8; 32];
+
+        let mut buyer_wallet = SubaddressWallet::from_seed(&buyer_seed).unwrap();
+        let mut seller_wallet = SubaddressWallet::from_seed(&seller_seed).unwrap();
+        let stranger_wallet = SubaddressWallet::from_seed(&stranger_seed).unwrap();
+
+        let buyer_reply = buyer_wallet
+            .subaddress(SubaddressIndex::new(0, 2))
+            .unwrap()
+            .encode_unified_for_network(ShieldedNetwork::Mainnet)
+            .unwrap();
+        let seller_sub = seller_wallet
+            .subaddress(SubaddressIndex::new(1, 5))
+            .unwrap()
+            .encode_unified_for_network(ShieldedNetwork::Signet)
+            .unwrap();
+        let stranger_sub = stranger_wallet
+            .primary_subaddress()
+            .unwrap()
+            .encode_unified_for_network(ShieldedNetwork::Regtest)
+            .unwrap();
+
+        let thread_hex = hex::encode(&[0xABu8; 32]);
+
+        // Seal message #1 to seller_sub (tmsc1...) authenticated with buyer's SubaddressSpendKey (0, 2)
+        let seal1_req = CString::new(format!(
+            r#"{{
+                "recipient_subaddress": "{}",
+                "thread_id_hex": "{}",
+                "seq": 1,
+                "sent_at_unix": 1765000100,
+                "kind": "inquiry",
+                "reply_subaddress": "{}",
+                "body": "Mobile Freebay inquiry:\n\tDo you have 4 units ready to ship?",
+                "bucket_bytes": 2048,
+                "auth_mode": "subaddress_spend_key",
+                "wallet_seed_hex": "{}",
+                "sender_account": 0,
+                "sender_index": 2
+            }}"#,
+            seller_sub,
+            thread_hex,
+            buyer_reply,
+            hex::encode(&buyer_seed),
+        ))
+        .unwrap();
+        let seal1_resp = take_c_str(mastercoin_mobile_stealth_comm_seal(seal1_req.as_ptr()));
+        assert!(seal1_resp.contains("\"ok\":true"), "seal1_resp: {seal1_resp}");
+        assert!(seal1_resp.contains("\"bucket_bytes\":2048"));
+        assert!(seal1_resp.contains("\"recipient_network\":\"signet\""));
+        assert!(
+            !seal1_resp.contains(&hex::encode(&buyer_seed)),
+            "seal response must NEVER leak wallet_seed_hex"
+        );
+        let env1_hex = json_str(&seal1_resp, "envelope_hex").unwrap();
+        let audit1_hex = json_str(&seal1_resp, "msg_audit_key_hex").unwrap();
+
+        // Seal message #2 to stranger_sub (non-owned relative to seller!)
+        let seal_foreign_req = CString::new(format!(
+            r#"{{
+                "recipient_subaddress": "{}",
+                "thread_id_hex": "{}",
+                "seq": 2,
+                "sent_at_unix": 1765000200,
+                "kind": "order_chat",
+                "body": "Foreign message for stranger",
+                "auth_mode": "anonymous"
+            }}"#,
+            stranger_sub, thread_hex,
+        ))
+        .unwrap();
+        let seal_foreign_resp =
+            take_c_str(mastercoin_mobile_stealth_comm_seal(seal_foreign_req.as_ptr()));
+        assert!(seal_foreign_resp.contains("\"ok\":true"));
+        let env_foreign_hex = json_str(&seal_foreign_resp, "envelope_hex").unwrap();
+
+        // 3. O(1) batch scan using ONLY exported SubaddressViewKey (never passing seller_seed!)
+        let seller_vk = seller_wallet.export_view_key().unwrap();
+        let scan_req = CString::new(format!(
+            r#"{{
+                "spend_pk_hex": "{}",
+                "view_sk_hex": "{}",
+                "view_prf_key_hex": "{}",
+                "envelopes_hex": ["{}", "{}", "{}"]
+            }}"#,
+            hex::encode(&seller_vk.spend_pk),
+            hex::encode(&seller_vk.view_sk_bytes()),
+            hex::encode(seller_vk.view_prf_key_bytes()),
+            env_foreign_hex,
+            env1_hex,
+            env1_hex,
+        ))
+        .unwrap();
+        let scan_resp = take_c_str(mastercoin_mobile_stealth_comm_scan(scan_req.as_ptr()));
+        assert!(scan_resp.contains("\"ok\":true"), "scan_resp: {scan_resp}");
+        assert!(scan_resp.contains("\"scanned_count\":3"));
+        assert!(scan_resp.contains("\"matched_count\":1"));
+        assert!(scan_resp.contains("\"non_owned_skipped\":1"));
+        assert!(scan_resp.contains("\"duplicate_skipped\":1"));
+        assert!(
+            scan_resp.contains("\"mlkem_decaps_performed\":1"),
+            "only the 1 owned non-duplicate envelope may trigger ML-KEM-768 decaps: {scan_resp}"
+        );
+        assert!(scan_resp.contains("\"reply_matches_sender_spend_pk\":true"));
+        assert!(!scan_resp.contains(&hex::encode(&seller_vk.view_sk_bytes())));
+
+        // 4. Single-message arbiter audit-open unlocks env1, fails closed on env_foreign & tampered env1
+        let audit_ok_req = CString::new(format!(
+            r#"{{"envelope_hex":"{}","msg_audit_key_hex":"{}"}}"#,
+            env1_hex, audit1_hex
+        ))
+        .unwrap();
+        let audit_ok = take_c_str(mastercoin_mobile_stealth_comm_audit_open(
+            audit_ok_req.as_ptr(),
+        ));
+        assert!(audit_ok.contains("\"ok\":true"), "audit_ok: {audit_ok}");
+        assert!(audit_ok.contains("\"disclosure_scope\":\"single_message_only\""));
+        assert!(audit_ok.contains("Do you have 4 units ready to ship?"));
+
+        let audit_other_req = CString::new(format!(
+            r#"{{"envelope_hex":"{}","msg_audit_key_hex":"{}"}}"#,
+            env_foreign_hex, audit1_hex
+        ))
+        .unwrap();
+        assert!(
+            take_c_str(mastercoin_mobile_stealth_comm_audit_open(
+                audit_other_req.as_ptr()
+            ))
+            .contains("\"ok\":false"),
+            "audit key must NOT unlock any other message"
+        );
+
+        // 1-bit tamper on ciphertext fails closed!
+        let mut tampered_bytes = hex::decode(&env1_hex).unwrap();
+        let last = tampered_bytes.len() - 1;
+        tampered_bytes[last] ^= 0x01;
+        let tampered_req = CString::new(format!(
+            r#"{{"envelope_hex":"{}","msg_audit_key_hex":"{}"}}"#,
+            hex::encode(&tampered_bytes),
+            audit1_hex
+        ))
+        .unwrap();
+        assert!(take_c_str(mastercoin_mobile_stealth_comm_audit_open(
+            tampered_req.as_ptr()
+        ))
+        .contains("\"ok\":false"));
+
+        // 5. Mobile 3-Axis Privacy Dial Preview (ThresholdOnly + CuratedBlindReviews + ZeroHistory)
+        let sk = |b: u8| -> SecretKey {
+            let mut arr = [0u8; 32];
+            arr[31] = b;
+            SecretKey::from_bytes(arr, Network::Mainnet).unwrap()
+        };
+        let seed_sk = sk(10);
+        let seller_id_sk = sk(20);
+        let buyer_id_sk = sk(30);
+        let arbiter_sk = sk(40);
+        let nonce_sk = sk(61);
+        let reviewer_sk = sk(71);
+        let now = 1_765_000_000u64;
+
+        let card = IdentityCard::create_signed(
+            &seller_id_sk,
+            WotRole::Seller,
+            "Mobile Craft Studio".to_string(),
+            Some("mobilecraftxyz.onion:9000".to_string()),
+            None,
+            0,
+            None,
+            now,
+        )
+        .unwrap();
+        let vouch_seller = WotAttestation::create_signed(
+            &seed_sk,
+            seller_id_sk.compressed_pubkey(),
+            WotRole::Seller,
+            AttestationKind::Vouch { weight: 90 },
+            now,
+            [0x11; 32],
+        )
+        .unwrap();
+        let vouch_buyer = WotAttestation::create_signed(
+            &seed_sk,
+            buyer_id_sk.compressed_pubkey(),
+            WotRole::Arbiter,
+            AttestationKind::Vouch { weight: 80 },
+            now,
+            [0x12; 32],
+        )
+        .unwrap();
+        let vouch_arb = WotAttestation::create_signed(
+            &seed_sk,
+            arbiter_sk.compressed_pubkey(),
+            WotRole::Arbiter,
+            AttestationKind::Vouch { weight: 85 },
+            now,
+            [0x13; 32],
+        )
+        .unwrap();
+        let tp = BlindedTradeProof::create_signed(
+            &buyer_id_sk,
+            seller_id_sk.compressed_pubkey(),
+            WotRole::Seller,
+            [0x99; 32],
+            1,
+            ReceiptOutcome::HappyPath,
+            now,
+        )
+        .unwrap();
+
+        let token_id = [0xAA; 32];
+        let mut alpha = [0u8; 32];
+        alpha[31] = 7;
+        let mut beta = [0u8; 32];
+        beta[31] = 8;
+        let (r_prime, blinded_c) = BlindReviewToken::prepare_blind_request(
+            &arbiter_sk.compressed_pubkey(),
+            &seller_id_sk.compressed_pubkey(),
+            WotRole::Seller,
+            &token_id,
+            &reviewer_sk.compressed_pubkey(),
+            &nonce_sk.compressed_pubkey(),
+            &alpha,
+            &beta,
+        )
+        .unwrap();
+        let blind_s =
+            BlindReviewToken::issue_blind_signature(&arbiter_sk, nonce_sk, &blinded_c).unwrap();
+        let tok = BlindReviewToken::finalize_unblinded(
+            arbiter_sk.compressed_pubkey(),
+            seller_id_sk.compressed_pubkey(),
+            WotRole::Seller,
+            token_id,
+            reviewer_sk.compressed_pubkey(),
+            r_prime,
+            &blind_s,
+            &alpha,
+        )
+        .unwrap();
+        let comment_text = "Super fast mobile stealth checkout";
+        let comment_hash = sha256(comment_text.as_bytes());
+        let rev = AnonymousReview::create_signed(&reviewer_sk, tok, 5, comment_hash, now).unwrap();
+
+        let bundle = format!(
+            r#"{{"schema":"mastercoin-wot-bundle-v1","artifacts":[{},{},{},{},{},{}]}}"#,
+            card.to_json(),
+            vouch_seller.to_json(),
+            vouch_buyer.to_json(),
+            vouch_arb.to_json(),
+            tp.to_json(),
+            rev.to_json(),
+        );
+
+        let dial_req = CString::new(format!(
+            r#"{{
+                "seller_pubkey": "{}",
+                "audience": "trusted_circle",
+                "circle_name": "Signal Circle",
+                "circle_key_hex": "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff",
+                "reputation": "threshold_only",
+                "min_happy_trades": 1,
+                "min_avg_rating_milli": 4800,
+                "include_l1_badge": true,
+                "l1_badge_tier": "Veteran",
+                "trusted_seeds": ["{}"],
+                "wot_bundle_json": "{}"
+            }}"#,
+            hex::encode(&seller_id_sk.compressed_pubkey()),
+            hex::encode(&seed_sk.compressed_pubkey()),
+            json_escape(&bundle),
+        ))
+        .unwrap();
+        let dial_resp = take_c_str(mastercoin_mobile_privacy_dial_preview(dial_req.as_ptr()));
+        assert!(dial_resp.contains("\"ok\":true"), "dial_resp: {dial_resp}");
+        assert!(dial_resp.contains("\"meets_min_happy_trades\":true"));
+        assert!(dial_resp.contains("\"meets_min_rating\":true"));
+        assert!(dial_resp.contains("\"disclosed_txids_count\":0"));
+        assert!(dial_resp.contains("\"disclosed_amounts_count\":0"));
+        assert!(dial_resp.contains("\"disclosed_reviews\":[]"));
+        assert!(
+            !dial_resp.contains("11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff"),
+            "circle_key_hex secret must never appear in dial preview"
+        );
     }
 }
