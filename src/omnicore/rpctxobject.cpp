@@ -210,10 +210,12 @@ int populateRPCShieldedTransferObject(const uint256& txid, UniValue& txobj)
     }
     blockHeight = recordedBlock;
     int confirmations = 0;
-    if (omniValidationInterface) {
-        const bool fBlockInActiveChain = blockHeight > 0 && GetActiveChain()[blockHeight] != nullptr;
-        confirmations = GetTxConfirmations(blockHeight, GetHeight(), fBlockInActiveChain);
-    }
+    int activeChainHeight = 0;
+    uint256 activeBlockHash;
+    int64_t activeBlockTime = 0;
+    const bool fBlockInActiveChain =
+        blockHeight > 0 && GetCanonicalActiveBlockInfo(blockHeight, activeChainHeight, activeBlockHash, activeBlockTime);
+    confirmations = GetTxConfirmations(blockHeight, activeChainHeight, fBlockInActiveChain);
     const bool decoded = populateRPCShieldedTransferObject(*tx, blockHeight, confirmations, valid, txobj);
     if (!decoded) {
         // Verified recorded carrier with a malformed wire: describe
@@ -268,12 +270,18 @@ int populateRPCTransactionObject(const CTransaction& tx, std::vector<PrevTxsEntr
 
     const uint256& txid = tx.GetHash();
     // The transaction only has confirmations if its block is part of the
-    // active chain; a block orphaned by a reorganisation, or no block at
-    // all (unconfirmed), yields 0 confirmations (#244). The block fields
-    // below are gated on confirmations, so they are not populated from a
-    // different block of the active chain either.
-    const bool fBlockInActiveChain = blockHeight > 0 && GetActiveChain()[blockHeight] != nullptr;
-    confirmations = GetTxConfirmations(blockHeight, GetHeight(), fBlockInActiveChain);
+    // active chain; a block orphaned by a reorganisation (including
+    // invalidateblock before Omni's deferred rewind runs on the next
+    // BlockConnected), or no block at all (unconfirmed), yields 0
+    // confirmations (#244). Query Bitcoin Core's live active chain so both
+    // active-chain membership and tip height reflect disconnected blocks
+    // immediately.
+    int activeChainHeight = 0;
+    uint256 activeBlockHash;
+    int64_t activeBlockTime = 0;
+    const bool fBlockInActiveChain =
+        blockHeight > 0 && GetCanonicalActiveBlockInfo(blockHeight, activeChainHeight, activeBlockHash, activeBlockTime);
+    confirmations = GetTxConfirmations(blockHeight, activeChainHeight, fBlockInActiveChain);
 
     // DEx BTC payment needs special handling since it's not actually an Omni message - handle and return
     if (parseRC > 0) {
@@ -294,9 +302,8 @@ int populateRPCTransactionObject(const CTransaction& tx, std::vector<PrevTxsEntr
         txobj.pushKV("type", "DEx Purchase");
         txobj.pushKV("sendingaddress", TryEncodeOmniAddress(tmpBuyer));
         txobj.pushKV("purchases", purchases);
-        auto blockIndex = GetActiveChain()[blockHeight];
-        txobj.pushKV("blockhash", blockIndex->GetBlockHash().GetHex());
-        txobj.pushKV("blocktime", blockIndex->GetBlockTime());
+        txobj.pushKV("blockhash", activeBlockHash.GetHex());
+        txobj.pushKV("blocktime", activeBlockTime);
         txobj.pushKV("block", blockHeight);
         txobj.pushKV("confirmations", confirmations);
         return 0;
@@ -341,9 +348,8 @@ int populateRPCTransactionObject(const CTransaction& tx, std::vector<PrevTxsEntr
         if (!valid) {
             txobj.pushKV("invalidreason", pDbTransaction->FetchInvalidReason(txid));
         }
-        auto blockIndex = GetActiveChain()[blockHeight];
-        txobj.pushKV("blockhash", blockIndex->GetBlockHash().GetHex());
-        txobj.pushKV("blocktime", blockIndex->GetBlockTime());
+        txobj.pushKV("blockhash", activeBlockHash.GetHex());
+        txobj.pushKV("blocktime", activeBlockTime);
         txobj.pushKV("positioninblock", positionInBlock);
     }
     if (confirmations != 0) {

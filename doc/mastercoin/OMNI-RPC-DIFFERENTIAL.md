@@ -39,8 +39,10 @@ mastercoin-core built from the PR head, each on regtest, and feeds both the
 same scenario. Identical deterministic private keys are imported on both
 nodes, but the nodes are independent, so raw txids and block hashes differ.
 The harness keeps a per-node mapping from logical scenario steps
-(`issuance_managed`, `grant`, `enable_freezing`, `freeze`, `simple_send`,
-`funded_send`, `unfreeze`, `issuance_fixed`, `plain_btc`) and block heights
+(`issuance_managed`, `grant`, `enable_freezing`, `freeze`,
+`simple_send_frozen`, `unfreeze`, `simple_send`, `funded_send`,
+`issuance_fixed`, `simple_send_indiv`, `trade`, `funded_send_topup`,
+`simple_send_pending`, `multi_a`, `multi_b`, `plain_btc`) and block heights
 to the identifiers that node actually created, and normalizes only those
 proven correspondences (`normalize_identifiers`/`build_id_map` in the
 harness). Transaction content, amounts, types, order, fees and validity are
@@ -49,10 +51,12 @@ Only timing fields (`blocktime`, `time`, `timereceived`) are exempt from
 value comparison; their types are still compared, a zero/negative
 regression still fails, and `confirmations` is compared exactly. Error
 codes are compared exactly; error-message wording is tolerated only for
-`RPC_TYPE_ERROR` (`-3`), because Omni 0.12.0.1 (Bitcoin Core 0.20) and
-mastercoin-core (Core 24.1) phrase JSON type errors differently (observed
-in run 52939945571). All domain error messages (`-5`, `-8`, ...) are
-compared exactly.
+genuine `UniValue` / `RPCTypeCheck` JSON type mismatches (`RPC_MISC_ERROR`
+`-1` from `UniValue::checkType` or `RPC_TYPE_ERROR` `-3` from
+`RPCTypeCheck`) where both messages match the Core 0.20 / Core 24.1 JSON
+type-error templates and name the same expected JSON type. All domain error
+messages (including `-1` help/range strings, `-3` `"Invalid amount"`, `-5`,
+`-8`, ...) are compared verbatim.
 
 Covered RPCs (19): `omni_getbalance`, `omni_getallbalancesforaddress`,
 `omni_getallbalancesforid`, `omni_getwalletbalances`, `omni_gettransaction`,

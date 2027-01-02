@@ -20,16 +20,14 @@
       "kind": "value",
       "path_suffix": ".fee",
       "where_txid": "<txid:funded_send>",
-      "inputs": [],
-      "_reason": "Difference #36 in doc/mastercoin/OMNI-RPC-DIFFERENTIAL.md: the same class-2 funded_send BTC fee as #35, seen through omni_listtransactions. Bound to the funded_send element by its normalized txid at any list position; a fee difference on any other transaction still fails."
+      "_reason": "Difference #36 in doc/mastercoin/OMNI-RPC-DIFFERENTIAL.md: the same class-2 funded_send BTC fee as #35, seen through omni_listtransactions (unfiltered or address/pagination-filtered). Bound to the funded_send element by its normalized txid at any list position; a fee difference on any other transaction still fails."
     },
     {
       "rpc": "omni_listtransactions",
       "kind": "value",
       "path_suffix": ".fee",
       "where_txid": "<txid:funded_send_topup>",
-      "inputs": [],
-      "_reason": "Same class-2 funded_send_topup BTC fee as the omni_gettransaction entry above, seen through omni_listtransactions. Bound to the funded_send_topup element by its normalized txid at any list position."
+      "_reason": "Same class-2 funded_send_topup BTC fee as the omni_gettransaction entry above, seen through omni_listtransactions (unfiltered or address/pagination-filtered). Bound to the funded_send_topup element by its normalized txid at any list position."
     }
   ]
 }

@@ -43,26 +43,39 @@ VOLATILE_KEYS = {"blocktime", "time", "timereceived"}
 
 TXID_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
-# Keyword groups for error-message categorisation. Omni 0.12.0.1 sits on
-# Bitcoin Core 0.20 and mastercoin-core on Core 24.1, so the *wording* of
-# an RPC error (in particular JSON/RPC type errors) differs between the
-# nodes while the error code is the semantic, comparable part. Two
-# messages are treated as the same error only when their codes are
-# already equal and both messages fall in one common group below; a
-# message pair in no common group is still reported as a difference.
-_ERROR_MESSAGE_GROUPS = (
-    frozenset({"type", "expected", "json", "number", "string", "text",
-               "integer", "boolean"}),
-    frozenset({"omni", "transaction"}),
-    frozenset({"invalid", "address"}),
-    frozenset({"amount", "property", "balance", "fee"}),
+# JSON type-error phrasing patterns across Bitcoin Core 0.20 (upstream Omni
+# Core v0.12.0.1) and Core 24.1 (mastercoin-core). UniValue::get_* / checkType
+# throws std::runtime_error, which CRPCTable::execute wraps as RPC_MISC_ERROR
+# (-1), while RPCTypeCheck raises RPC_TYPE_ERROR (-3). Two error messages are
+# treated as the same JSON type error only when their error codes match (-1 or
+# -3), both messages match a Core/UniValue type-error template below, and both
+# templates name the same expected JSON type; every domain error (including -1
+# help strings or -3 "Invalid amount") is compared verbatim.
+_JSON_TYPE_ERROR_RES = (
+    re.compile(r"^JSON value is not an? (string|integer|number|boolean|bool|object|array) as expected$"),
+    re.compile(r"^JSON value of type [a-z]+ is not of expected type (string|integer|number|boolean|bool|object|array)$"),
+    re.compile(r"^Expected type (string|integer|number|boolean|bool|object|array)\b"),
+    re.compile(r"^JSON type is not: expected (string|integer|number|boolean|bool|object|array)$"),
 )
+_JSON_TYPE_ALIASES = {"integer": "number", "boolean": "bool"}
 
 
-def _same_error_category(a, b):
-    wa = set(re.findall(r"[a-z]+", a.lower()))
-    wb = set(re.findall(r"[a-z]+", b.lower()))
-    return any(wa & group and wb & group for group in _ERROR_MESSAGE_GROUPS)
+def _expected_json_type(msg):
+    if not isinstance(msg, str):
+        return None
+    for pat in _JSON_TYPE_ERROR_RES:
+        m = pat.match(msg.strip())
+        if m:
+            raw = m.group(1)
+            return _JSON_TYPE_ALIASES.get(raw, raw)
+    return None
+
+
+def _is_json_type_error_pair(error_code, a, b):
+    if error_code not in (-1, -3):
+        return False
+    exp_a = _expected_json_type(a)
+    return exp_a is not None and exp_a == _expected_json_type(b)
 
 
 def normalize_identifiers(value, id_map):
@@ -258,12 +271,14 @@ def compare_call(rpc, inputs, up, mc):
             diffs.append({"rpc": rpc, "kind": "error_code", "inputs": inputs,
                           "upstream": up["error_code"], "mastercoin": mc["error_code"]})
         # Error codes are compared exactly above. Message wording is
-        # tolerated only for RPC_TYPE_ERROR (-3), where Core 0.20 and
-        # 24.1 phrase JSON type errors differently. Every domain error
-        # (-5, -8, ...) is compared exactly: distinct PopulateFailure
-        # and validation messages must not be conflated by a shared word.
-        tolerated = (up["error_code"] == -3
-                     and _same_error_category(up["error_message"], mc["error_message"]))
+        # tolerated only for genuine UniValue / RPCTypeCheck JSON type
+        # mismatches (RPC_MISC_ERROR -1 from UniValue::checkType or
+        # RPC_TYPE_ERROR -3 from RPCTypeCheck) that name the same expected
+        # JSON type. Every domain error (-1 help/out-of-range, -3 "Invalid
+        # amount", -5, -8, ...) is compared verbatim.
+        tolerated = _is_json_type_error_pair(up["error_code"],
+                                             up["error_message"],
+                                             mc["error_message"])
         if up["error_message"] != mc["error_message"] and not tolerated:
             diffs.append({"rpc": rpc, "kind": "error_message", "inputs": inputs,
                           "error_code": up["error_code"],
@@ -432,7 +447,7 @@ def validate_scenario(calls, node_label=""):
     return diffs
 
 
-def remine_block(rpc, issuer, invalidated_time):
+def remine_block(rpc, issuer, invalidated_time, priority_txids=()):
     """Mine one replacement block whose header differs from the invalidated one.
 
     After `invalidateblock`, the disconnected transactions return to the
@@ -444,13 +459,69 @@ def remine_block(rpc, issuer, invalidated_time):
     AcceptBlock FAILED (duplicate)"). Pinning the mock time to one second
     past the invalidated block's time makes the replacement header (and
     therefore its hash) distinct while keeping the same transactions and
-    coinbase recipient. Mock time is always restored, even on failure.
+    coinbase recipient. Re-apply any mempool fee-delta priority before
+    mining (mining a block clears CTxMemPool::mapDeltas), so multi-tx
+    in-block ordering stays deterministic across the reorg. Mock time is
+    always restored, even on failure.
     """
+    for txid in priority_txids:
+        rpc.call("prioritisetransaction", txid, 0.0, 10000)
     rpc.call("setmocktime", int(invalidated_time) + 1)
     try:
         return rpc.call("generatetoaddress", 1, issuer)
     finally:
         rpc.call("setmocktime", 0)
+
+
+def drain_address_btc(rpc, address, sink_address, keep_sats=4000):
+    """Consolidate `address`'s UTXOs into one `keep_sats` anchor output.
+
+    `sendtoaddress` selects coins across the entire wallet (draining other
+    wallet addresses such as `bob` and leaving `address` itself with 0
+    UTXOs), whereas `CreateFundedTransaction` requires the sender to hold
+    at least one spendable coin above `GetEconomicThreshold` (~1200 sat at
+    `-fallbackfee=0.0002`) to anchor `vin[0]`. Keeping 4000 sat on
+    `address` and sweeping the rest to `sink_address` leaves `address`
+    above the economic threshold (>= 1200 sat) while strictly below the
+    1-input funded-send cost (540 sat reference + >= 3940 sat fee = 4480
+    sat), forcing `CreateFundedTransaction` to top up from `feeAddress` on
+    both upstream Omni Core 0.12.0.1 and mastercoin-core without touching
+    any other address's UTXOs.
+    """
+    if not (1200 <= int(keep_sats) < 4480):
+        raise ValueError(f"keep_sats={keep_sats} must be in [1200, 4480)")
+    utxos = rpc.call("listunspent", 0, 9999999, [address])
+    if not utxos:
+        raise RuntimeError(f"cannot drain {address}: address has no UTXOs")
+    total_sats = sum(int(round(float(u["amount"]) * 100_000_000)) for u in utxos)
+    fee_sats = max(4000, 2500 * len(utxos))
+    sink_sats = total_sats - int(keep_sats) - fee_sats
+    if sink_sats < 1000:
+        raise RuntimeError(
+            f"cannot drain {address}: total_sats={total_sats} insufficient for "
+            f"keep_sats={keep_sats} + fee_sats={fee_sats}")
+    inputs = [{"txid": u["txid"], "vout": u["vout"]} for u in utxos]
+    outputs = {
+        address: f"{int(keep_sats) / 100_000_000:.8f}",
+        sink_address: f"{sink_sats / 100_000_000:.8f}",
+    }
+    raw = rpc.call("createrawtransaction", inputs, outputs)
+    signed = rpc.call("signrawtransactionwithwallet", raw)
+    if not isinstance(signed, dict) or not signed.get("complete"):
+        raise RuntimeError(f"failed to sign drain transaction for {address}: {signed}")
+    return rpc.call("sendrawtransaction", signed["hex"])
+
+
+def record_call(rpc, calls, step_txids, method, *args, expect="ok", step=None):
+    if any(isinstance(a, tuple) for a in args):
+        raise TypeError(
+            f"record_call({method!r}) received a raw tuple argument {args!r}; "
+            f"unpack positional RPC arguments instead of passing a tuple")
+    out = capture(rpc, method, *args)
+    calls.append({"rpc": method, "inputs": [str(a) for a in args], "capture": out, "expect": expect})
+    if step and out.get("ok") and isinstance(out.get("result"), str):
+        step_txids[step] = out["result"]
+    return out
 
 
 def run_scenario(node):
@@ -465,11 +536,7 @@ def run_scenario(node):
     rpc = create_legacy_wallet(node)
 
     def rec(method, *args, expect="ok", step=None):
-        out = capture(rpc, method, *args)
-        calls.append({"rpc": method, "inputs": [str(a) for a in args], "capture": out, "expect": expect})
-        if step and out.get("ok") and isinstance(out.get("result"), str):
-            step_txids[step] = out["result"]
-        return out
+        return record_call(rpc, calls, step_txids, method, *args, expect=expect, step=step)
 
     for wif in KEYS:
         rpc.call("importprivkey", wif, "", False)
@@ -517,6 +584,13 @@ def run_scenario(node):
     rpc.call("generatetoaddress", 1, issuer)
     funded = rec("omni_funded_send", alice, bob, 3, "5.00000000", issuer, step="funded_send")
     rpc.call("generatetoaddress", 1, issuer)
+    # Upstream v0.12.0.1's omni_funded_send uses SelectAllCoins(alice) and
+    # routes BTC change to feeAddress (issuer), leaving alice with 0 BTC on
+    # upstream; re-fund alice in a dedicated block so subsequent alice
+    # transactions have a 1-input UTXO on both nodes without shifting
+    # positioninblock on any Omni block.
+    rpc.call("sendtoaddress", alice, 1.0)
+    rpc.call("generatetoaddress", 1, issuer)
     rec("omni_sendissuancefixed", issuer, 1, 1, 0, "Cat", "Sub", "IndivFixed", "", "", "500", step="issuance_fixed")
     rpc.call("generatetoaddress", 1, issuer)
     # Valid indivisible transfer (prop 4, issuer holds the fixed supply).
@@ -525,26 +599,34 @@ def run_scenario(node):
     # MetaDEx trade reserves alice's prop 3 amount for sale.
     rec("omni_sendtrade", alice, 3, "100.00000000", 1, "1.00000000", step="trade")
     rpc.call("generatetoaddress", 1, issuer)
-    # Fee-source top-up: drain alice's BTC below the funded-send cost so
-    # the fee address (issuer) must contribute an input.
-    _btc = rpc.call("getbalance")
-    # Subtract the fee from the amount sent: leaving only 0.00002 BTC
-    # unspent cannot also cover the fee (the sweep consolidates many
-    # UTXOs, so its fee exceeds that remainder on both Core versions),
-    # and an amount-plus-fee debit above the balance is rejected.
-    rpc.call("sendtoaddress", issuer, round(float(_btc) - 0.00002, 8),
-             "", "", True)
+    # Fee-source top-up: drain only alice's BTC UTXOs down to one 4000-sat
+    # anchor output (>= 1200-sat economic threshold, < 4480-sat 1-input
+    # funded-send cost) so feeAddress (issuer) must contribute an input on
+    # both nodes while bob's UTXO stays untouched.
+    drain_address_btc(rpc, alice, issuer, keep_sats=4000)
     rpc.call("generatetoaddress", 1, issuer)
     rec("omni_funded_send", alice, bob, 3, "5.00000000", issuer, step="funded_send_topup")
     rpc.call("generatetoaddress", 1, issuer)
+    # Re-fund alice after funded_send_topup (upstream again sent BTC change
+    # to issuer, leaving alice with 0 BTC on upstream).
+    rpc.call("sendtoaddress", alice, 1.0)
+    rpc.call("generatetoaddress", 1, issuer)
     # Unconfirmed mempool state, then a two-transaction block.
     rec("omni_send", alice, bob, 3, "1.00000000", step="simple_send_pending")
-    rec("omni_listtransactions", ())
-    rec("omni_getbalance", (alice, 3))
+    rpc.call("syncwithvalidationinterfacequeue")
+    rec("omni_listtransactions")
+    rec("omni_getbalance", alice, 3)
     rpc.call("generatetoaddress", 1, issuer)
-    rec("omni_send", alice, bob, 3, "2.00000000", step="multi_a")
+    multi_a = rec("omni_send", alice, bob, 3, "2.00000000", step="multi_a")
     rec("omni_send", bob, alice, 3, "1.00000000", step="multi_b")
+    # Independent same-feerate mempool txs tie-break by raw txid in
+    # CompareTxMemPoolEntryByAncestorFee; boost multi_a's miner priority
+    # (does not alter tx bytes or fee paid) so in-block order is always
+    # [multi_a, multi_b] on both nodes.
+    if multi_a.get("ok"):
+        rpc.call("prioritisetransaction", multi_a["result"], 0.0, 10000)
     rpc.call("generatetoaddress", 1, issuer)
+    rpc.call("syncwithvalidationinterfacequeue")
 
     # Positive lookups (Bitfinex-style integrator surface), including
     # the receiver and the indivisible property.
@@ -570,8 +652,8 @@ def run_scenario(node):
     # Positive omni_gettransaction on valid transactions of several
     # types, each required to succeed on both nodes via
     # validate_scenario in main().
-    for step in ("grant", "simple_send", "funded_send", "trade",
-                 "simple_send_indiv"):
+    for step in ("grant", "simple_send", "funded_send", "funded_send_topup",
+                 "trade", "simple_send_indiv"):
         if step in step_txids:
             rec("omni_gettransaction", step_txids[step], step=f"get_{step}")
     # One-block reorg: the disconnected block's transactions must not
@@ -580,10 +662,13 @@ def run_scenario(node):
     _tip_hash = rpc.call("getblockhash", _tip)
     _tip_time = rpc.call("getblock", _tip_hash)["time"]
     rpc.call("invalidateblock", _tip_hash)
-    rec("getblockcount", ())
-    rec("omni_listtransactions", ())
-    remine_block(rpc, issuer, _tip_time)
-    rec("omni_listtransactions", ())
+    rpc.call("syncwithvalidationinterfacequeue")
+    rec("getblockcount")
+    rec("omni_listtransactions")
+    _prio = (step_txids["multi_a"],) if "multi_a" in step_txids else ()
+    remine_block(rpc, issuer, _tip_time, priority_txids=_prio)
+    rpc.call("syncwithvalidationinterfacequeue")
+    rec("omni_listtransactions")
 
     # Real negative tests: each must produce a comparable error on both nodes.
     unknown_txid = "00" * 32
@@ -684,8 +769,26 @@ def self_test():
           compare_call("omni_gettransaction", [], err(-5, "x"), err(-5, "x")) == [])
     check("error-code difference detected",
           compare_call("omni_gettransaction", [], err(-5, "x"), err(-1, "x")) != [])
-    check("error-message type-phrasing variant with same code passes",
+    check("error-message type-phrasing variant with same code (-3) passes",
           compare_call("omni_getbalance", [], err(-3, "JSON type is not: expected number"), err(-3, "Expected type number, got string")) == [])
+    check("UniValue checkType phrasing variant with RPC_MISC_ERROR (-1) passes when expected type agrees",
+          compare_call("omni_getproperty", ["three"],
+                       err(-1, "JSON value is not an integer as expected"),
+                       err(-1, "JSON value of type string is not of expected type number")) == []
+          and compare_call("omni_send", ["a", "b", "3", "10"],
+                           err(-1, "JSON value is not a string as expected"),
+                           err(-1, "JSON value of type number is not of expected type string")) == [])
+    check("JSON type errors with different expected types still fail",
+          compare_call("omni_send", [],
+                       err(-1, "JSON value is not a string as expected"),
+                       err(-1, "JSON value of type array is not of expected type number")) != [])
+    check("non-type -1 and -3 domain errors are compared verbatim",
+          compare_call("omni_send", [],
+                       err(-3, "Invalid amount"),
+                       err(-3, "Sender has insufficient balance")) != []
+          and compare_call("omni_getbalance", [],
+                           err(-1, "omni_getbalance help A"),
+                           err(-1, "omni_getbalance help B")) != [])
     check("error-message unrelated wording with same code still fails",
           compare_call("omni_getbalance", [], err(-5, "alpha failure"), err(-5, "beta outage")) != [])
     check("distinct -5 transaction errors are not conflated",
@@ -717,14 +820,13 @@ def self_test():
           and not is_allowed(dict(_d, inputs=["<txid:simple_send>"]), _al)
           and not is_allowed(dict(_d, path="amount"), _al))
     _al36 = [{"rpc": "omni_listtransactions", "kind": "value",
-              "path_suffix": ".fee", "where_txid": "<txid:funded_send>",
-              "inputs": []}]
+              "path_suffix": ".fee", "where_txid": "<txid:funded_send>"}]
     _d36 = {"rpc": "omni_listtransactions", "kind": "value",
             "path": "[2].fee", "inputs": [],
             "element_txid": "<txid:funded_send>"}
-    check("list fee allowlist binds to funded_send txid at any index",
+    check("list fee allowlist binds to funded_send txid across filtered and unfiltered list calls",
           is_allowed(_d36, _al36)
-          and is_allowed(dict(_d36, path="[7].fee"), _al36)
+          and is_allowed(dict(_d36, path="[5].fee", inputs=["alice-addr", "10", "0", "0", "999999999"]), _al36)
           and not is_allowed(dict(_d36, element_txid="<txid:simple_send>"), _al36)
           and not is_allowed(dict(_d36, path="[2].amount"), _al36))
     class _FakeRpc:
@@ -741,9 +843,10 @@ def self_test():
             return None
 
     _fake = _FakeRpc()
-    _mined = remine_block(_fake, "issuer-addr", 1700000000)
-    check("reorg re-mine pins mocktime past the invalidated block before mining",
-          _fake.calls == [("setmocktime", (1700000001,)),
+    _mined = remine_block(_fake, "issuer-addr", 1700000000, priority_txids=("11" * 32,))
+    check("reorg re-mine re-applies priority and pins mocktime past the invalidated block",
+          _fake.calls == [("prioritisetransaction", ("11" * 32, 0.0, 10000)),
+                          ("setmocktime", (1700000001,)),
                           ("generatetoaddress", (1, "issuer-addr")),
                           ("setmocktime", (0,))]
           and _mined == ["ab" * 32])
@@ -757,6 +860,250 @@ def self_test():
           _raised and _fake_fail.calls == [("setmocktime", (1700000001,)),
                                            ("generatetoaddress", (1, "issuer-addr")),
                                            ("setmocktime", (0,))])
+
+    class _DrainFakeRpc:
+        def __init__(self, utxos, sign_complete=True):
+            self.calls = []
+            self.utxos = utxos
+            self.sign_complete = sign_complete
+
+        def call(self, method, *args):
+            self.calls.append((method, args))
+            if method == "listunspent":
+                return self.utxos
+            if method == "createrawtransaction":
+                return "rawhex"
+            if method == "signrawtransactionwithwallet":
+                return {"hex": "signedhex", "complete": self.sign_complete}
+            if method == "sendrawtransaction":
+                return "cc" * 32
+            raise AssertionError(f"unexpected RPC {method}")
+
+    _drain_rpc = _DrainFakeRpc([
+        {"txid": "aa" * 32, "vout": 1, "amount": 0.99996460},
+        {"txid": "bb" * 32, "vout": 2, "amount": 0.00000540},
+    ])
+    _drain_txid = drain_address_btc(_drain_rpc, "alice-addr", "issuer-addr", keep_sats=4000)
+    check("drain_address_btc scopes listunspent to target address and leaves 4000-sat anchor UTXO",
+          _drain_txid == "cc" * 32
+          and _drain_rpc.calls[0] == ("listunspent", (0, 9999999, ["alice-addr"]))
+          and _drain_rpc.calls[1][0] == "createrawtransaction"
+          and _drain_rpc.calls[1][1][1]["alice-addr"] == "0.00004000"
+          and float(_drain_rpc.calls[1][1][1]["issuer-addr"]) > 0.99)
+    _empty_drain_failed = False
+    try:
+        drain_address_btc(_DrainFakeRpc([]), "alice-addr", "issuer-addr")
+    except RuntimeError:
+        _empty_drain_failed = True
+    _bad_keep_failed = False
+    try:
+        drain_address_btc(_drain_rpc, "alice-addr", "issuer-addr", keep_sats=500)
+    except ValueError:
+        _bad_keep_failed = True
+    check("drain_address_btc rejects empty UTXO set and out-of-window keep_sats",
+          _empty_drain_failed and _bad_keep_failed)
+    _tuple_guard_failed = False
+    try:
+        record_call(_fake, [], {}, "omni_listtransactions", ())
+    except TypeError:
+        _tuple_guard_failed = True
+    check("record_call rejects un-unpacked tuple arguments like rec('method', ())",
+          _tuple_guard_failed)
+
+    # Full run_scenario dry-run against two stateful fake nodes:
+    # - upstream_sim sweeps all sender UTXOs to feeAddress on omni_funded_send
+    #   (SelectAllCoins + destChange=feeAddress, leaving sender with 0 BTC),
+    #   and raises -1 UniValue phrasing on wrong JSON argument types.
+    # - mastercoin_sim keeps sender change on senderAddress on omni_funded_send,
+    #   rejects sender UTXOs below 1200 sat (GetEconomicThreshold), and raises
+    #   Core 24.1 -1 UniValue checkType phrasing on wrong JSON argument types.
+    class _ScenarioSimRpc:
+        def __init__(self, upstream_mode):
+            self.upstream_mode = upstream_mode
+            self.height = 0
+            self.n = 0
+            self.addrs = [
+                "2Mw3uwwsAo3bsU8hgARFjaE5JH1oxsbwYx7",
+                "2N65MW5K3TGzx8sC9aj2iP5EdZ1UoyhrVTQ",
+                "2NAu8gm3D7qyWoGbtXSNLF83x3BZDBtyFwm",
+            ]
+            self.utxos = {a: [] for a in self.addrs}
+            self.funded_topup_checked = False
+            self.prioritised = []
+
+        def _txid(self):
+            self.n += 1
+            prefix = "aa" if self.upstream_mode else "bb"
+            return f"{prefix}{self.n:062x}"
+
+        def _bhash(self, h):
+            prefix = "cc" if self.upstream_mode else "dd"
+            return f"{prefix}{h:062x}"
+
+        def with_wallet(self, _name):
+            return self
+
+        def call(self, method, *args):
+            if any(isinstance(a, tuple) for a in args):
+                raise RpcError(-1, "unexpected raw tuple parameter")
+            if method == "createwallet":
+                return {"name": args[0]}
+            if method == "importprivkey":
+                return None
+            if method == "getaddressesbylabel":
+                return {a: {"purpose": "receive"} for a in self.addrs}
+            if method == "generatetoaddress":
+                count, dest = int(args[0]), args[1]
+                out = []
+                for _ in range(count):
+                    self.height += 1
+                    self.utxos[dest].append(50_0000_0000)
+                    out.append(self._bhash(self.height))
+                return out
+            if method in ("getblockcount",):
+                if args:
+                    raise RpcError(-1, "getblockcount takes no arguments")
+                return self.height
+            if method == "getblockhash":
+                return self._bhash(int(args[0]))
+            if method == "getblock":
+                return {"hash": args[0], "time": 1700000000 + self.height}
+            if method == "invalidateblock":
+                self.height -= 1
+                return None
+            if method in ("setmocktime", "syncwithvalidationinterfacequeue"):
+                return None
+            if method == "prioritisetransaction":
+                self.prioritised.append(args[0])
+                return True
+            if method == "sendtoaddress":
+                dest, amt = args[0], int(round(float(args[1]) * 100_000_000))
+                self.utxos.setdefault(dest, []).append(amt)
+                return self._txid()
+            if method == "listunspent":
+                target = args[2][0]
+                return [{"txid": self._txid(), "vout": i, "amount": s / 100_000_000}
+                        for i, s in enumerate(self.utxos.get(target, []))]
+            if method == "createrawtransaction":
+                return json.dumps(args[1])
+            if method == "signrawtransactionwithwallet":
+                return {"hex": args[0], "complete": True}
+            if method == "sendrawtransaction":
+                outputs = json.loads(args[0])
+                for a in list(self.utxos):
+                    if a in outputs and a != self.addrs[0]:
+                        self.utxos[a] = [int(round(float(outputs[a]) * 100_000_000))]
+                    elif a in outputs:
+                        self.utxos[a].append(int(round(float(outputs[a]) * 100_000_000)))
+                return self._txid()
+            if method == "omni_funded_send":
+                sender, recv, _pid, _amt, fee_addr = args
+                eligible = [s for s in self.utxos.get(sender, []) if s >= 1200]
+                if not eligible:
+                    raise RpcError(-212, "Error choosing inputs for the send transaction")
+                if sum(eligible) < 4480:
+                    if not [s for s in self.utxos.get(fee_addr, []) if s >= 20000]:
+                        raise RpcError(-212, "Error choosing inputs for the send transaction")
+                    self.funded_topup_checked = True
+                if self.upstream_mode:
+                    # Upstream v0.12.0.1 sweeps all sender coins to feeAddress.
+                    self.utxos[sender] = []
+                else:
+                    self.utxos[sender] = [max(sum(eligible) - 3940, 50_0000_0000 if sum(eligible) < 4480 else 0)]
+                self.utxos[recv].append(540)
+                return self._txid()
+            if method in ("omni_send", "omni_sendissuancemanaged", "omni_sendgrant",
+                          "omni_sendenablefreezing", "omni_sendfreeze",
+                          "omni_sendunfreeze", "omni_sendissuancefixed", "omni_sendtrade"):
+                if method == "omni_send":
+                    if not isinstance(args[3], str):
+                        msg = ("JSON value is not a string as expected" if self.upstream_mode
+                               else "JSON value of type number is not of expected type string")
+                        raise RpcError(-1, msg)
+                    if not re.match(r"^[2m][A-Za-z0-9]+$", str(args[1])):
+                        raise RpcError(-5, "Invalid address")
+                    val = float(args[3])
+                    if val <= 0:
+                        raise RpcError(-3, "Invalid amount")
+                    if val > 100000:
+                        raise RpcError(-3, "Sender has insufficient balance")
+                sender = args[0]
+                eligible = [s for s in self.utxos.get(sender, []) if s >= 1200]
+                if not eligible or sum(eligible) < 4500:
+                    raise RpcError(-206, "Error with selected inputs for the send transaction")
+                self.utxos[sender] = [eligible[0] - 3940] + eligible[1:]
+                if method in ("omni_send", "omni_sendgrant"):
+                    self.utxos[args[1]].append(540)
+                return self._txid()
+            if method == "omni_getbalance":
+                if not re.match(r"^[2m][A-Za-z0-9]+$", str(args[0])):
+                    raise RpcError(-5, "Invalid address")
+                if not isinstance(args[1], int):
+                    msg = ("JSON value is not an integer as expected" if self.upstream_mode
+                           else "JSON value of type string is not of expected type number")
+                    raise RpcError(-1, msg)
+                if args[1] < 1:
+                    raise RpcError(-8, "Property identifier is out of range")
+                if args[1] > 10:
+                    raise RpcError(-8, "Property identifier does not exist")
+                return {"balance": "10.00000000", "reserved": "0.00000000", "frozen": "0.00000000"}
+            if method == "omni_getproperty":
+                if not isinstance(args[0], int):
+                    msg = ("JSON value is not an integer as expected" if self.upstream_mode
+                           else "JSON value of type string is not of expected type number")
+                    raise RpcError(-1, msg)
+                if args[0] < 1:
+                    raise RpcError(-8, "Property identifier is out of range")
+                if args[0] > 10:
+                    raise RpcError(-8, "Property identifier does not exist")
+                return {"propertyid": args[0], "totaltokens": "1000.00000000" if args[0] == 3 else "500"}
+            if method in ("omni_getallbalancesforaddress", "omni_getallbalancesforid",
+                          "omni_getwalletbalances", "omni_listproperties",
+                          "omni_listblocktransactions"):
+                return []
+            if method == "omni_listtransactions":
+                if args and not isinstance(args[0], str):
+                    msg = ("JSON value is not a string as expected" if self.upstream_mode
+                           else "JSON value of type array is not of expected type string")
+                    raise RpcError(-1, msg)
+                return []
+            if method == "omni_gettransaction":
+                if args[0] == "00" * 32:
+                    raise RpcError(-5, "No information available about transaction")
+                # Last plain BTC send txid is the most recent txid (self.n)
+                if args[0].endswith(f"{self.n:062x}"):
+                    raise RpcError(-5, "No Omni Layer Protocol transaction")
+                return {"txid": args[0], "fee": "0.00003940", "confirmations": 1, "valid": True}
+            raise AssertionError(f"unhandled RPC in scenario simulator: {method}({args})")
+
+    class _SimNode:
+        def __init__(self, label, upstream_mode):
+            self.label = label
+            self.rpc = _ScenarioSimRpc(upstream_mode)
+            self.wallet = None
+
+    _up_node = _SimNode("upstream", True)
+    _mc_node = _SimNode("mastercoin", False)
+    _up_calls, _up_idmap = run_scenario(_up_node)
+    _mc_calls, _mc_idmap = run_scenario(_mc_node)
+    _sim_diffs = (validate_scenario(_up_calls, "upstream")
+                  + validate_scenario(_mc_calls, "mastercoin"))
+    for _a, _b in zip(_up_calls, _mc_calls):
+        _na = normalize_inputs(_a["inputs"], _up_idmap)
+        _nb = normalize_inputs(_b["inputs"], _mc_idmap)
+        if (_a["rpc"], _na) != (_b["rpc"], _nb):
+            _sim_diffs.append({"rpc": "<scenario>", "kind": "scenario_misalignment"})
+            continue
+        _sim_diffs.extend(compare_call(_a["rpc"], _na,
+                                       normalize_capture(_a["capture"], _up_idmap),
+                                       normalize_capture(_b["capture"], _mc_idmap)))
+    check("full run_scenario simulation succeeds with zero diffs across upstream SelectAllCoins sweep and Core 0.20/24.1 JSON type errors",
+          len(_up_calls) == len(_mc_calls)
+          and _sim_diffs == []
+          and _up_node.rpc.funded_topup_checked
+          and _mc_node.rpc.funded_topup_checked
+          and len(_up_node.rpc.prioritised) == 2
+          and len(_mc_node.rpc.prioritised) == 2)
     print("SELF-TEST " + ("FAILED: " + ", ".join(failures) if failures else "PASSED"))
     return 1 if failures else 0
 

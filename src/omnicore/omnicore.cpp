@@ -151,8 +151,8 @@ COmniAddressDB* mastercore::pDbAddress;
 COmniCoinsCache* mastercore::pCoinsCache;
 
 //! Chainstate manager captured in mastercore_init; used by mastercore::GetCoin's
-//! Bitcoin Core txindex fallback to resolve a block hash to a block height.
-//! Not owned; the NodeContext outlives all Omni parsing.
+//! Bitcoin Core txindex fallback and mastercore::GetCanonicalActiveBlockInfo's
+//! live active-chain queries. Not owned; the NodeContext outlives all Omni parsing.
 static ChainstateManager* g_omni_chainman = nullptr;
 
 //! In-memory collection of DEx offers
@@ -2042,6 +2042,39 @@ const std::vector<unsigned char> GetOmMarker()
 {
     static std::vector<unsigned char> pch{0x6f, 0x6d, 0x6e, 0x69}; // Hex-encoded: "omni"
     return pch;
+}
+
+bool mastercore::GetCanonicalActiveBlockInfo(int blockHeight, int& chainHeightOut, uint256& blockHashOut, int64_t& blockTimeOut)
+{
+    if (g_omni_chainman != nullptr) {
+        LOCK(cs_main);
+        const CChain& active = g_omni_chainman->ActiveChain();
+        chainHeightOut = active.Height();
+        const CBlockIndex* pindex = (blockHeight >= 0 && blockHeight <= chainHeightOut) ? active[blockHeight] : nullptr;
+        if (pindex != nullptr) {
+            blockHashOut = pindex->GetBlockHash();
+            blockTimeOut = pindex->GetBlockTime();
+            return true;
+        }
+        blockHashOut.SetNull();
+        blockTimeOut = 0;
+        return false;
+    }
+    if (omniValidationInterface) {
+        const CChainIndex& chain = omniValidationInterface->GetActiveChain();
+        chainHeightOut = omniValidationInterface->LastBlockHeight();
+        const CBlockIndex* pindex = chain[blockHeight];
+        if (pindex != nullptr) {
+            blockHashOut = pindex->GetBlockHash();
+            blockTimeOut = pindex->GetBlockTime();
+            return true;
+        }
+    } else {
+        chainHeightOut = 0;
+    }
+    blockHashOut.SetNull();
+    blockTimeOut = 0;
+    return false;
 }
 
 /**
