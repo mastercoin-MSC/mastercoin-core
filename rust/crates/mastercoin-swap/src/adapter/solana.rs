@@ -91,6 +91,14 @@ impl SolanaCluster {
             SolanaCluster::Testnet => "solana:testnet",
         }
     }
+
+    pub fn expected_genesis_hash(&self) -> &'static str {
+        match self {
+            SolanaCluster::MainnetBeta => "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d",
+            SolanaCluster::Devnet => "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG",
+            SolanaCluster::Testnet => "4uhcVJyU9pJkvQyS88uRDiswHXSCkY3zQawwpjk2NsNY",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -217,14 +225,35 @@ pub fn compute_solana_swap_id(p: &SolanaLockParams) -> [u8; 32] {
     sha256(&pre)
 }
 
-/// Deterministic PDA address commitment `SHA256("escrow" || swap_id || program_id || "ProgramDerivedAddress")`.
+/// Canonical Solana off-curve PDA derivation iterating `bump` from `255` down to `0`
+/// over `SHA256("escrow" || swap_id || [bump] || program_id || "ProgramDerivedAddress")`,
+/// returning the first candidate NOT on the Ed25519 curve (RT-C5).
+pub fn find_program_address_escrow(
+    program_id: &[u8; 32],
+    swap_id: &[u8; 32],
+) -> Result<([u8; 32], u8), SwapError> {
+    for bump in (0u8..=255).rev() {
+        let mut pre = Vec::with_capacity(6 + 32 + 1 + 32 + 21);
+        pre.extend_from_slice(b"escrow");
+        pre.extend_from_slice(swap_id);
+        pre.push(bump);
+        pre.extend_from_slice(program_id);
+        pre.extend_from_slice(b"ProgramDerivedAddress");
+        let cand = sha256(&pre);
+        if crate::dleq::ed_bytes_to_point(&cand).is_err() {
+            return Ok((cand, bump));
+        }
+    }
+    Err(SwapError::Crypto(
+        "failed to derive off-curve Solana PDA across all 256 bumps".into(),
+    ))
+}
+
+/// Deterministic off-curve PDA address derived via [`find_program_address_escrow`].
 pub fn derive_solana_escrow_pda(program_id: &[u8; 32], swap_id: &[u8; 32]) -> [u8; 32] {
-    let mut pre = Vec::with_capacity(6 + 32 + 32 + 21);
-    pre.extend_from_slice(b"escrow");
-    pre.extend_from_slice(swap_id);
-    pre.extend_from_slice(program_id);
-    pre.extend_from_slice(b"ProgramDerivedAddress");
-    sha256(&pre)
+    find_program_address_escrow(program_id, swap_id)
+        .expect("off-curve PDA exists with overwhelming probability")
+        .0
 }
 
 /// Verify that a 32-byte big-endian scalar `secret_be` maps to `expected_pk_ed` on Ed25519
@@ -313,7 +342,29 @@ impl SolanaRpcClient {
     }
 
     pub fn call_raw(&self, method: &str, params_json: &str) -> Result<String, SwapError> {
+        if self.url.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+            return Err(SwapError::Rpc(
+                "Solana RPC URL contains forbidden CR/LF or NUL byte".into(),
+            ));
+        }
+        if method.is_empty()
+            || !method
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(SwapError::Rpc(
+                "Solana RPC method contains invalid characters".into(),
+            ));
+        }
         let (host_port, path) = self.parse_host_path()?;
+        if host_port.bytes().any(|b| b <= 0x20 || b >= 0x7f)
+            || path.bytes().any(|b| b <= 0x20 || b >= 0x7f)
+        {
+            return Err(SwapError::Rpc(
+                "Solana RPC host/path contains forbidden control or whitespace characters".into(),
+            ));
+        }
+        super::evm_rpc::validate_plaintext_http_rpc_host(&host_port, self.socks5_proxy.is_some())?;
         let body = format!(
             r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{params_json}}}"#
         );
@@ -347,10 +398,24 @@ impl SolanaRpcClient {
         if !status.contains(" 200 ") {
             return Err(SwapError::Rpc(format!("solana HTTP error: {status}")));
         }
+        if headers.lines().any(|line| {
+            let lower = line.to_ascii_lowercase();
+            lower.starts_with("transfer-encoding:") && lower.contains("chunked")
+        }) {
+            return Err(SwapError::Rpc(
+                "Solana RPC chunked transfer encoding is not supported".into(),
+            ));
+        }
         if resp_body.contains(r#""error""#) && !resp_body.contains(r#""error":null"#) {
             return Err(SwapError::Rpc(format!("solana JSON-RPC error: {resp_body}")));
         }
         Ok(resp_body.to_string())
+    }
+
+    pub fn get_genesis_hash(&self) -> Result<String, SwapError> {
+        let resp = self.call_raw("getGenesisHash", "[]")?;
+        extract_json_str(&resp, "result")
+            .ok_or_else(|| SwapError::Rpc(format!("missing genesis hash: {resp}")))
     }
 
     pub fn get_slot_finalized(&self) -> Result<u64, SwapError> {
@@ -438,8 +503,8 @@ impl SolanaAdapter {
         if p.cluster != self.cluster {
             return Err(SwapError::InvalidState("Solana cluster mismatch".into()));
         }
-        if p.program_id != self.program_id {
-            return Err(SwapError::InvalidState("Solana program_id mismatch".into()));
+        if p.program_id == [0u8; 32] || p.program_id != self.program_id {
+            return Err(SwapError::InvalidState("Solana program_id mismatch or zero".into()));
         }
         if p.amount_atomic == 0 || p.xmr_amount_piconero == 0 {
             return Err(SwapError::InvalidState("Solana/XMR amounts must be > 0".into()));
@@ -451,9 +516,22 @@ impl SolanaAdapter {
         {
             return Err(SwapError::InvalidState("Solana pubkeys must be non-zero".into()));
         }
+        if p.depositor == p.recipient {
+            return Err(SwapError::InvalidState("Solana self-swap (depositor == recipient) forbidden".into()));
+        }
         if p.t1 < p.t0.saturating_add(SOLANA_MIN_TIMEOUT_DELTA_SECS) {
             return Err(SwapError::InvalidState(
                 "Solana t1 must be >= t0 + 300 seconds".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn ensure_non_mainnet_until_anchor_live(&self) -> Result<(), SwapError> {
+        if self.cluster == SolanaCluster::MainnetBeta {
+            return Err(SwapError::InvalidState(
+                "SolanaAdapter MainnetBeta is disabled fail-closed until deployed audited Anchor program, Ed25519 wire tx signing, and SPL/Token-2022 extension verification land"
+                    .into(),
             ));
         }
         Ok(())
@@ -520,6 +598,7 @@ impl CounterpartySettlementAdapter for SolanaAdapter {
         _sb_secp: Option<&[u8; 33]>,
         sb_ed: &[u8; 32],
     ) -> Result<VerifiedCounterpartyLock, SwapError> {
+        self.ensure_non_mainnet_until_anchor_live()?;
         self.validate_params(p)?;
         if p.refund_pk_ed != *sa_ed || p.claim_pk_ed != *sb_ed {
             return Err(SwapError::InvalidProof(
@@ -590,6 +669,7 @@ impl CounterpartySettlementAdapter for SolanaAdapter {
         &self,
         p: &SolanaLockParams,
     ) -> Result<(SolanaLockHandle, CounterpartyJournalEnvelope), SwapError> {
+        self.ensure_non_mainnet_until_anchor_live()?;
         self.validate_params(p)?;
         let swap_id = compute_solana_swap_id(p);
         let escrow_pda = derive_solana_escrow_pda(&self.program_id, &swap_id);
@@ -628,6 +708,7 @@ impl CounterpartySettlementAdapter for SolanaAdapter {
         p: &SolanaLockParams,
         h: &SolanaLockHandle,
     ) -> Result<Option<String>, SwapError> {
+        self.ensure_non_mainnet_until_anchor_live()?;
         self.validate_params(p)?;
         let rpc = self.rpc();
         let bh = rpc.get_latest_blockhash()?;
@@ -643,6 +724,7 @@ impl CounterpartySettlementAdapter for SolanaAdapter {
         s_b: &[u8; 32],
         payout_override: Option<&str>,
     ) -> Result<String, SwapError> {
+        self.ensure_non_mainnet_until_anchor_live()?;
         self.validate_params(p)?;
         verify_ed25519_secret_matches_pk(s_b, &p.claim_pk_ed)?;
         let rpc = self.rpc();
@@ -662,6 +744,7 @@ impl CounterpartySettlementAdapter for SolanaAdapter {
         s_a: &[u8; 32],
         payout_override: Option<&str>,
     ) -> Result<String, SwapError> {
+        self.ensure_non_mainnet_until_anchor_live()?;
         self.validate_params(p)?;
         verify_ed25519_secret_matches_pk(s_a, &p.refund_pk_ed)?;
         let rpc = self.rpc();
@@ -686,7 +769,11 @@ impl CounterpartySettlementAdapter for SolanaAdapter {
         let pda_b58 = mastercoin_wire::base58::encode(&h.escrow_pda);
         let raw_acc = rpc.get_account_data_hex(&pda_b58)?;
         let acc = SolanaEscrowAccount::decode(&raw_acc)?;
-        let confs = finalized_slot.saturating_sub(h.lock_slot).saturating_add(1);
+        let confs = if finalized_slot < h.lock_slot {
+            0
+        } else {
+            finalized_slot - h.lock_slot + 1
+        };
 
         match acc.stage {
             SolanaEscrowStage::Invalid => Err(SwapError::InvalidState(

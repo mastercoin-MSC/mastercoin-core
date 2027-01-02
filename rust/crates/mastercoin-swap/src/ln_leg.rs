@@ -828,7 +828,9 @@ pub struct LnInvoiceLookup {
 
 /// Minimum `expiry_height` across an invoice object's `htlcs` array.
 /// Absent `htlcs` yields `None`; a present-but-malformed array, element,
-/// or `expiry_height` fails closed instead of being silently skipped.
+/// `state`, or `expiry_height` fails closed instead of being silently skipped.
+/// When an HTLC carries a `"state"` field (LND), only `"ACCEPTED"` HTLCs
+/// contribute so canceled/failed/rejected probe HTLCs cannot DoS settlement.
 fn min_htlc_expiry_height(invoice_obj: &Json) -> Result<Option<u64>, SwapError> {
     let Some(htlcs) = invoice_obj.get("htlcs") else {
         return Ok(None);
@@ -838,6 +840,16 @@ fn min_htlc_expiry_height(invoice_obj: &Json) -> Result<Option<u64>, SwapError> 
     };
     let mut min: Option<u64> = None;
     for h in items {
+        if let Some(state_val) = h.get("state") {
+            let Json::Str(s) = state_val else {
+                return Err(SwapError::Rpc(
+                    "LN RPC field 'htlcs[].state' must be a string".into(),
+                ));
+            };
+            if s != "ACCEPTED" {
+                continue;
+            }
+        }
         let exp = json_strict_u64(required_field(h, "expiry_height")?, "expiry_height")?;
         min = Some(min.map_or(exp, |m: u64| m.min(exp)));
     }
@@ -1335,6 +1347,11 @@ impl SwapLeg for LightningSwapLeg {
     }
 
     fn verify_lock(&self, expected_amount_sats: u64) -> Result<LockReceipt, SwapError> {
+        if self.min_htlc_expiry_margin_blocks == 0 {
+            return Err(SwapError::InvalidState(
+                "min_htlc_expiry_margin_blocks must be greater than zero".into(),
+            ));
+        }
         if expected_amount_sats == 0 {
             return Err(SwapError::InvalidProof(
                 "expected LN lock amount must be greater than zero".into(),

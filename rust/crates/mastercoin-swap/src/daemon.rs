@@ -924,6 +924,14 @@ impl Drop for MakerLiveBackend {
 /// on-chain (~20 minutes for 10 Monero blocks) can never be evicted by proposal spam.
 const PROPOSAL_UNFUNDED_TTL: Duration = Duration::from_secs(7_200);
 
+/// Maximum lifetime of an uncommitted staged BTC funding transaction holding
+/// `lockUnspents: true` wallet UTXOs before the maker unlocks and releases them (RT-C8).
+pub const STAGED_BTC_LOCK_TTL: Duration = Duration::from_secs(120);
+
+/// Maximum number of concurrent uncommitted staged BTC funding locks permitted
+/// across all swaps on a maker daemon (RT-C8).
+pub const MAX_CONCURRENT_STAGED_BTC_LOCKS: usize = 4;
+
 #[derive(Clone)]
 struct MakerSwapRecord {
     created_seq: u64,
@@ -969,6 +977,8 @@ struct MakerSwapRecord {
     btc_claim_dest_spk: Option<Vec<u8>>,
     btc_claim_fee_sats: Option<u64>,
     staged_btc_funding_raw_hex: Option<String>,
+    staged_btc_locked_outpoints: Vec<(String, u32)>,
+    staged_btc_prepared_at: Option<Instant>,
     btc_funding_broadcast: bool,
     btc_funding_txid: Option<String>,
     btc_funding_vout: Option<u32>,
@@ -976,6 +986,7 @@ struct MakerSwapRecord {
     btc_claim_txid: Option<String>,
     xmr_lock_txid: Option<String>,
     xmr_restore_height: Option<u64>,
+    maker_propose_xmr_height: Option<u64>,
     xmr_sweep_txid: Option<String>,
     adaptor_secret_be: Option<[u8; 32]>,
     /// Hash of the participant API token issued with this proposal;
@@ -2035,7 +2046,7 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         };
 
         // Snapshot context and check duplicate BEFORE releasing lock for heavy DLEQ verification
-        let (context_bytes, maker_xmr_spend_pk, mut maker_share_le) = {
+        let (context_bytes, maker_xmr_spend_pk, mut maker_share_le, xmr_rpc_opt) = {
             let st = state.lock().unwrap_or_else(|e| e.into_inner());
             if st.records.contains_key(&swap_id)
                 || st.used_proposal_commitments.contains(&proposal_commitment)
@@ -2051,8 +2062,12 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                 st.config.context.as_bytes().to_vec(),
                 st.config.xmr_spend_pk_for_swap(&swap_id),
                 st.config.xmr_spend_share_le_for_swap(&swap_id),
+                st.live.as_ref().and_then(|l| l.xmr_rpc.clone()),
             )
         };
+        // RT-H1: record maker's own Monero tip height at propose time so an untrusted
+        // taker cannot pass `xmr_restore_height: 0` to stall `monero-wallet-rpc`.
+        let maker_propose_xmr_height = xmr_rpc_opt.and_then(|rpc| rpc.get_height().ok());
 
         // Verify 128-round Mastercoin:CrossCurveDLEQ:v2 proof OUTSIDE the state mutex!
         if !verify_cross_curve_dleq(&t_secp, &t_ed, &proof, &context_bytes) {
@@ -2288,6 +2303,8 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             btc_claim_dest_spk: None,
             btc_claim_fee_sats: None,
             staged_btc_funding_raw_hex: None,
+            staged_btc_locked_outpoints: Vec::new(),
+            staged_btc_prepared_at: None,
             btc_funding_broadcast: false,
             btc_funding_txid: None,
             btc_funding_vout: None,
@@ -2295,6 +2312,7 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             btc_claim_txid: None,
             xmr_lock_txid: None,
             xmr_restore_height: None,
+            maker_propose_xmr_height,
             xmr_sweep_txid: None,
             adaptor_secret_be: None,
             participant_token_hash: Some(participant_token_hash),
@@ -2597,6 +2615,45 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         }
         let swap_id: [u8; 32] = id_v.try_into().unwrap();
 
+        // RT-C8: sweep and unlock expired uncommitted staged BTC locks in a dedicated
+        // short critical section BEFORE any early return for the requested `swap_id`
+        // so an unrelated 404/409/429 can never drop `expired_outpoints`.
+        let (btc_rpc_opt, expired_outpoints_to_unlock) = {
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            if !matches!(st.asset_mode, SwapAssetMode::L1Btc) {
+                (None, Vec::new())
+            } else {
+                let btc_rpc = st.live.as_ref().and_then(|l| l.btc_rpc.clone());
+                let mut expired_outpoints: Vec<(String, u32)> = Vec::new();
+                if btc_rpc.is_some() {
+                    for rec in st.records.values_mut() {
+                        let expired = rec.staged_btc_funding_raw_hex.is_some()
+                            && !rec.btc_funding_broadcast
+                            && !rec.btc_fund_in_progress
+                            && !rec.claimed
+                            && rec
+                                .staged_btc_prepared_at
+                                .map(|t| t.elapsed() >= STAGED_BTC_LOCK_TTL)
+                                .unwrap_or(false);
+                        if expired {
+                            expired_outpoints.extend(rec.staged_btc_locked_outpoints.drain(..));
+                            rec.staged_btc_funding_raw_hex = None;
+                            rec.staged_btc_prepared_at = None;
+                            rec.btc_funding_txid = None;
+                            rec.btc_funding_vout = None;
+                            rec.btc_funding_height = None;
+                        }
+                    }
+                }
+                (btc_rpc, expired_outpoints)
+            }
+        };
+        if let Some(ref rpc) = btc_rpc_opt {
+            if !expired_outpoints_to_unlock.is_empty() {
+                let _ = rpc.unlock_unspent(&expired_outpoints_to_unlock);
+            }
+        }
+
         let (
             btc_rpc,
             btc_network,
@@ -2621,10 +2678,21 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                 );
                 return;
             };
+
             let btc_network = st.config.btc_network;
             let maker_refund_xonly = st.config.refund_xonly;
             let csv_refund_blocks = st.config.csv_refund_blocks;
             let btc_amount_sats = st.config.btc_amount_sats;
+
+            let active_staged = st
+                .records
+                .values()
+                .filter(|r| {
+                    !r.claimed
+                        && !r.btc_funding_broadcast
+                        && (r.btc_fund_in_progress || r.staged_btc_funding_raw_hex.is_some())
+                })
+                .count();
 
             let Some(rec) = st.records.get_mut(&swap_id) else {
                 write_error(stream, "404 Not Found", "unknown swap_id");
@@ -2660,6 +2728,14 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                     stream,
                     "409 Conflict",
                     "BTC lock funding preparation already in progress for swap_id",
+                );
+                return;
+            }
+            if active_staged >= MAX_CONCURRENT_STAGED_BTC_LOCKS {
+                write_error(
+                    stream,
+                    "429 Too Many Requests",
+                    "too many concurrent uncommitted staged BTC locks",
                 );
                 return;
             }
@@ -2728,6 +2804,18 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             }
         };
 
+        // Parse locked input outpoints from the signed raw transaction so TTL expiry can unlock them.
+        let locked_outpoints: Vec<(String, u32)> = hex::decode(&prepared.raw_tx_hex)
+            .ok()
+            .and_then(|bytes| mastercoin_wire::tx::Transaction::deserialize(&bytes).ok())
+            .map(|tx| {
+                tx.inputs
+                    .iter()
+                    .map(|inp| (inp.previous_output.display_txid(), inp.previous_output.vout))
+                    .collect()
+            })
+            .unwrap_or_default();
+
         let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(rec) = st.records.get_mut(&swap_id) else {
             write_error(stream, "404 Not Found", "unknown swap_id");
@@ -2735,6 +2823,8 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         };
         rec.btc_fund_in_progress = false;
         rec.staged_btc_funding_raw_hex = Some(prepared.raw_tx_hex);
+        rec.staged_btc_locked_outpoints = locked_outpoints;
+        rec.staged_btc_prepared_at = Some(Instant::now());
         rec.btc_funding_broadcast = false;
         rec.btc_funding_txid = Some(prepared.txid.clone());
         rec.btc_funding_vout = Some(prepared.vout);
@@ -2905,6 +2995,8 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         rec.btc_fund_in_progress = false;
         rec.btc_funding_broadcast = true;
         rec.staged_btc_funding_raw_hex = None;
+        rec.staged_btc_locked_outpoints.clear();
+        rec.staged_btc_prepared_at = None;
         let rec_clone = rec.clone();
         if let Err(e) = st.persist_record(&swap_id, &rec_clone, SwapPhase::BtcFunded) {
             write_error(
@@ -3085,7 +3177,11 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                 );
                 return;
             };
-            let restore_height = rec_snapshot.xmr_restore_height.unwrap_or(0);
+            let floor = rec_snapshot
+                .maker_propose_xmr_height
+                .map(|h| h.saturating_sub(20))
+                .unwrap_or(0);
+            let restore_height = rec_snapshot.xmr_restore_height.unwrap_or(floor).max(floor);
             let watch_wallet = format!("maker-btc-watch-{}", &hex::encode(&swap_id)[..16]);
             let mut view_sk_hex = hex::encode(&view_sk_le);
             zeroize_bytes(&mut view_sk_le);
@@ -3102,10 +3198,20 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                 unsafe {
                     zeroize_bytes(view_sk_hex.as_bytes_mut());
                 }
-                if let Err(e) = gen_res {
-                    Err(SwapError::Rpc(format!(
-                        "monero watch-wallet provisioning failed: {e}"
-                    )))
+                // RT-H1: on retry polls after `< min_confs`, `monero-wallet-rpc` fails
+                // `generate_from_keys` because the watch wallet already exists on disk;
+                // fall back to `open_wallet` (matching `live.rs`) so legitimate takers are
+                // never permanently locked out.
+                let wallet_ready = match gen_res {
+                    Ok(()) => Ok(()),
+                    Err(gen_err) => xmr_rpc.open_wallet(&watch_wallet, "").map_err(|open_err| {
+                        SwapError::Rpc(format!(
+                            "monero watch-wallet provisioning failed (generate: {gen_err}; open: {open_err})"
+                        ))
+                    }),
+                };
+                if let Err(e) = wallet_ready {
+                    Err(e)
                 } else {
                     let r = poll_xmr_lock_confirmations(
                         xmr_rpc,
@@ -3401,6 +3507,9 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         if let Some(txid) = btc_txid {
             rec.btc_funding_txid = Some(txid);
             rec.btc_funding_broadcast = true;
+            rec.staged_btc_funding_raw_hex = None;
+            rec.staged_btc_locked_outpoints.clear();
+            rec.staged_btc_prepared_at = None;
         }
         if let Some(vout) = btc_vout {
             rec.btc_funding_vout = Some(vout);
@@ -3950,6 +4059,8 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             btc_claim_dest_spk: None,
             btc_claim_fee_sats: None,
             staged_btc_funding_raw_hex: None,
+            staged_btc_locked_outpoints: Vec::new(),
+            staged_btc_prepared_at: None,
             btc_funding_broadcast: false,
             btc_funding_txid: None,
             btc_funding_vout: None,
@@ -3957,6 +4068,7 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             btc_claim_txid: None,
             xmr_lock_txid: None,
             xmr_restore_height: None,
+            maker_propose_xmr_height: None,
             xmr_sweep_txid: None,
             adaptor_secret_be: None,
             participant_token_hash: Some(participant_token_hash),

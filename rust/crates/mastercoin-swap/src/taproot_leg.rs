@@ -12,7 +12,7 @@
 
 use mastercoin_wire::hash::sha256;
 use mastercoin_wire::hex;
-use mastercoin_wire::tx::{write_compact_size, OutPoint, Transaction, TxIn, TxOut, DEFAULT_SEQUENCE};
+use mastercoin_wire::tx::{write_compact_size, OutPoint, Transaction, TxIn, TxOut};
 
 use crate::secp340::{
     bip340_adaptor_complete, bip340_adaptor_complete_agg_internal, bip340_adaptor_extract,
@@ -315,24 +315,57 @@ pub struct BitcoinTaprootLeg {
     pub agg_internal_claim: bool,
 }
 
+/// BIP-125 opt-in Replace-By-Fee sequence number (`0xffff_fffd`) for claim transactions (RT-H5).
+pub const BIP125_RBF_SEQUENCE: u32 = 0xffff_fffd;
+
+/// Validate that a Taproot claim or refund output script is spendable (non-empty, non-`OP_RETURN`)
+/// and meets Bitcoin Core standard dust floors (`330` sats P2TR/P2WSH, `294` sats P2WPKH, `546` sats otherwise).
+pub fn validate_taproot_dest_and_dust(script: &[u8], output_sats: u64) -> Result<(), SwapError> {
+    if script.is_empty() {
+        return Err(SwapError::InvalidProof(
+            "destination scriptPubKey must not be empty".to_string(),
+        ));
+    }
+    if script[0] == 0x6a {
+        return Err(SwapError::InvalidProof(
+            "destination scriptPubKey must not be unspendable OP_RETURN".to_string(),
+        ));
+    }
+    let dust_floor: u64 = match script {
+        [0x51, 0x20, ..] if script.len() == 34 => 330, // P2TR
+        [0x00, 0x20, ..] if script.len() == 34 => 330, // P2WSH
+        [0x00, 0x14, ..] if script.len() == 22 => 294, // P2WPKH
+        _ => 546,
+    };
+    if output_sats < dust_floor {
+        return Err(SwapError::InvalidProof(format!(
+            "output value {output_sats} sats is below dust floor {dust_floor} sats"
+        )));
+    }
+    Ok(())
+}
+
 impl BitcoinTaprootLeg {
     /// Unsigned key-path claim transaction template spending the P2TR funding outpoint.
+    /// Uses BIP-125 RBF sequence (`0xffff_fffd`) and enforces destination script + dust floor.
     pub fn claim_tx_template(&self) -> Result<Transaction, SwapError> {
         if self.funding_amount_sats <= self.fee_sats {
             return Err(SwapError::InvalidProof(
                 "funding_amount_sats must exceed fee_sats".to_string(),
             ));
         }
+        let output_sats = self.funding_amount_sats - self.fee_sats;
+        validate_taproot_dest_and_dust(&self.claim_dest_script_pubkey, output_sats)?;
         Ok(Transaction {
             version: 2,
             inputs: vec![TxIn {
                 previous_output: self.funding_outpoint.clone(),
                 script_sig: Vec::new(),
-                sequence: DEFAULT_SEQUENCE,
+                sequence: BIP125_RBF_SEQUENCE,
                 witness: Vec::new(),
             }],
             outputs: vec![TxOut {
-                value: self.funding_amount_sats - self.fee_sats,
+                value: output_sats,
                 script_pubkey: self.claim_dest_script_pubkey.clone(),
             }],
             lock_time: 0,
@@ -356,6 +389,8 @@ impl BitcoinTaprootLeg {
                 "funding_amount_sats must exceed fee_sats".to_string(),
             ));
         }
+        let output_sats = self.funding_amount_sats - self.fee_sats;
+        validate_taproot_dest_and_dust(&self.refund_dest_script_pubkey, output_sats)?;
         Ok(Transaction {
             version: 2,
             inputs: vec![TxIn {
@@ -366,7 +401,7 @@ impl BitcoinTaprootLeg {
                 witness: Vec::new(),
             }],
             outputs: vec![TxOut {
-                value: self.funding_amount_sats - self.fee_sats,
+                value: output_sats,
                 script_pubkey: self.refund_dest_script_pubkey.clone(),
             }],
             lock_time: 0,

@@ -236,20 +236,15 @@ pub fn select_best_candidate<'a>(
     let mut eligible: Vec<&'a ExchangeCandidateQuote> = Vec::new();
     for c in candidates {
         // Hard protocol invariant: Mastercoin never permits protocol-fee tolls.
+        // Skip hostile/malformed individual quotes rather than aborting the whole batch (RT-M8).
         if c.protocol_fee_bps != 0 {
-            return Err(SwapError::InvalidProof(format!(
-                "candidate quote '{}' violates zero-protocol-fee invariant (protocol_fee_bps={})",
-                c.quote_id, c.protocol_fee_bps
-            )));
+            continue;
         }
         if c.maker_endpoint.is_empty()
             || c.maker_endpoint.len() > 256
             || c.maker_endpoint.bytes().any(|b| b <= 0x20 || b >= 0x7f)
         {
-            return Err(SwapError::InvalidProof(format!(
-                "candidate quote '{}' has invalid maker_endpoint",
-                c.quote_id
-            )));
+            continue;
         }
         if c.output_atomic == 0 {
             continue;
@@ -278,11 +273,11 @@ pub fn select_best_candidate<'a>(
     // - InstantPrivate: fastest estimated_secs, then highest output_atomic, then lowest fee.
     // - MaxStealth: batched crowd / highest output_atomic, then lowest fee.
     eligible.sort_by(|a, b| match preset {
-        ExchangePreset::LowestCostPrivate => b
-            .output_atomic
-            .cmp(&a.output_atomic)
-            .then_with(|| a.network_fee_sats.cmp(&b.network_fee_sats))
+        ExchangePreset::LowestCostPrivate => a
+            .network_fee_sats
+            .cmp(&b.network_fee_sats)
             .then_with(|| b.uses_batch_crowd.cmp(&a.uses_batch_crowd))
+            .then_with(|| b.output_atomic.cmp(&a.output_atomic))
             .then_with(|| a.estimated_secs.cmp(&b.estimated_secs)),
         ExchangePreset::InstantPrivate => a
             .estimated_secs

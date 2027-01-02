@@ -499,6 +499,40 @@ pub struct EvmRpcClient {
     pub timeout_ms: u64,
 }
 
+/// Restrict plaintext `http://` RPC endpoints to literal loopback addresses
+/// (`127.0.0.0/8`, `::1`) or Tor v3/v2 `.onion` hidden services when a SOCKS5
+/// proxy is configured (RT-H11). Prevents sending plaintext swap secrets over
+/// unencrypted clearnet links.
+pub(crate) fn validate_plaintext_http_rpc_host(
+    host_port: &str,
+    has_socks5: bool,
+) -> Result<(), SwapError> {
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split_once(']')
+            .map(|(h, _)| h)
+            .ok_or_else(|| SwapError::Rpc(format!("invalid bracketed RPC host '{host_port}'")))?
+    } else {
+        match host_port.rsplit_once(':') {
+            Some((h, _)) => h,
+            None => host_port,
+        }
+    };
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        if ip.is_loopback() {
+            return Ok(());
+        }
+        return Err(SwapError::Rpc(format!(
+            "refusing plaintext HTTP RPC to non-loopback IP '{host}' (use loopback or .onion via SOCKS5)"
+        )));
+    }
+    if host.to_ascii_lowercase().ends_with(".onion") && has_socks5 {
+        return Ok(());
+    }
+    Err(SwapError::Rpc(format!(
+        "refusing plaintext HTTP RPC to non-loopback host '{host}' (use loopback 127.0.0.1/[::1] or .onion with SOCKS5)"
+    )))
+}
+
 impl EvmRpcClient {
     pub fn new(url: impl Into<String>) -> Self {
         let mut tok = [0u8; 16];
@@ -565,6 +599,7 @@ impl EvmRpcClient {
                 "EVM RPC host/path contains forbidden control or whitespace characters".into(),
             ));
         }
+        validate_plaintext_http_rpc_host(&host_port, self.socks5_proxy.is_some())?;
         let body = format!(
             r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{params_json}}}"#
         );

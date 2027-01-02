@@ -120,11 +120,11 @@ fn test_solana_adapter_full_usdc_xmr_lifecycle_and_adversarial() {
 
     let now = 1_750_000_000u64;
     let params = SolanaLockParams {
-        cluster: SolanaCluster::MainnetBeta,
+        cluster: SolanaCluster::Devnet,
         program_id,
         mint: usdc_mint,
         amount_atomic: 500_000_000, // 500 USDC
-        monero_network: MoneroNetwork::Mainnet,
+        monero_network: MoneroNetwork::Stagenet,
         xmr_amount_piconero: 250_000_000_000,
         depositor,
         recipient,
@@ -155,7 +155,11 @@ fn test_solana_adapter_full_usdc_xmr_lifecycle_and_adversarial() {
         },
     }));
     let srv = MockSolServer::start(st.clone());
-    let adapter = SolanaAdapter::new(SolanaCluster::MainnetBeta, srv.url.clone(), program_id);
+    let mainnet_adapter =
+        SolanaAdapter::new(SolanaCluster::MainnetBeta, srv.url.clone(), program_id);
+    assert!(mainnet_adapter.fund_counterparty_lock(&params).is_err());
+
+    let adapter = SolanaAdapter::new(SolanaCluster::Devnet, srv.url.clone(), program_id);
     assert_eq!(adapter.curve_mode(), CounterpartyCurve::Ed25519NativeSameCurve);
 
     // 1. Fund lock & verify journal envelope roundtrip
@@ -168,7 +172,7 @@ fn test_solana_adapter_full_usdc_xmr_lifecycle_and_adversarial() {
     let verified = adapter
         .verify_lock_finalized(&params, &handle, None, &sa_ed, None, &sb_ed)
         .expect("verify finalized");
-    assert_eq!(verified.chain_domain_id, "solana:mainnet-beta");
+    assert_eq!(verified.chain_domain_id, "solana:devnet");
     assert_eq!(verified.amount_atomic, 500_000_000);
 
     // Adversarial: wrong Ed25519 key rejected

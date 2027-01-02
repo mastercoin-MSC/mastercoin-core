@@ -57,6 +57,12 @@ use crate::secp340::{
 use crate::swap_leg::SwapError;
 use crate::taproot_leg::{BitcoinTaprootLeg, TaprootLockDescriptor, TaprootNetwork};
 
+/// Maximum permitted upper horizon for swap timelocks (RT-M8) so a malicious
+/// counterparty cannot lock funds until `u64::MAX` / block `499_999_999`.
+pub const MAX_SWAP_TIMELOCK_HORIZON_SECS: u64 = 30 * 86_400; // 30 days
+pub const MAX_SWAP_CSV_BLOCKS: u32 = 4_320; // ~30 days at 10m/block
+pub const MAX_OMNI_CLTV_HORIZON_BLOCKS: u32 = 4_320; // ~30 days above current height
+
 /// Canonical Tether USD (USDT0 / USDT, 6 decimals) on Arbitrum One (`0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9`).
 pub const CANONICAL_ARBITRUM_ONE_USDT: [u8; 20] = ARBITRUM_ONE_USDT;
 /// Canonical Native USDC (6 decimals) on Arbitrum One (`0xaf88d065e77c8cC2239327C5EDb3A432268e5831`).
@@ -688,6 +694,12 @@ pub fn verify_btc_msc_preflight(input: &BtcMscPreflightInput) -> SafetyReceipt {
                 format!("btc_csv_blocks={} below minimum {} for {:?}", input.btc_csv_blocks, min_csv, input.btc_network),
             ));
             None
+        } else if input.btc_csv_blocks > MAX_SWAP_CSV_BLOCKS {
+            checks.push(SafetyCheck::fail(
+                "taproot_descriptor_and_csv",
+                format!("btc_csv_blocks={} exceeds maximum safe horizon {}", input.btc_csv_blocks, MAX_SWAP_CSV_BLOCKS),
+            ));
+            None
         } else {
             match TaprootLockDescriptor::derive(
                 input.btc_network,
@@ -745,6 +757,17 @@ pub fn verify_btc_msc_preflight(input: &BtcMscPreflightInput) -> SafetyReceipt {
             format!(
                 "omni_refund_locktime {} outside block-height CLTV range {}..={} (timestamps rejected)",
                 input.omni_refund_locktime, MIN_REFUND_LOCKTIME, MAX_REFUND_LOCKTIME
+            ),
+        ));
+        None
+    } else if input.omni_refund_locktime
+        > input.current_btc_height.saturating_add(MAX_OMNI_CLTV_HORIZON_BLOCKS)
+    {
+        checks.push(SafetyCheck::fail(
+            "omni_p2sh_htlc_absolute_cltv",
+            format!(
+                "omni_refund_locktime {} exceeds max horizon current_height ({}) + {} blocks",
+                input.omni_refund_locktime, input.current_btc_height, MAX_OMNI_CLTV_HORIZON_BLOCKS
             ),
         ));
         None
@@ -1563,6 +1586,18 @@ pub(crate) fn verify_btc_usdt_arb_preflight_with_local_clock(
     let mut tl_errs = Vec::new();
     if input.csv_btc_blocks < min_csv {
         tl_errs.push(format!("csv_btc_blocks={} < min {}", input.csv_btc_blocks, min_csv));
+    }
+    if input.csv_btc_blocks > MAX_SWAP_CSV_BLOCKS {
+        tl_errs.push(format!(
+            "csv_btc_blocks={} exceeds max safe horizon {}",
+            input.csv_btc_blocks, MAX_SWAP_CSV_BLOCKS
+        ));
+    }
+    if input.t1_unix > now_unix.saturating_add(MAX_SWAP_TIMELOCK_HORIZON_SECS) {
+        tl_errs.push(format!(
+            "t1_unix={} exceeds max safe horizon now+{}s",
+            input.t1_unix, MAX_SWAP_TIMELOCK_HORIZON_SECS
+        ));
     }
     // Subtraction form (not `t1 < t0.saturating_add(delta)`), so a
     // zero-length window at `t0 == t1 == u64::MAX` is still refused.

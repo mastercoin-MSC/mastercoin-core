@@ -413,12 +413,37 @@ impl SwapLeg for OmniPropertyLeg {
     }
 
     fn verify_lock(&self, expected_amount: u64) -> Result<LockReceipt, SwapError> {
+        if self.property_id == 0 {
+            return Err(SwapError::InvalidProof(
+                "Omni property_id must be > 0".to_string(),
+            ));
+        }
+        if self.min_confs == 0 {
+            return Err(SwapError::InvalidState(
+                "0-conf Omni lock is forbidden".to_string(),
+            ));
+        }
         if self.property_amount < expected_amount {
             return Err(SwapError::InvalidProof(format!(
                 "Omni property #{} underfunded: have {}, expected {}",
                 self.property_id, self.property_amount, expected_amount
             )));
         }
+        if self.funding_confirmations < self.min_confs {
+            return Err(SwapError::InsufficientConfirmations {
+                have: self.funding_confirmations,
+                need: self.min_confs,
+            });
+        }
+        crate::dest_rule::validate_omni_dest_script(
+            self.descriptor.network,
+            "taker claim",
+            &self.claim_dest_script_pubkey,
+        )?;
+        crate::dest_rule::validate_omni_refund_dest(
+            self.descriptor.network,
+            &self.refund_dest_script_pubkey,
+        )?;
         let sighash = self.claim_sighash()?;
         let presig_ok = if self.agg_internal_claim {
             bip340_adaptor_preverify_agg_internal(

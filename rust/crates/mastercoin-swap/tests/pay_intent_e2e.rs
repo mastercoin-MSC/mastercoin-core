@@ -81,7 +81,7 @@ fn test_auto_rail_classifier_across_all_major_chains_and_uris() {
     assert_eq!(sep.network, NetworkClass::Testnet);
 
     // 6. Solana, DOGE, BCH, DASH, ZEC-t
-    let sol = classify_destination("11111111111111111111111111111111111111111111").unwrap();
+    let sol = classify_destination("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v").unwrap();
     assert_eq!(sol.rail, PaymentRail::Solana);
 
     let doge = classify_destination("D8vFz4p1L37jdg47HXKtSujChhP9f3doTK").unwrap();
@@ -91,10 +91,10 @@ fn test_auto_rail_classifier_across_all_major_chains_and_uris() {
         classify_destination("bitcoincash:qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6a").unwrap();
     assert_eq!(bch.rail, PaymentRail::BitcoinCash);
 
-    let dash = classify_destination("Xw9X1a2b3c4d5e6f7g8h9j1k2m3n4p5q6r").unwrap();
+    let dash = classify_destination("XpFTzZmxmMpqfuh81STWrBRKXVBUAsi3KG").unwrap();
     assert_eq!(dash.rail, PaymentRail::Dash);
 
-    let zec = classify_destination("t1Rv4exT7bqhZqi2j7xz8bUHDMxwosrjADU").unwrap();
+    let zec = classify_destination("t1J5Pw6QaKRLgFmWEVfHFAtZeaVVT6hFG61").unwrap();
     assert_eq!(zec.rail, PaymentRail::ZcashTransparent);
 }
 
