@@ -1,21 +1,43 @@
-import { MastercoinWasm } from "./wasm_client.js";
-import { isValidOrigin, toPlainObject, toSafeOriginMap } from "./origin_utils.js";
-import { ctEqualStrings } from "./crypto_secp256k1.js";
+import { MastercoinWasm, requireSignetSendSupport } from "./wasm_client.js";
+import {
+  isMandateReplayed,
+  isValidOrigin,
+  pruneConsumedMandates,
+  toPlainObject,
+  toSafeDigestMap,
+  toSafeOriginMap,
+} from "./origin_utils.js";
+import { ctEqualStrings, sha256Hex } from "./crypto_secp256k1.js";
 import {
   HIGH_TICKET_ATOMIC,
+  MAINNET_EXODUS_ADDRESS,
+  RETIRED_PREFIXES,
+  TESTNET_EXODUS_ADDRESS,
   UNDO_WINDOW_MINUTES,
   computeBuyerProtectionFee,
   computeCheckoutDigest,
+  computeDraftCheckoutDigest,
+  computeSubscriptionMandateDigest,
   freebayTrustStrip,
+  validateDraftCheckout,
   validateFreebayCheckout,
+  validateSubscriptionMandate,
 } from "./uri_parser.js";
 
-export { freebayTrustStrip, validateFreebayCheckout };
+export { freebayTrustStrip, validateDraftCheckout, validateFreebayCheckout, validateSubscriptionMandate };
 export const STORAGE_PENDING_CHECKOUT = "pending_freebay_checkouts";
 export const STORAGE_APPROVED_CHECKOUT = "approved_freebay_checkouts";
+export const STORAGE_PENDING_DRAFT = "pending_draft_checkouts";
+export const STORAGE_APPROVED_DRAFT = "approved_draft_checkouts";
+export const STORAGE_PENDING_MANDATE = "pending_subscription_mandates";
+export const STORAGE_APPROVED_MANDATE = "approved_subscription_mandates";
+export const STORAGE_CONSUMED_MANDATES = "consumed_subscription_mandates";
+export const MAX_CONSUMED_MANDATES = 256;
 export const STORAGE_TRUSTED_SELLERS = "trusted_freebay_sellers";
 export const PENDING_TTL_MS = 10 * 60 * 1000;
 export const MAX_APPROVED_CHECKOUTS = 64;
+export const DRAFT_WARNING_BANNER =
+  "UNVERIFIED MERCHANT DRAFT — verify recipient & amount before paying";
 
 const COMPRESSED_PK_RE = /^(02|03)[0-9a-f]{64}$/;
 const REQUEST_ID_RE = /^[0-9a-f]{16,64}$/;
@@ -266,6 +288,659 @@ export async function rejectPendingFreebayCheckout(origin, requestId = null, dep
   return { ok: true };
 }
 
+/** Pure view model for an unverified merchant draft checkout (no DOM, unit-testable). */
+export function buildDraftCheckoutViewModel(draft, { nowUnix, expectedNetwork } = {}) {
+  const opts = {};
+  if (nowUnix !== undefined) opts.nowUnix = nowUnix;
+  if (expectedNetwork !== undefined) opts.expectedNetwork = expectedNetwork;
+  const validated = validateDraftCheckout(draft, opts);
+  if (!validated.ok) return { ok: false, error: validated.error };
+  const value = validated.value;
+  const draftDigest = computeDraftCheckoutDigest(value);
+  return {
+    ok: true,
+    value: {
+      ...value,
+      draft: true,
+      signatureVerified: false,
+      draft_digest: draftDigest,
+      warning_banner: DRAFT_WARNING_BANNER,
+      default_rail: value.rails[0],
+    },
+  };
+}
+
+/**
+ * Origin-isolated, TOCTOU-bound popup approval for an unsigned merchant draft checkout.
+ * Enforces unlocked vault, TTL, constant-time requestId + draftDigest match, and
+ * full fail-closed re-validation before promoting to STORAGE_APPROVED_DRAFT.
+ */
+export async function approvePendingDraftCheckout(
+  origin,
+  requestId,
+  expectedDigest,
+  userOptions = {},
+  deps = {}
+) {
+  const storageApi = deps.storageApi || chrome.storage.local;
+  const now = deps.now ? deps.now() : Date.now();
+  const nowUnix = Math.floor(now / 1000);
+  const unlocked =
+    typeof deps.isUnlocked === "function"
+      ? Boolean(deps.isUnlocked())
+      : deps.isUnlocked !== undefined
+        ? Boolean(deps.isUnlocked)
+        : session !== null;
+
+  if (!unlocked) {
+    return {
+      ok: false,
+      error: "Unlock your vault first before confirming a draft checkout.",
+    };
+  }
+  if (!isValidOrigin(origin)) return { ok: false, error: "Invalid origin" };
+  if (typeof requestId !== "string" || !REQUEST_ID_RE.test(requestId)) {
+    return { ok: false, error: "Missing or invalid draft request_id" };
+  }
+  if (typeof expectedDigest !== "string" || !DIGEST_HEX_RE.test(expectedDigest)) {
+    return { ok: false, error: "Missing or invalid expected draft_digest" };
+  }
+  if (
+    userOptions !== null &&
+    userOptions !== undefined &&
+    (typeof userOptions !== "object" || Array.isArray(userOptions))
+  ) {
+    return { ok: false, error: "userOptions must be a plain object" };
+  }
+  const opts = userOptions || {};
+
+  const res = await storageApi.get(STORAGE_PENDING_DRAFT);
+  const pending = toSafeOriginMap(res[STORAGE_PENDING_DRAFT]);
+  if (!Object.hasOwn(pending, origin)) {
+    return { ok: false, error: "No pending draft checkout for this origin" };
+  }
+  const entry = pending[origin];
+  if (!entry || entry.origin !== origin) {
+    return { ok: false, error: "Pending draft origin mismatch — refused" };
+  }
+  if (
+    typeof entry.requestedAt !== "number" ||
+    !Number.isFinite(entry.requestedAt) ||
+    now < entry.requestedAt ||
+    now - entry.requestedAt > PENDING_TTL_MS
+  ) {
+    delete pending[origin];
+    await storageApi.set({ [STORAGE_PENDING_DRAFT]: toPlainObject(pending) });
+    return { ok: false, error: "Pending draft checkout expired — request a fresh draft" };
+  }
+  if (typeof entry.request_id !== "string" || !ctEqualStrings(entry.request_id, requestId)) {
+    return {
+      ok: false,
+      error: "Pending draft request_id mismatch — possible TOCTOU substitution refused",
+    };
+  }
+  if (
+    typeof entry.draft_digest !== "string" ||
+    !ctEqualStrings(entry.draft_digest, expectedDigest)
+  ) {
+    return {
+      ok: false,
+      error: "Pending draft digest mismatch — possible TOCTOU substitution refused",
+    };
+  }
+
+  const validateOpts = { nowUnix };
+  if (deps.expectedNetwork) validateOpts.expectedNetwork = deps.expectedNetwork;
+  const revalidated = validateDraftCheckout(entry.draft, validateOpts);
+  if (!revalidated.ok) {
+    return {
+      ok: false,
+      error: `Pending draft failed re-validation: ${revalidated.error}`,
+    };
+  }
+  const actualDigest = computeDraftCheckoutDigest(revalidated.value);
+  if (!ctEqualStrings(actualDigest, expectedDigest)) {
+    return {
+      ok: false,
+      error: "Recomputed draft digest mismatch — possible storage tampering refused",
+    };
+  }
+
+  const selectedRail =
+    opts.selectedRail !== undefined ? opts.selectedRail : revalidated.value.rails[0];
+  if (typeof selectedRail !== "string" || !revalidated.value.rails.includes(selectedRail)) {
+    return {
+      ok: false,
+      error: `Selected rail '${String(selectedRail)}' is not accepted by this draft`,
+    };
+  }
+
+  const approvedRes = await storageApi.get(STORAGE_APPROVED_DRAFT);
+  const approved = toSafeOriginMap(approvedRes[STORAGE_APPROVED_DRAFT]);
+  const approvedRecord = {
+    origin,
+    request_id: requestId,
+    draft_digest: actualDigest,
+    requestedAt: entry.requestedAt,
+    approvedAt: now,
+    status: "user-confirmed-draft",
+    draft: true,
+    signatureVerified: false,
+    warning_acknowledged: DRAFT_WARNING_BANNER,
+    checkout: revalidated.value,
+    selected_rail: selectedRail,
+  };
+  approved[origin] = approvedRecord;
+  pruneApprovedCheckoutMap(approved, MAX_APPROVED_CHECKOUTS);
+
+  delete pending[origin];
+  await storageApi.set({
+    [STORAGE_PENDING_DRAFT]: toPlainObject(pending),
+    [STORAGE_APPROVED_DRAFT]: toPlainObject(approved),
+  });
+  return { ok: true, value: approvedRecord };
+}
+
+export async function rejectPendingDraftCheckout(origin, requestId = null, deps = {}) {
+  const storageApi = deps.storageApi || chrome.storage.local;
+  if (!isValidOrigin(origin)) return { ok: false, error: "Invalid origin" };
+  const res = await storageApi.get(STORAGE_PENDING_DRAFT);
+  const pending = toSafeOriginMap(res[STORAGE_PENDING_DRAFT]);
+  if (!Object.hasOwn(pending, origin)) {
+    return { ok: false, error: "No pending draft checkout for this origin" };
+  }
+  if (requestId !== null && requestId !== undefined) {
+    const entry = pending[origin];
+    if (
+      typeof requestId !== "string" ||
+      !entry ||
+      typeof entry.request_id !== "string" ||
+      !ctEqualStrings(entry.request_id, requestId)
+    ) {
+      return { ok: false, error: "Pending draft request_id mismatch — reject refused" };
+    }
+  }
+  delete pending[origin];
+  await storageApi.set({ [STORAGE_PENDING_DRAFT]: toPlainObject(pending) });
+  return { ok: true };
+}
+
+/** Pure view model for a non-custodial Subscription Mandate approval (no DOM, unit-testable). */
+export function buildSubscriptionMandateViewModel(mandate, { nowUnix, expectedNetwork } = {}) {
+  const opts = {};
+  if (nowUnix !== undefined) opts.nowUnix = nowUnix;
+  if (expectedNetwork !== undefined) opts.expectedNetwork = expectedNetwork;
+  const validated = validateSubscriptionMandate(mandate, opts);
+  if (!validated.ok) return { ok: false, error: validated.error };
+  const value = validated.value;
+  const mandateDigest = computeSubscriptionMandateDigest(value);
+  return {
+    ok: true,
+    value: {
+      ...value,
+      mandate_digest: mandateDigest,
+      protocol_fee_label: "0% Protocol Fee",
+    },
+  };
+}
+
+/**
+ * Origin-isolated, TOCTOU-bound popup approval for a non-custodial Subscription Mandate.
+ * Enforces unlocked vault, TTL, constant-time requestId + mandateDigest match, and
+ * full fail-closed re-validation (including protocolFeeBps === 0 and BigInt caps).
+ */
+export async function approvePendingSubscriptionMandate(
+  origin,
+  requestId,
+  expectedDigest,
+  deps = {}
+) {
+  const storageApi = deps.storageApi || chrome.storage.local;
+  const now = deps.now ? deps.now() : Date.now();
+  const nowUnix = Math.floor(now / 1000);
+  const unlocked =
+    typeof deps.isUnlocked === "function"
+      ? Boolean(deps.isUnlocked())
+      : deps.isUnlocked !== undefined
+        ? Boolean(deps.isUnlocked)
+        : session !== null;
+
+  if (!unlocked) {
+    return {
+      ok: false,
+      error: "Unlock your vault first before approving a subscription mandate.",
+    };
+  }
+  if (!isValidOrigin(origin)) return { ok: false, error: "Invalid origin" };
+  if (typeof requestId !== "string" || !REQUEST_ID_RE.test(requestId)) {
+    return { ok: false, error: "Missing or invalid mandate request_id" };
+  }
+  if (typeof expectedDigest !== "string" || !DIGEST_HEX_RE.test(expectedDigest)) {
+    return { ok: false, error: "Missing or invalid expected mandate_digest" };
+  }
+
+  const res = await storageApi.get(STORAGE_PENDING_MANDATE);
+  const pending = toSafeOriginMap(res[STORAGE_PENDING_MANDATE]);
+  if (!Object.hasOwn(pending, origin)) {
+    return { ok: false, error: "No pending subscription mandate for this origin" };
+  }
+  const entry = pending[origin];
+  if (!entry || entry.origin !== origin) {
+    return { ok: false, error: "Pending mandate origin mismatch — refused" };
+  }
+  if (
+    typeof entry.requestedAt !== "number" ||
+    !Number.isFinite(entry.requestedAt) ||
+    now < entry.requestedAt ||
+    now - entry.requestedAt > PENDING_TTL_MS
+  ) {
+    delete pending[origin];
+    await storageApi.set({ [STORAGE_PENDING_MANDATE]: toPlainObject(pending) });
+    return { ok: false, error: "Pending subscription mandate expired — request a fresh mandate" };
+  }
+  if (typeof entry.request_id !== "string" || !ctEqualStrings(entry.request_id, requestId)) {
+    return {
+      ok: false,
+      error: "Pending mandate request_id mismatch — possible TOCTOU substitution refused",
+    };
+  }
+  if (
+    typeof entry.mandate_digest !== "string" ||
+    !ctEqualStrings(entry.mandate_digest, expectedDigest)
+  ) {
+    return {
+      ok: false,
+      error: "Pending mandate digest mismatch — possible TOCTOU substitution refused",
+    };
+  }
+
+  const validateOpts = { nowUnix };
+  if (deps.expectedNetwork) validateOpts.expectedNetwork = deps.expectedNetwork;
+  const revalidated = validateSubscriptionMandate(entry.mandate, validateOpts);
+  if (!revalidated.ok) {
+    return {
+      ok: false,
+      error: `Pending mandate failed re-validation: ${revalidated.error}`,
+    };
+  }
+  const actualDigest = computeSubscriptionMandateDigest(revalidated.value);
+  if (!ctEqualStrings(actualDigest, expectedDigest)) {
+    return {
+      ok: false,
+      error: "Recomputed mandate digest mismatch — possible storage tampering refused",
+    };
+  }
+
+  const approvedRes = await storageApi.get(STORAGE_APPROVED_MANDATE);
+  const approved = toSafeOriginMap(approvedRes[STORAGE_APPROVED_MANDATE]);
+  const consumedRes = await storageApi.get(STORAGE_CONSUMED_MANDATES);
+  const consumed = toSafeDigestMap(consumedRes[STORAGE_CONSUMED_MANDATES]);
+  if (isMandateReplayed(consumed, approved, actualDigest, revalidated.value.mandate_id)) {
+    delete pending[origin];
+    await storageApi.set({ [STORAGE_PENDING_MANDATE]: toPlainObject(pending) });
+    return {
+      ok: false,
+      error: "Subscription mandate replay refused — mandate was already approved/consumed.",
+    };
+  }
+  const approvedRecord = {
+    origin,
+    request_id: requestId,
+    mandate_digest: actualDigest,
+    mandate_id: revalidated.value.mandate_id ?? null,
+    requestedAt: entry.requestedAt,
+    approvedAt: now,
+    status: "user-confirmed-mandate",
+    protocol_fee_bps: 0,
+    mandate: revalidated.value,
+  };
+  approved[origin] = approvedRecord;
+  pruneApprovedCheckoutMap(approved, MAX_APPROVED_CHECKOUTS);
+  consumed[actualDigest] = {
+    mandate_digest: actualDigest,
+    mandate_id: revalidated.value.mandate_id ?? null,
+    origin,
+    approvedAt: now,
+  };
+  pruneConsumedMandates(consumed, MAX_CONSUMED_MANDATES);
+
+  delete pending[origin];
+  await storageApi.set({
+    [STORAGE_PENDING_MANDATE]: toPlainObject(pending),
+    [STORAGE_APPROVED_MANDATE]: toPlainObject(approved),
+    [STORAGE_CONSUMED_MANDATES]: toPlainObject(consumed),
+  });
+  return { ok: true, value: approvedRecord };
+}
+
+export async function rejectPendingSubscriptionMandate(origin, requestId = null, deps = {}) {
+  const storageApi = deps.storageApi || chrome.storage.local;
+  if (!isValidOrigin(origin)) return { ok: false, error: "Invalid origin" };
+  const res = await storageApi.get(STORAGE_PENDING_MANDATE);
+  const pending = toSafeOriginMap(res[STORAGE_PENDING_MANDATE]);
+  if (!Object.hasOwn(pending, origin)) {
+    return { ok: false, error: "No pending subscription mandate for this origin" };
+  }
+  if (requestId !== null && requestId !== undefined) {
+    const entry = pending[origin];
+    if (
+      typeof requestId !== "string" ||
+      !entry ||
+      typeof entry.request_id !== "string" ||
+      !ctEqualStrings(entry.request_id, requestId)
+    ) {
+      return { ok: false, error: "Pending mandate request_id mismatch — reject refused" };
+    }
+  }
+  delete pending[origin];
+  await storageApi.set({ [STORAGE_PENDING_MANDATE]: toPlainObject(pending) });
+  return { ok: true };
+}
+
+// ---------------------------------------------------------------------------
+// Experimental Signet/Regtest Checkout Signing (Raw Hex, Never Auto-Broadcast)
+// ---------------------------------------------------------------------------
+
+export const SIGNET_ASSET_PROPERTY_MAP = Object.freeze({
+  MSC: 1,
+  TMSC: 2,
+  USDT: 31,
+  sUSDT: 31,
+  SUSDT: 31,
+});
+
+export const SIGNET_CHECKOUT_REVIEW_DOMAIN = "Mastercoin:SignetCheckoutReview:v1\0";
+export const SIGNET_BROADCAST_NOTE =
+  "Experimental Signet/regtest only — never auto-broadcasts. Copy raw hex and broadcast via your Signet node (sendrawtransaction).";
+
+const MAX_SAFE_INT_BIG = BigInt(Number.MAX_SAFE_INTEGER);
+const EXTRA_RETIRED_PREFIXES = Object.freeze([
+  ...RETIRED_PREFIXES,
+  "mscp1",
+  "tmscp1",
+  "smscp1",
+  "rmscp1",
+  "mscq1",
+  "mscpool1",
+]);
+
+function canonicalJson(val) {
+  if (val === null || typeof val !== "object") return JSON.stringify(val);
+  if (Array.isArray(val)) return `[${val.map(canonicalJson).join(",")}]`;
+  return `{${Object.keys(val)
+    .sort()
+    .map((k) => `${JSON.stringify(k)}:${canonicalJson(val[k])}`)
+    .join(",")}}`;
+}
+
+function validateSignetOrRegtestAddr(addr, net, label, requireLegacyOmni = false) {
+  if (typeof addr !== "string" || addr.trim().length === 0) {
+    return `${label} address is required.`;
+  }
+  const s = addr.trim();
+  if (/[\x00-\x1f\x7f]/.test(s)) {
+    return `${label} address contains control characters.`;
+  }
+  const lower = s.toLowerCase();
+  if (
+    s === MAINNET_EXODUS_ADDRESS ||
+    s === TESTNET_EXODUS_ADDRESS ||
+    lower === MAINNET_EXODUS_ADDRESS.toLowerCase() ||
+    lower === TESTNET_EXODUS_ADDRESS.toLowerCase()
+  ) {
+    return `${label} is the Exodus address — refused fail-closed.`;
+  }
+  for (const prefix of EXTRA_RETIRED_PREFIXES) {
+    if (lower.startsWith(prefix)) {
+      return `${label} uses retired prefix '${prefix}' — refused fail-closed.`;
+    }
+  }
+  if (s.startsWith("1") || s.startsWith("3") || lower.startsWith("bc1") || lower.startsWith("msc1")) {
+    return `${label} is a mainnet address — refused (experimental Signet/regtest only).`;
+  }
+  if (net === "signet" && (lower.startsWith("bcrt1") || lower.startsWith("rmsc1"))) {
+    return `${label} is a regtest address and does not match Signet.`;
+  }
+  if (net === "regtest" && (lower.startsWith("tb1") || lower.startsWith("smsc1"))) {
+    return `${label} is a Signet address and does not match regtest.`;
+  }
+  if (lower.startsWith("smsc1") || lower.startsWith("tmsc1") || lower.startsWith("rmsc1")) {
+    return `${label} is a shielded unified address; use the shielded wallet flow instead of L1 simple send.`;
+  }
+  if (requireLegacyOmni) {
+    if (lower.startsWith("tb1") || lower.startsWith("bcrt1")) {
+      return `Omni Simple Send refuses witness ${label} address (tb1/bcrt1): legacy P2PKH/P2SH (m/n/2) required for omnicored Class C safety.`;
+    }
+    const ch = s[0];
+    if (ch !== "m" && ch !== "n" && ch !== "2") {
+      return `Omni Simple Send requires a Signet/regtest legacy P2PKH/P2SH ${label} address (m/n/2).`;
+    }
+  }
+  return null;
+}
+
+/**
+ * Derive validated `wasm_signet_build_send` params from a user-confirmed
+ * Signet/regtest non-escrow checkout record.
+ */
+export function buildSignetSendFromApprovedCheckout(approvedRecord, opts = {}) {
+  try {
+    if (!approvedRecord || typeof approvedRecord !== "object") {
+      return { ok: false, error: "No approved checkout record provided." };
+    }
+    const status = approvedRecord.status;
+    if (status !== "user-confirmed" && status !== "user-confirmed-draft") {
+      return {
+        ok: false,
+        error: "Checkout must be explicitly user-confirmed before Signet transaction building.",
+      };
+    }
+    const checkoutDigest = approvedRecord.checkout_digest || approvedRecord.draft_digest || "";
+    if (typeof checkoutDigest !== "string" || !DIGEST_HEX_RE.test(checkoutDigest)) {
+      return { ok: false, error: "Approved checkout is missing a valid 64-hex digest." };
+    }
+    const checkout = approvedRecord.checkout;
+    if (!checkout || typeof checkout !== "object") {
+      return { ok: false, error: "Approved checkout payload is missing." };
+    }
+    if (checkout.kind === "escrow") {
+      return {
+        ok: false,
+        error: "Escrow checkouts require a multi-party escrow funding transaction, not a direct simple send.",
+      };
+    }
+    const net = String(checkout.net || checkout.network || "").trim().toLowerCase();
+    if (net !== "signet" && net !== "regtest") {
+      return {
+        ok: false,
+        error: "Live Signet signing refuses mainnet: experimental Signet/regtest only, no real funds.",
+      };
+    }
+
+    const { handle, utxos, changeAddress, feeRateSatVb, propertyId, recipientOverride } = opts || {};
+    if (!Number.isSafeInteger(handle) || handle < 0) {
+      return { ok: false, error: "Unlocked wallet handle must be a non-negative safe integer." };
+    }
+    if (!Array.isArray(utxos) || utxos.length === 0) {
+      return { ok: false, error: "Provide at least one Signet/regtest UTXO array entry." };
+    }
+    if (!Number.isSafeInteger(feeRateSatVb) || feeRateSatVb < 1) {
+      return { ok: false, error: "Fee rate must be a positive integer (sat/vB)." };
+    }
+
+    const rawRecipient =
+      checkout.recipient && String(checkout.recipient).trim().length > 0
+        ? String(checkout.recipient).trim()
+        : recipientOverride
+          ? String(recipientOverride).trim()
+          : "";
+    if (!rawRecipient) {
+      return {
+        ok: false,
+        error: "Approved checkout has no recipient address. Provide recipientOverride for Signet send.",
+      };
+    }
+
+    const rawAmt = String(checkout.amt ?? checkout.amount_atomic ?? "").trim();
+    if (!/^\d+$/.test(rawAmt)) {
+      return { ok: false, error: "Approved checkout amount must be a positive integer." };
+    }
+    const amtBig = BigInt(rawAmt);
+    if (amtBig < 1n || amtBig > MAX_SAFE_INT_BIG) {
+      return {
+        ok: false,
+        error: `Amount ${rawAmt} exceeds safe integer range (1..=${Number.MAX_SAFE_INTEGER}); refused to avoid precision loss.`,
+      };
+    }
+
+    const asset = String(checkout.asset || checkout.settle_asset || "").trim();
+    const assetUpper = asset.toUpperCase();
+    const isBtc = assetUpper === "BTC" || assetUpper === "TBTC" || assetUpper === "SBTC";
+
+    const recipErr = validateSignetOrRegtestAddr(rawRecipient, net, "Recipient", !isBtc);
+    if (recipErr) return { ok: false, error: recipErr };
+    const changeErr = validateSignetOrRegtestAddr(
+      typeof changeAddress === "string" ? changeAddress : "",
+      net,
+      "Change",
+      !isBtc
+    );
+    if (changeErr) return { ok: false, error: changeErr };
+
+    if (isBtc) {
+      return {
+        ok: true,
+        checkout_digest: checkoutDigest,
+        params: {
+          network: net,
+          kind: "btc",
+          handle,
+          to: rawRecipient,
+          change_address: changeAddress.trim(),
+          amount_sats: Number(amtBig),
+          fee_rate_sat_vb: feeRateSatVb,
+          utxos,
+        },
+      };
+    }
+
+    let resolvedProp = null;
+    if (propertyId !== undefined && propertyId !== null && propertyId !== "") {
+      if (!Number.isSafeInteger(propertyId) || propertyId < 1) {
+        return { ok: false, error: "propertyId override must be a positive safe integer." };
+      }
+      resolvedProp = propertyId;
+    } else if (Object.hasOwn(SIGNET_ASSET_PROPERTY_MAP, asset)) {
+      resolvedProp = SIGNET_ASSET_PROPERTY_MAP[asset];
+    } else if (Object.hasOwn(SIGNET_ASSET_PROPERTY_MAP, assetUpper)) {
+      resolvedProp = SIGNET_ASSET_PROPERTY_MAP[assetUpper];
+    }
+    if (!resolvedProp) {
+      return {
+        ok: false,
+        error: `Unknown Omni asset '${asset}' for Signet send (no mapped property ID).`,
+      };
+    }
+
+    return {
+      ok: true,
+      checkout_digest: checkoutDigest,
+      params: {
+        network: net,
+        kind: "omni-simple-send",
+        handle,
+        to: rawRecipient,
+        change_address: changeAddress.trim(),
+        property_id: resolvedProp,
+        amount: Number(amtBig),
+        fee_rate_sat_vb: feeRateSatVb,
+        utxos,
+      },
+    };
+  } catch (err) {
+    return { ok: false, error: err && err.message ? err.message : String(err) };
+  }
+}
+
+const signetUtf8Encoder = new TextEncoder();
+
+export function computeSignetReviewDigest(checkoutDigest, params) {
+  return sha256Hex(
+    signetUtf8Encoder.encode(
+      `${SIGNET_CHECKOUT_REVIEW_DOMAIN}${checkoutDigest}\n${canonicalJson(params)}`
+    )
+  );
+}
+
+export function reviewSignetCheckoutSign(approvedRecord, opts = {}, deps = {}) {
+  const builtParams = buildSignetSendFromApprovedCheckout(approvedRecord, opts);
+  if (!builtParams.ok) return builtParams;
+  const wasmLike = deps.wasm;
+  const supportErr = requireSignetSendSupport(wasmLike);
+  if (supportErr) return { ok: false, error: supportErr };
+  try {
+    const built = wasmLike.signetBuildSend(builtParams.params);
+    const reviewDigest = computeSignetReviewDigest(
+      builtParams.checkout_digest,
+      builtParams.params
+    );
+    return {
+      ok: true,
+      review_digest: reviewDigest,
+      checkout_digest: builtParams.checkout_digest,
+      unsigned_tx_hex: built.unsigned_tx_hex || "",
+      fee_sats: built.fee_sats,
+      change_sats: built.change_sats,
+      summary: built.summary || "",
+      params: builtParams.params,
+    };
+  } catch (err) {
+    return { ok: false, error: err && err.message ? err.message : String(err) };
+  }
+}
+
+export function executeSignetCheckoutSign(
+  approvedRecord,
+  opts = {},
+  expectedReviewDigest = "",
+  deps = {}
+) {
+  if (typeof expectedReviewDigest !== "string" || !DIGEST_HEX_RE.test(expectedReviewDigest)) {
+    return {
+      ok: false,
+      error: "Missing or malformed review_digest — run Review Signet TX first.",
+    };
+  }
+  const builtParams = buildSignetSendFromApprovedCheckout(approvedRecord, opts);
+  if (!builtParams.ok) return builtParams;
+  const actualDigest = computeSignetReviewDigest(
+    builtParams.checkout_digest,
+    builtParams.params
+  );
+  if (!ctEqualStrings(actualDigest, expectedReviewDigest)) {
+    return {
+      ok: false,
+      error: "Signet review digest mismatch — inputs changed since review (TOCTOU refused).",
+    };
+  }
+  const wasmLike = deps.wasm;
+  const supportErr = requireSignetSendSupport(wasmLike);
+  if (supportErr) return { ok: false, error: supportErr };
+  try {
+    const signed = wasmLike.signetSignSend(builtParams.params);
+    return {
+      ok: true,
+      signed_tx_hex: signed.signed_tx_hex || "",
+      txid: signed.txid || null,
+      review_digest: actualDigest,
+      network: builtParams.params.network,
+      broadcast_note: SIGNET_BROADCAST_NOTE,
+    };
+  } catch (err) {
+    return { ok: false, error: err && err.message ? err.message : String(err) };
+  }
+}
+
 export const STORAGE_VAULT = "mcw_encrypted_vault_b64";
 export const STORAGE_APPROVED = "approved_origins";
 export const STORAGE_PENDING = "pending_connect_requests";
@@ -276,6 +951,40 @@ const $ = (id) => document.getElementById(id);
 let wasm = null;
 let session = null;
 let clipboardTimer = null;
+let activeSignetApproved = null;
+let activeSignetReviewDigest = null;
+
+function clearSignetReviewOnly() {
+  activeSignetReviewDigest = null;
+  const signBtn = $("btn-signet-sign");
+  if (signBtn) signBtn.classList.add("hidden");
+  const reviewOut = $("signet-review-output");
+  if (reviewOut) {
+    reviewOut.textContent = "";
+    reviewOut.classList.add("hidden");
+  }
+  const signedBox = $("signet-signed-box");
+  if (signedBox) signedBox.classList.add("hidden");
+  const signedHex = $("signet-signed-hex");
+  if (signedHex) signedHex.value = "";
+  const note = $("signet-broadcast-note");
+  if (note) note.textContent = "";
+}
+
+function clearSignetSignUi() {
+  activeSignetApproved = null;
+  clearSignetReviewOnly();
+  const sec = $("signet-sign-section");
+  if (sec) sec.classList.add("hidden");
+  const sum = $("signet-sign-checkout-summary");
+  if (sum) sum.textContent = "";
+  for (const id of ["signet-change-input", "signet-utxos-input"]) {
+    const el = $(id);
+    if (el) el.value = "";
+  }
+  const feeEl = $("signet-fee-rate-input");
+  if (feeEl) feeEl.value = "1";
+}
 
 function showBanner(msg, isErr = false) {
   const b = $("banner");
@@ -324,6 +1033,15 @@ function scrubDomSecrets() {
   if (fbProt) fbProt.checked = false;
   const fbUndo = $("freebay-undo-toggle");
   if (fbUndo) fbUndo.checked = false;
+  const draftList = $("draft-pending-list");
+  if (draftList) draftList.textContent = "";
+  const draftSec = $("draft-checkout-section");
+  if (draftSec) draftSec.classList.add("hidden");
+  const mandateList = $("mandate-pending-list");
+  if (mandateList) mandateList.textContent = "";
+  const mandateSec = $("mandate-section");
+  if (mandateSec) mandateSec.classList.add("hidden");
+  clearSignetSignUi();
   for (const id of [
     "create-pass",
     "create-pass2",
@@ -571,8 +1289,341 @@ export async function renderFreebayPending(deps = {}) {
   }
 }
 
+export async function renderDraftPending(deps = {}) {
+  const doc = deps.doc || document;
+  const byId = (id) => doc.getElementById(id);
+  const storageApi = deps.storageApi || chrome.storage.local;
+  const now = deps.now ? deps.now() : Date.now();
+  const nowUnix = Math.floor(now / 1000);
+  const onApprove =
+    deps.approve || ((o, rid, dig, uo) => approvePendingDraftCheckout(o, rid, dig, uo, deps));
+  const onReject = deps.reject || ((o, rid) => rejectPendingDraftCheckout(o, rid, deps));
+  const onNotify = deps.showBanner || showBanner;
+  const onRefresh = deps.refresh || renderPendingAndConnected;
+
+  const section = byId("draft-checkout-section");
+  const list = byId("draft-pending-list");
+  if (!section || !list) return;
+
+  const pendingRes = await storageApi.get(STORAGE_PENDING_DRAFT);
+  const pending = toSafeOriginMap(pendingRes[STORAGE_PENDING_DRAFT]);
+  list.textContent = "";
+  const origins = Object.keys(pending);
+  if (origins.length === 0) {
+    section.classList.add("hidden");
+    return;
+  }
+  section.classList.remove("hidden");
+
+  for (const origin of origins) {
+    const entry = pending[origin];
+    const row = doc.createElement("div");
+    row.className = "stack draft-row";
+    row.dataset.origin = origin;
+
+    const title = doc.createElement("span");
+    title.className = "muted";
+    title.textContent = origin;
+    row.append(title);
+
+    const warnBanner = doc.createElement("div");
+    warnBanner.className = "alert warn-banner";
+    warnBanner.dataset.role = "draft-warning-banner";
+    warnBanner.textContent = DRAFT_WARNING_BANNER;
+    row.append(warnBanner);
+
+    const entryExpired =
+      !entry ||
+      entry.origin !== origin ||
+      typeof entry.requestedAt !== "number" ||
+      !Number.isFinite(entry.requestedAt) ||
+      now < entry.requestedAt ||
+      now - entry.requestedAt > PENDING_TTL_MS;
+    const hasBinding =
+      Boolean(entry) &&
+      typeof entry.request_id === "string" &&
+      REQUEST_ID_RE.test(entry.request_id) &&
+      typeof entry.draft_digest === "string" &&
+      DIGEST_HEX_RE.test(entry.draft_digest);
+
+    const vm =
+      !entryExpired && hasBinding
+        ? buildDraftCheckoutViewModel(entry.draft, {
+            nowUnix,
+            ...(deps.expectedNetwork ? { expectedNetwork: deps.expectedNetwork } : {}),
+          })
+        : {
+            ok: false,
+            error: entryExpired
+              ? "Pending draft expired or origin mismatch"
+              : "Pending draft missing request_id or digest binding",
+          };
+    const digestMatches =
+      vm.ok && hasBinding && ctEqualStrings(vm.value.draft_digest, entry.draft_digest);
+    const isValidRow = vm.ok && digestMatches;
+
+    const actions = doc.createElement("div");
+    actions.className = "row";
+
+    if (isValidRow) {
+      row.dataset.requestId = entry.request_id;
+      row.dataset.draftDigest = entry.draft_digest;
+
+      const detail = doc.createElement("span");
+      detail.className = "mono-box";
+      detail.dataset.role = "draft-detail";
+      const parts = [
+        "UNSIGNED DRAFT",
+        `${vm.value.asset} ${vm.value.amt}`,
+        `net ${vm.value.net}`,
+        vm.value.recipient ? `to ${vm.value.recipient}` : `pk ${vm.value.pk.slice(0, 14)}…`,
+      ];
+      if (vm.value.label) parts.push(`label ${vm.value.label}`);
+      parts.push(`digest ${entry.draft_digest.slice(0, 12)}…`);
+      detail.textContent = parts.join(" · ");
+      row.append(detail);
+
+      const railLabel = doc.createElement("label");
+      railLabel.className = "muted";
+      railLabel.textContent = "Payment rail";
+      const railSelect = doc.createElement("select");
+      railSelect.dataset.role = "draft-rail-select";
+      for (const rail of vm.value.rails) {
+        const opt = doc.createElement("option");
+        opt.value = rail;
+        opt.textContent = rail;
+        railSelect.append(opt);
+      }
+      railSelect.value = vm.value.rails[0];
+      row.append(railLabel, railSelect);
+
+      const confirmBtn = doc.createElement("button");
+      confirmBtn.className = "btn sm primary";
+      confirmBtn.dataset.role = "confirm-draft-btn";
+      confirmBtn.textContent = "Confirm Draft Checkout";
+      confirmBtn.addEventListener("click", async () => {
+        const res = await onApprove(origin, entry.request_id, entry.draft_digest, {
+          selectedRail: railSelect.value,
+        });
+        onNotify(res.ok ? `Draft checkout confirmed for ${origin}.` : res.error, !res.ok);
+        await onRefresh();
+      });
+      actions.append(confirmBtn);
+    } else {
+      const errDetail = doc.createElement("span");
+      errDetail.className = "muted";
+      errDetail.dataset.role = "draft-error";
+      const errMsg = !vm.ok ? vm.error : "Pending draft digest mismatch";
+      errDetail.textContent = `Invalid draft refused: ${errMsg}`;
+      row.append(errDetail);
+    }
+
+    const rejectBtn = doc.createElement("button");
+    rejectBtn.className = "btn sm danger";
+    rejectBtn.dataset.role = "reject-draft-btn";
+    rejectBtn.textContent = "Reject";
+    rejectBtn.addEventListener("click", async () => {
+      await onReject(origin, hasBinding ? entry.request_id : null);
+      await onRefresh();
+    });
+    actions.append(rejectBtn);
+    row.append(actions);
+    list.append(row);
+  }
+}
+
+export async function renderMandatePending(deps = {}) {
+  const doc = deps.doc || document;
+  const byId = (id) => doc.getElementById(id);
+  const storageApi = deps.storageApi || chrome.storage.local;
+  const now = deps.now ? deps.now() : Date.now();
+  const nowUnix = Math.floor(now / 1000);
+  const onApprove =
+    deps.approve || ((o, rid, dig) => approvePendingSubscriptionMandate(o, rid, dig, deps));
+  const onReject = deps.reject || ((o, rid) => rejectPendingSubscriptionMandate(o, rid, deps));
+  const onNotify = deps.showBanner || showBanner;
+  const onRefresh = deps.refresh || renderPendingAndConnected;
+
+  const section = byId("mandate-section");
+  const list = byId("mandate-pending-list");
+  if (!section || !list) return;
+
+  const pendingRes = await storageApi.get(STORAGE_PENDING_MANDATE);
+  const pending = toSafeOriginMap(pendingRes[STORAGE_PENDING_MANDATE]);
+  list.textContent = "";
+  const origins = Object.keys(pending);
+  if (origins.length === 0) {
+    section.classList.add("hidden");
+    return;
+  }
+  section.classList.remove("hidden");
+
+  for (const origin of origins) {
+    const entry = pending[origin];
+    const row = doc.createElement("div");
+    row.className = "stack mandate-row";
+    row.dataset.origin = origin;
+
+    const title = doc.createElement("span");
+    title.className = "muted";
+    title.textContent = origin;
+    row.append(title);
+
+    const entryExpired =
+      !entry ||
+      entry.origin !== origin ||
+      typeof entry.requestedAt !== "number" ||
+      !Number.isFinite(entry.requestedAt) ||
+      now < entry.requestedAt ||
+      now - entry.requestedAt > PENDING_TTL_MS;
+    const hasBinding =
+      Boolean(entry) &&
+      typeof entry.request_id === "string" &&
+      REQUEST_ID_RE.test(entry.request_id) &&
+      typeof entry.mandate_digest === "string" &&
+      DIGEST_HEX_RE.test(entry.mandate_digest);
+
+    const vm =
+      !entryExpired && hasBinding
+        ? buildSubscriptionMandateViewModel(entry.mandate, {
+            nowUnix,
+            ...(deps.expectedNetwork ? { expectedNetwork: deps.expectedNetwork } : {}),
+          })
+        : {
+            ok: false,
+            error: entryExpired
+              ? "Pending subscription mandate expired or origin mismatch"
+              : "Pending subscription mandate missing request_id or digest binding",
+          };
+    const digestMatches =
+      vm.ok && hasBinding && ctEqualStrings(vm.value.mandate_digest, entry.mandate_digest);
+    const isValidRow = vm.ok && digestMatches;
+
+    const actions = doc.createElement("div");
+    actions.className = "row";
+
+    if (isValidRow) {
+      row.dataset.requestId = entry.request_id;
+      row.dataset.mandateDigest = entry.mandate_digest;
+
+      const feeBadge = doc.createElement("span");
+      feeBadge.className = "badge fee-zero-badge";
+      feeBadge.dataset.role = "mandate-fee-badge";
+      feeBadge.textContent = vm.value.protocol_fee_label;
+      row.append(feeBadge);
+
+      const detail = doc.createElement("span");
+      detail.className = "mono-box";
+      detail.dataset.role = "mandate-detail";
+      const parts = [
+        vm.value.merchant_label,
+        `per-cycle cap ${vm.value.max_per_period_atomic}`,
+        `lifetime cap ${vm.value.max_lifetime_atomic}`,
+        `interval ${vm.value.period_seconds}s`,
+        `to ${vm.value.recipient}`,
+        `net ${vm.value.net}`,
+        "0% protocol fee",
+      ];
+      if (vm.value.max_renewals !== null) {
+        parts.push(`max renewals ${vm.value.max_renewals}`);
+      }
+      parts.push(`digest ${entry.mandate_digest.slice(0, 12)}…`);
+      detail.textContent = parts.join(" · ");
+      row.append(detail);
+
+      const confirmBtn = doc.createElement("button");
+      confirmBtn.className = "btn sm primary";
+      confirmBtn.dataset.role = "confirm-mandate-btn";
+      confirmBtn.textContent = "Approve Mandate";
+      confirmBtn.addEventListener("click", async () => {
+        const res = await onApprove(origin, entry.request_id, entry.mandate_digest);
+        onNotify(res.ok ? `Subscription mandate approved for ${origin}.` : res.error, !res.ok);
+        await onRefresh();
+      });
+      actions.append(confirmBtn);
+    } else {
+      const errDetail = doc.createElement("span");
+      errDetail.className = "muted";
+      errDetail.dataset.role = "mandate-error";
+      const errMsg = !vm.ok ? vm.error : "Pending mandate digest mismatch";
+      errDetail.textContent = `Invalid mandate refused: ${errMsg}`;
+      row.append(errDetail);
+    }
+
+    const rejectBtn = doc.createElement("button");
+    rejectBtn.className = "btn sm danger";
+    rejectBtn.dataset.role = "reject-mandate-btn";
+    rejectBtn.textContent = "Reject";
+    rejectBtn.addEventListener("click", async () => {
+      await onReject(origin, hasBinding ? entry.request_id : null);
+      await onRefresh();
+    });
+    actions.append(rejectBtn);
+    row.append(actions);
+    list.append(row);
+  }
+}
+
+async function renderSignetSignSection() {
+  const sec = $("signet-sign-section");
+  const sum = $("signet-sign-checkout-summary");
+  if (!sec || !sum) return;
+  if (!session) {
+    clearSignetSignUi();
+    return;
+  }
+  const [fbApprovedRaw, draftApprovedRaw] = await Promise.all([
+    getStore(STORAGE_APPROVED_CHECKOUT, {}),
+    getStore(STORAGE_APPROVED_DRAFT, {}),
+  ]);
+  const candidates = [
+    ...Object.values(toSafeOriginMap(fbApprovedRaw)),
+    ...Object.values(toSafeOriginMap(draftApprovedRaw)),
+  ]
+    .filter((rec) => {
+      if (!rec || typeof rec !== "object" || !rec.checkout) return false;
+      if (rec.status !== "user-confirmed" && rec.status !== "user-confirmed-draft") return false;
+      if (rec.checkout.kind === "escrow") return false;
+      const net = String(rec.checkout.net || rec.checkout.network || "").toLowerCase();
+      return net === "signet" || net === "regtest";
+    })
+    .sort((a, b) => (Number(b.approvedAt) || 0) - (Number(a.approvedAt) || 0));
+
+  if (candidates.length === 0) {
+    clearSignetSignUi();
+    return;
+  }
+  const latest = candidates[0];
+  const prevDigest = activeSignetApproved
+    ? activeSignetApproved.checkout_digest || activeSignetApproved.draft_digest
+    : null;
+  const nextDigest = latest.checkout_digest || latest.draft_digest;
+  if (prevDigest !== nextDigest) {
+    clearSignetReviewOnly();
+  }
+  activeSignetApproved = latest;
+  const net = String(latest.checkout.net || latest.checkout.network || "signet").toLowerCase();
+  const asset = String(latest.checkout.asset || latest.checkout.settle_asset || "");
+  const amt = String(latest.checkout.amt ?? latest.checkout.amount_atomic ?? "");
+  const label = latest.draft ? "UNVERIFIED DRAFT" : "Signed Checkout";
+  sum.textContent = `${label} · ${net} · ${amt} atomic ${asset} · origin ${latest.origin}`;
+  const changeEl = $("signet-change-input");
+  if (changeEl && !changeEl.value.trim() && wasm && wasm.hasSignetSendSupport()) {
+    try {
+      const addrs = wasm.signetWalletAddresses(session.handle, net);
+      changeEl.value = addrs.change.p2pkh.address;
+    } catch (_) {
+      // Leave blank if WASM lacks signet addresses or wallet handle unavailable.
+    }
+  }
+  sec.classList.remove("hidden");
+}
+
 async function renderPendingAndConnected() {
   await renderFreebayPending();
+  await renderDraftPending();
+  await renderMandatePending();
+  await renderSignetSignSection();
   const pending = await getStore(STORAGE_PENDING, {});
   const pendingKeys = Object.keys(pending).filter(isValidOrigin);
   const pSec = $("pending-section");
@@ -846,6 +1897,101 @@ async function init() {
     setTimeout(() => URL.revokeObjectURL(a.href), 1000);
     showBanner("Downloaded encrypted MCW1 backup.");
   });
+
+  function collectSignetSignOpts() {
+    if (!session) throw new Error("Unlock your vault first.");
+    const feeRaw = ($("signet-fee-rate-input")?.value || "").trim();
+    if (!/^\d+$/.test(feeRaw)) throw new Error("Fee rate must be a positive integer (sat/vB).");
+    const feeRateSatVb = Number(feeRaw);
+    const utxoRaw = ($("signet-utxos-input")?.value || "").trim();
+    let utxos;
+    try {
+      utxos = JSON.parse(utxoRaw);
+    } catch (_) {
+      throw new Error("UTXOs must be a valid JSON array.");
+    }
+    return {
+      handle: session.handle,
+      changeAddress: ($("signet-change-input")?.value || "").trim(),
+      feeRateSatVb,
+      utxos,
+    };
+  }
+
+  for (const id of ["signet-change-input", "signet-fee-rate-input", "signet-utxos-input"]) {
+    const el = $(id);
+    if (el) {
+      el.addEventListener("input", clearSignetReviewOnly);
+      el.addEventListener("change", clearSignetReviewOnly);
+    }
+  }
+
+  const signetReviewBtn = $("btn-signet-review");
+  if (signetReviewBtn) {
+    signetReviewBtn.addEventListener("click", () => {
+      clearSignetReviewOnly();
+      try {
+        if (!activeSignetApproved) throw new Error("No confirmed Signet/regtest checkout selected.");
+        const opts = collectSignetSignOpts();
+        const reviewed = reviewSignetCheckoutSign(activeSignetApproved, opts, { wasm });
+        if (!reviewed.ok) throw new Error(reviewed.error);
+        activeSignetReviewDigest = reviewed.review_digest;
+        const reviewOut = $("signet-review-output");
+        if (reviewOut) {
+          reviewOut.textContent =
+            `${reviewed.summary}\nFee: ${reviewed.fee_sats} sats · Change: ${reviewed.change_sats} sats\nDigest: ${reviewed.review_digest}\nUnsigned: ${reviewed.unsigned_tx_hex}`;
+          reviewOut.classList.remove("hidden");
+        }
+        const signBtn = $("btn-signet-sign");
+        if (signBtn) signBtn.classList.remove("hidden");
+      } catch (err) {
+        clearSignetReviewOnly();
+        showBanner(err.message || String(err), true);
+      }
+    });
+  }
+
+  const signetSignBtn = $("btn-signet-sign");
+  if (signetSignBtn) {
+    signetSignBtn.addEventListener("click", () => {
+      try {
+        if (!activeSignetApproved || !activeSignetReviewDigest) {
+          throw new Error("Run '1. Review Signet TX' first.");
+        }
+        const opts = collectSignetSignOpts();
+        const signed = executeSignetCheckoutSign(
+          activeSignetApproved,
+          opts,
+          activeSignetReviewDigest,
+          { wasm }
+        );
+        if (!signed.ok) throw new Error(signed.error);
+        const signedHexEl = $("signet-signed-hex");
+        if (signedHexEl) signedHexEl.value = signed.signed_tx_hex;
+        const signedBox = $("signet-signed-box");
+        if (signedBox) signedBox.classList.remove("hidden");
+        const noteEl = $("signet-broadcast-note");
+        if (noteEl) noteEl.textContent = signed.broadcast_note;
+        showBanner("Signed experimental Signet transaction hex ready (not broadcast).");
+      } catch (err) {
+        showBanner(err.message || String(err), true);
+      }
+    });
+  }
+
+  const signetCopyBtn = $("btn-signet-copy");
+  if (signetCopyBtn) {
+    signetCopyBtn.addEventListener("click", async () => {
+      const hex = $("signet-signed-hex")?.value || "";
+      if (!hex) return;
+      try {
+        await navigator.clipboard.writeText(hex);
+        showBanner("Copied signed Signet raw hex.");
+      } catch (err) {
+        showBanner(`Clipboard write failed: ${err.message || String(err)}`, true);
+      }
+    });
+  }
 }
 
 if (typeof document !== "undefined") {

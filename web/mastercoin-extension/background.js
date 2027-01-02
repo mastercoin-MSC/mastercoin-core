@@ -3,8 +3,22 @@
 // SECURITY: Never reads, decrypts, or transmits raw wallet seeds or MCW1 vault bytes to pages.
 
 import { MastercoinWasm } from "./wasm_client.js";
-import { computeCheckoutDigest, validateFreebayCheckout } from "./uri_parser.js";
-import { isValidOrigin, toPlainObject, toSafeOriginMap } from "./origin_utils.js";
+import {
+  computeCheckoutDigest,
+  computeDraftCheckoutDigest,
+  computeSubscriptionMandateDigest,
+  validateDraftCheckout,
+  validateFreebayCheckout,
+  validateSubscriptionMandate,
+  verifyCommerceReceipt,
+} from "./uri_parser.js";
+import {
+  isMandateReplayed,
+  isValidOrigin,
+  toPlainObject,
+  toSafeDigestMap,
+  toSafeOriginMap,
+} from "./origin_utils.js";
 
 export { isValidOrigin };
 
@@ -15,12 +29,20 @@ export const ALLOWED_DAPP_METHODS = new Set([
   "mastercoin_buildPaymentUri",
   "mastercoin_verifyL1Anchor",
   "mastercoin_requestFreebayCheckout",
+  "mastercoin_requestDraftCheckout",
+  "mastercoin_requestSubscriptionMandate",
+  "mastercoin_verifyCommerceReceipt",
   "mastercoin_disconnect",
 ]);
 
 export const STORAGE_APPROVED = "approved_origins";
 export const STORAGE_PENDING = "pending_connect_requests";
 export const STORAGE_PENDING_CHECKOUT = "pending_freebay_checkouts";
+export const STORAGE_PENDING_DRAFT = "pending_draft_checkouts";
+export const STORAGE_PENDING_MANDATE = "pending_subscription_mandates";
+export const STORAGE_APPROVED_MANDATE = "approved_subscription_mandates";
+export const STORAGE_CONSUMED_MANDATES = "consumed_subscription_mandates";
+export const MAX_CONSUMED_MANDATES = 256;
 export const MAX_PENDING_REQUESTS = 32;
 export const PENDING_TTL_MS = 10 * 60 * 1000;
 const MAX_U32 = 0xffff_ffff;
@@ -59,6 +81,8 @@ export async function updateBadge(deps = {}) {
   const nowUnix = Math.floor(now / 1000);
   const pendingConnect = toSafeOriginMap(await loadStore(STORAGE_PENDING, {}));
   const pendingCheckout = toSafeOriginMap(await loadStore(STORAGE_PENDING_CHECKOUT, {}));
+  const pendingDraft = toSafeOriginMap(await loadStore(STORAGE_PENDING_DRAFT, {}));
+  const pendingMandate = toSafeOriginMap(await loadStore(STORAGE_PENDING_MANDATE, {}));
   let count = 0;
   for (const key of Object.keys(pendingConnect)) {
     const req = pendingConnect[key];
@@ -75,6 +99,40 @@ export async function updateBadge(deps = {}) {
       now >= req.requestedAt &&
       now - req.requestedAt <= PENDING_TTL_MS &&
       linkNotExpired
+    ) {
+      count += 1;
+    }
+  }
+  for (const key of Object.keys(pendingDraft)) {
+    const req = pendingDraft[key];
+    const draftNotExpired =
+      !req?.draft ||
+      typeof req.draft.exp !== "number" ||
+      req.draft.exp === 1 ||
+      nowUnix <= req.draft.exp;
+    if (
+      req &&
+      typeof req.requestedAt === "number" &&
+      now >= req.requestedAt &&
+      now - req.requestedAt <= PENDING_TTL_MS &&
+      draftNotExpired
+    ) {
+      count += 1;
+    }
+  }
+  for (const key of Object.keys(pendingMandate)) {
+    const req = pendingMandate[key];
+    const mandateNotExpired =
+      !req?.mandate ||
+      req.mandate.expires_at_unix === null ||
+      req.mandate.expires_at_unix === undefined ||
+      nowUnix <= req.mandate.expires_at_unix;
+    if (
+      req &&
+      typeof req.requestedAt === "number" &&
+      now >= req.requestedAt &&
+      now - req.requestedAt <= PENDING_TTL_MS &&
+      mandateNotExpired
     ) {
       count += 1;
     }
@@ -330,6 +388,165 @@ export async function handleDappRequest(origin, method, params, deps = {}) {
     };
   }
 
+  if (method === "mastercoin_requestDraftCheckout") {
+    // Unsigned merchant draft checkout: strictly validated fail-closed, NEVER
+    // auto-signed, and queued with a CSPRNG request_id + TOCTOU SHA-256 draft_digest
+    // so the popup displays a prominent UNVERIFIED MERCHANT DRAFT warning banner.
+    const rawDraft =
+      params && typeof params === "object" && "draft" in params ? params.draft : params;
+    const nowUnix = Math.floor(now / 1000);
+    const validateOpts = { nowUnix };
+    if (deps.expectedNetwork) validateOpts.expectedNetwork = deps.expectedNetwork;
+    const validated = validateDraftCheckout(rawDraft, validateOpts);
+    if (!validated.ok) {
+      return { ok: false, error: `Invalid draft checkout: ${validated.error}` };
+    }
+    const pendingDrafts = toSafeOriginMap(await loadStore(STORAGE_PENDING_DRAFT, {}));
+    let prunedAny = false;
+    for (const key of Object.keys(pendingDrafts)) {
+      const req = pendingDrafts[key];
+      const expiredTtl =
+        !req ||
+        typeof req.requestedAt !== "number" ||
+        !Number.isFinite(req.requestedAt) ||
+        now < req.requestedAt ||
+        now - req.requestedAt > PENDING_TTL_MS;
+      const expiredDraft =
+        req &&
+        req.draft &&
+        typeof req.draft.exp === "number" &&
+        req.draft.exp !== 1 &&
+        nowUnix > req.draft.exp;
+      if (expiredTtl || expiredDraft) {
+        delete pendingDrafts[key];
+        prunedAny = true;
+      }
+    }
+    if (Object.hasOwn(pendingDrafts, origin)) {
+      if (prunedAny) {
+        await saveStore({ [STORAGE_PENDING_DRAFT]: toPlainObject(pendingDrafts) });
+        await refreshBadge();
+      }
+      return {
+        ok: false,
+        error:
+          "An active pending draft checkout already exists for this origin — approve or reject it in the Mastercoin popup first.",
+      };
+    }
+    if (Object.keys(pendingDrafts).length >= MAX_PENDING_REQUESTS) {
+      return {
+        ok: false,
+        error: "Too many pending draft checkouts — review pending drafts in the Mastercoin popup.",
+      };
+    }
+    const nextRequestId = deps.generateRequestId || generateRequestId;
+    const requestId = nextRequestId();
+    const draftDigest = computeDraftCheckoutDigest(validated.value);
+    pendingDrafts[origin] = {
+      origin,
+      request_id: requestId,
+      draft_digest: draftDigest,
+      requestedAt: now,
+      draft: validated.value,
+    };
+    await saveStore({ [STORAGE_PENDING_DRAFT]: toPlainObject(pendingDrafts) });
+    await refreshBadge();
+    return {
+      ok: false,
+      error:
+        "UNVERIFIED MERCHANT DRAFT pending user approval — open the Mastercoin popup to verify recipient & amount before confirming; nothing was signed.",
+    };
+  }
+
+  if (method === "mastercoin_requestSubscriptionMandate") {
+    // Non-custodial Subscription Mandate: validates subscriptions.rs bounds fail-closed
+    // (protocolFeeBps === 0, exact BigInt per-period & lifetime caps, interval, non-retired
+    // recipient), then queues a TOCTOU digest-pinned approval request in the popup.
+    const rawMandate =
+      params && typeof params === "object" && "mandate" in params ? params.mandate : params;
+    const nowUnix = Math.floor(now / 1000);
+    const validateOpts = { nowUnix };
+    if (deps.expectedNetwork) validateOpts.expectedNetwork = deps.expectedNetwork;
+    const validated = validateSubscriptionMandate(rawMandate, validateOpts);
+    if (!validated.ok) {
+      return { ok: false, error: `Invalid subscription mandate: ${validated.error}` };
+    }
+    const mandateDigest = computeSubscriptionMandateDigest(validated.value);
+    const consumedMandates = toSafeDigestMap(await loadStore(STORAGE_CONSUMED_MANDATES, {}));
+    const approvedMandates = toSafeOriginMap(await loadStore(STORAGE_APPROVED_MANDATE, {}));
+    if (isMandateReplayed(consumedMandates, approvedMandates, mandateDigest, validated.value.mandate_id)) {
+      return {
+        ok: false,
+        error: "Subscription mandate replay refused — mandate was already approved/consumed.",
+      };
+    }
+    const pendingMandates = toSafeOriginMap(await loadStore(STORAGE_PENDING_MANDATE, {}));
+    let prunedAny = false;
+    for (const key of Object.keys(pendingMandates)) {
+      const req = pendingMandates[key];
+      const expiredTtl =
+        !req ||
+        typeof req.requestedAt !== "number" ||
+        !Number.isFinite(req.requestedAt) ||
+        now < req.requestedAt ||
+        now - req.requestedAt > PENDING_TTL_MS;
+      const expiredMandate =
+        req &&
+        req.mandate &&
+        typeof req.mandate.expires_at_unix === "number" &&
+        nowUnix > req.mandate.expires_at_unix;
+      if (expiredTtl || expiredMandate) {
+        delete pendingMandates[key];
+        prunedAny = true;
+      }
+    }
+    if (Object.hasOwn(pendingMandates, origin)) {
+      if (prunedAny) {
+        await saveStore({ [STORAGE_PENDING_MANDATE]: toPlainObject(pendingMandates) });
+        await refreshBadge();
+      }
+      return {
+        ok: false,
+        error:
+          "An active pending subscription mandate already exists for this origin — approve or reject it in the Mastercoin popup first.",
+      };
+    }
+    if (Object.keys(pendingMandates).length >= MAX_PENDING_REQUESTS) {
+      return {
+        ok: false,
+        error:
+          "Too many pending subscription mandates — review pending mandates in the Mastercoin popup.",
+      };
+    }
+    const nextRequestId = deps.generateRequestId || generateRequestId;
+    const requestId = nextRequestId();
+    pendingMandates[origin] = {
+      origin,
+      request_id: requestId,
+      mandate_digest: mandateDigest,
+      requestedAt: now,
+      mandate: validated.value,
+    };
+    await saveStore({ [STORAGE_PENDING_MANDATE]: toPlainObject(pendingMandates) });
+    await refreshBadge();
+    return {
+      ok: false,
+      error:
+        "Subscription mandate pending user approval — open the Mastercoin popup to review spend caps & 0% protocol fee; nothing was signed.",
+    };
+  }
+
+  if (method === "mastercoin_verifyCommerceReceipt") {
+    // Read-only offline RFC 9162 Merkle proof & BigInt total-conservation verifier (no popup).
+    const rawReceipt =
+      params && typeof params === "object" && "receipt" in params ? params.receipt : params;
+    const verified = verifyCommerceReceipt(rawReceipt);
+    if (!verified.ok) {
+      return { ok: false, error: verified.error };
+    }
+    return { ok: true, result: verified.value };
+  }
+
   if (method === "mastercoin_verifyL1Anchor") {
     const payloadHex =
       params && typeof params.payload_hex === "string"
@@ -493,7 +710,13 @@ if (
 
   if (chrome.storage && chrome.storage.onChanged) {
     chrome.storage.onChanged.addListener((changes, area) => {
-      if (area === "local" && (changes[STORAGE_PENDING] || changes[STORAGE_PENDING_CHECKOUT])) {
+      if (
+        area === "local" &&
+        (changes[STORAGE_PENDING] ||
+          changes[STORAGE_PENDING_CHECKOUT] ||
+          changes[STORAGE_PENDING_DRAFT] ||
+          changes[STORAGE_PENDING_MANDATE])
+      ) {
         updateBadge().catch(() => {});
       }
     });

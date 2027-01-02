@@ -37,3 +37,73 @@ export function toPlainObject(map) {
   }
   return out;
 }
+
+const DIGEST_KEY_RE = /^[0-9a-f]{64}$/;
+
+function ctStrEq(a, b) {
+  if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+export function toSafeDigestMap(obj) {
+  const out = Object.create(null);
+  if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+    for (const k of Object.keys(obj)) {
+      if (DIGEST_KEY_RE.test(k) && obj[k] && typeof obj[k] === "object" && !Array.isArray(obj[k])) {
+        out[k] = obj[k];
+      }
+    }
+  }
+  return out;
+}
+
+export function isMandateReplayed(consumedMap, approvedMap, mandateDigest, mandateId = null) {
+  const hasId = typeof mandateId === "string" && mandateId.length > 0;
+  if (typeof mandateDigest === "string" && DIGEST_KEY_RE.test(mandateDigest)) {
+    if (consumedMap && Object.hasOwn(consumedMap, mandateDigest)) return true;
+  }
+  for (const map of [consumedMap, approvedMap]) {
+    if (!map || typeof map !== "object") continue;
+    for (const k of Object.keys(map)) {
+      const entry = map[k];
+      if (!entry || typeof entry !== "object") continue;
+      if (
+        typeof mandateDigest === "string" &&
+        typeof entry.mandate_digest === "string" &&
+        ctStrEq(entry.mandate_digest, mandateDigest)
+      ) {
+        return true;
+      }
+      if (hasId) {
+        const entryId =
+          typeof entry.mandate_id === "string" && entry.mandate_id.length > 0
+            ? entry.mandate_id
+            : entry.mandate && typeof entry.mandate.mandate_id === "string" && entry.mandate.mandate_id.length > 0
+              ? entry.mandate.mandate_id
+              : null;
+        if (entryId !== null && ctStrEq(entryId, mandateId)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+export function pruneConsumedMandates(map, maxEntries = 256) {
+  const keys = Object.keys(map);
+  if (keys.length <= maxEntries) return;
+  keys.sort((a, b) => {
+    const ta = typeof map[a]?.approvedAt === "number" ? map[a].approvedAt : 0;
+    const tb = typeof map[b]?.approvedAt === "number" ? map[b].approvedAt : 0;
+    return ta - tb;
+  });
+  const dropCount = keys.length - maxEntries;
+  for (let i = 0; i < dropCount; i += 1) {
+    delete map[keys[i]];
+  }
+}

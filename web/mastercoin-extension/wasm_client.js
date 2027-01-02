@@ -189,4 +189,42 @@ export class MastercoinWasm {
   buildPaymentUri(params) {
     return this._callStr(this.e.wasm_build_payment_uri, JSON.stringify(params));
   }
+
+  hasSignetSendSupport() {
+    return requireSignetSendSupport(this) === null;
+  }
+
+  signetWalletAddresses(handle, network = "signet") {
+    const err = requireSignetSendSupport(this);
+    if (err) throw new Error(err);
+    return this._callStr(
+      this.e.wasm_signet_wallet_addresses,
+      JSON.stringify({ handle, network })
+    );
+  }
+
+  signetBuildSend(params) {
+    const err = requireSignetSendSupport(this);
+    if (err) throw new Error(err);
+    return this._callStr(this.e.wasm_signet_build_send, JSON.stringify(params));
+  }
+
+  signetSignSend(params) {
+    const err = requireSignetSendSupport(this);
+    if (err) throw new Error(err);
+    return this._callStr(this.e.wasm_signet_sign_send, JSON.stringify(params));
+  }
+}
+
+export function requireSignetSendSupport(wasmLike) {
+  const e = wasmLike && (wasmLike.e || wasmLike.exports || wasmLike);
+  if (
+    !e ||
+    typeof e.wasm_signet_build_send !== "function" ||
+    typeof e.wasm_signet_sign_send !== "function" ||
+    typeof e.wasm_signet_wallet_addresses !== "function"
+  ) {
+    return "Loaded mastercoin_wasm.wasm is missing Signet send exports (wasm_signet_build_send, wasm_signet_sign_send, wasm_signet_wallet_addresses). Rebuild the extension WASM bundle to enable Signet signing.";
+  }
+  return null;
 }
