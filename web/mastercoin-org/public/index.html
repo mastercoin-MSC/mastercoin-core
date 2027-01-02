@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <title>Mastercoin — Bitcoin's Original Token Protocol, Rebuilt for the Post-Quantum Era</title>
-  <meta name="description" content="Mastercoin (founded 2013, formerly Omni Layer) is Bitcoin's original token protocol — rebuilt with Omni v0.12.0.1 consensus parity, zero-dependency Rust tooling, unified msc1 addresses, and post-quantum security." />
+  <meta name="description" content="Mastercoin (founded 2013, formerly Omni Layer) is Bitcoin's original token protocol — rebuilt with Omni v0.12.0.1 consensus parity, modular Rust tooling (13 pure-std zero-dep crates), unified msc1 addresses, and post-quantum security." />
   <meta name="theme-color" content="#005b99" />
   <meta name="color-scheme" content="light dark" />
   <meta name="referrer" content="no-referrer" />
@@ -14,14 +14,14 @@
   <meta property="og:type" content="website" />
   <meta property="og:site_name" content="Mastercoin" />
   <meta property="og:title" content="Mastercoin — Bitcoin's Original Token Protocol, Rebuilt for the Post-Quantum Era" />
-  <meta property="og:description" content="Founded 2013 on Bitcoin. Omni v0.12.0.1 consensus parity, zero-dependency Rust tooling, unified msc1 addresses, Plonky3 STARKs, and protocol-level custody safety." />
+  <meta property="og:description" content="Founded 2013 on Bitcoin. Omni v0.12.0.1 consensus parity, modular Rust tooling (13 pure-std zero-dep crates), unified msc1 addresses, Plonky3 STARKs, and protocol-level custody safety." />
   <meta property="og:url" content="https://mastercoin.org/" />
   <meta property="og:image" content="https://mastercoin.org/og/default.png" />
   <meta property="og:image:width" content="1200" />
   <meta property="og:image:height" content="630" />
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="Mastercoin — Bitcoin's Original Token Protocol, Rebuilt for the Post-Quantum Era" />
-  <meta name="twitter:description" content="Founded 2013 on Bitcoin. Omni v0.12.0.1 consensus parity, zero-dependency Rust tooling, unified msc1 addresses, Plonky3 STARKs, and protocol-level custody safety." />
+  <meta name="twitter:description" content="Founded 2013 on Bitcoin. Omni v0.12.0.1 consensus parity, modular Rust tooling (13 pure-std zero-dep crates), unified msc1 addresses, Plonky3 STARKs, and protocol-level custody safety." />
   <meta name="twitter:image" content="https://mastercoin.org/og/default.png" />
   <link rel="apple-touch-icon" href="/logo-256.png" />
   <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
@@ -96,16 +96,16 @@
             <span class="ht-sep" aria-hidden="true">·</span>
             <span class="ht-cta">Status →</span>
           </a>
-          <h1 class="hero-h1">Private, Post-Quantum Bitcoin.<br /><span class="hero-accent">Zero Softfork. Zero Gas Token.</span></h1>
+          <h1 class="hero-h1">Private, Post-Quantum Bitcoin.<br /><span class="hero-accent">Zero Softfork. No Gas Token.*</span></h1>
           <p class="hero-lede">
-            Bitcoin's original 2013 token protocol—rebuilt for 2027. 100% Omni Core <code>v0.12.0.1</code> mainnet consensus parity underneath, paired with Signet-verified Plonky3 STARK shielded transfers, PQSB-SegWit vaults, and zero-dependency Rust tooling.
+            Bitcoin's original 2013 token protocol—rebuilt for 2027. Omni Core <code>v0.12.0.1</code> mainnet consensus parity underneath, Signet-verified Plonky3 STARK shielded transfers, PQSB-SegWit vaults, and a 27-crate Rust workspace (13 pure-<code>std</code> zero-dep). *Legacy <code>v0.12.0.1</code> STO transactions still charge a per-recipient MSC/TMSC fee; removal is draft PR #1100 (feature ID 28).
           </p>
           <div class="hero-cta">
             <a class="btn btn-primary btn-lg" href="https://wallet.mastercoin.org/">Launch Web Wallet →</a>
             <a class="btn btn-secondary btn-lg" href="https://signet.mastercoin.org/">Verify Live on Signet</a>
           </div>
           <div class="hero-links">
-            <span>MIT · 0 deps</span>
+            <span>MIT · 13 pure-std zero-dep crates</span>
             <a href="https://mempool.space/tx/4164f23ff822136509cba0c4b0dd5d541c2c3d2040d6a549eb1d19ccff3db27a" target="_blank" rel="noopener">Mainnet QSB #981,797 ↗</a>
             <a href="integrate.html">Integrate</a>
             <a href="https://github.com/mastercoin-MSC/mastercoin-core" target="_blank" rel="noopener">GitHub</a>
@@ -167,7 +167,7 @@
           <article class="card">
             <p><span class="tag copper">Post</span> <time datetime="2027-01-01T00:00:00-05:00">1 January 2027</time></p>
             <h3><a href="/updates/002-phases-0-2-complete.html">002: Phases 0–2 Complete — the signed 24.1 release, the first recorded award, and a proposal to retire the activation multisigs</a></h3>
-            <p>Phases 0–2 are complete: the replay matched at every checkpoint, 24.1.0rc1 is signed and published, the first recorded contributor award is anchored, and a proposal to retire the legacy activation multisigs.</p>
+            <p>Phases 0–2 summary: 24.1.0rc1 is signed and published, clean replay matches blocks 562,708 and 982,029 (note: 980,413 differs from Adam's Omni Core 0.12.0.1 node pending #1061/#1062 reconciliation), the first recorded award is published, and a proposal to retire the legacy activation multisigs.</p>
           </article>
           <article class="card">
             <p><span class="tag copper">Post</span> <time datetime="2026-12-31T00:00:00-05:00">31 December 2026</time></p>
@@ -186,8 +186,8 @@
           <div class="stat-label">First Bitcoin token protocol &amp; Exodus genesis at block 249,498.</div>
         </div>
         <div>
-          <div class="stat-num">0</div>
-          <div class="stat-label">External crates.io dependencies across 20 core <code>std</code>-only Rust crates.</div>
+          <div class="stat-num">13</div>
+          <div class="stat-label">Pure-<code>std</code> zero-<code>crates.io</code> crates (of 27 total; 7 inherit RustCrypto custody deps via <code>mastercoin-shielded</code>, 7 in the Plonky3 boundary).</div>
         </div>
         <div>
           <div class="stat-num">27</div>
@@ -206,7 +206,7 @@
           <p class="kicker">First Principles</p>
           <h2>Bitcoin is the settlement clock. Everything else is optional complexity.</h2>
           <p class="section-lede">
-            No separate validator set, no gas token, no trusted setup. Every L1 transfer settles in a standard Bitcoin transaction that any node can replay deterministically from genesis.
+            No separate validator set, no trusted setup, and no gas token on everyday sends (legacy <code>v0.12.0.1</code> STO still charges a per-recipient MSC/TMSC fee pending draft PR #1100). Every L1 transfer settles in a standard Bitcoin transaction that any node can replay deterministically from genesis.
           </p>
         </div>
 
@@ -224,7 +224,7 @@
             <span class="pillar-num">02 · POST-QUANTUM PRIVACY</span>
             <h3>Unified <code>msc1</code> &amp; Hash-Only Security</h3>
             <p>
-              One Bech32m address routes transparent L1, shielded Plonky3 STARK transfers, and encrypted messaging. Hybrid <code>ML-KEM-768 + X25519</code> envelopes, <code>QSB</code> vaults, and SHA-256 Bonsai stateless signatures stay sound even if elliptic curves break.
+              <code>msc1</code> Bech32m addresses encode compact v0/v1 receivers for pool-less Plonky3 STARK transfers and hash-only <code>MCQR</code> recovery. <code>mastercoin-stark</code> delivers hash-based PQ soundness and authorization, while <code>mastercoin-shielded</code> M2 (evicted to <code>mscpool1</code>) uses hybrid <code>ML-KEM-768 + X25519</code> for PQ note encryption only alongside classical <code>secp256k1</code> proofs.
             </p>
             <div class="pillar-foot"><a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/STARK-PRIVATE-TRANSFER-SPEC.md">Zero trusted setup</a> · <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/VERIFY-MILESTONES.md">Mainnet QSB proof at block 981,797</a></div>
           </article>
@@ -233,9 +233,9 @@
             <span class="pillar-num">03 · CUSTODY SAFETY</span>
             <h3>Reversible Savings &amp; Rate-Limited Addresses</h3>
             <p>
-              Completing J.R. Willett's original safety design: hold outbound sends in <code>SAVINGS_RESERVE</code> for a block window guarded by a cold key (Types 10/11/0v1), or enforce per-asset rolling-window caps (Types 12/14).
+              Completing J.R. Willett's original safety design (spec-only in L1 rules today): hold outbound sends in <code>SAVINGS_RESERVE</code> for a block window guarded by a cold key (Types 10/11/0v1), or enforce per-asset rolling-window caps (Types 12/14).
             </p>
-            <div class="pillar-foot"><a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/design/REVERSIBLE-SENDS.md">FEATURE_SAVINGS (23)</a> · <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/design/RATE-LIMITED-ADDRESSES.md">FEATURE_RATELIMIT (24)</a> · A12 Spec Complete</div>
+            <div class="pillar-foot"><a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/design/REVERSIBLE-SENDS.md">Reversible Sends spec</a> · <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/design/RATE-LIMITED-ADDRESSES.md">Rate-Limited Addresses spec</a> · Spec-only (not in rules.h)</div>
           </article>
 
           <article class="pillar">
@@ -254,9 +254,9 @@
       <div class="container">
         <div class="section-head">
           <p class="kicker">Private + Quantum-Safe BTC · Signet-Verified / Activation-Gated</p>
-          <h2>Private, post-quantum Bitcoin in three steps — no softfork required.</h2>
+          <h2>Private, post-quantum Mastercoin &amp; future BTC vaults — no softfork required.</h2>
           <p class="section-lede">
-            Design architecture verified on Signet (shielded transfers in #751; peg and shielded activations remain gated on mainnet). Everyday transfers verify hash-only post-quantum proofs natively on L2 with zero GPU grinding per send while Bitcoin L1 stays untouched underneath.
+            Shielded Mastercoin asset transfers are live on Signet (#751). <code>mBTC</code> (<code>PEGGED_FEATURE_BLOCK</code>) is parked at <code>NEVER_ACTIVATED_BLOCK</code> on all networks, and shielded mainnet activation remains gated. Everyday transfers verify hash-only post-quantum STARK proofs natively on L2 with zero GPU grinding per send while Bitcoin L1 stays untouched underneath.
           </p>
         </div>
 
@@ -265,16 +265,16 @@
             <span class="pillar-num">STEP 01 · PEG IN (ACTIVATION-GATED)</span>
             <h3>Lock BTC into a PQ-Hardened Vault</h3>
             <p>
-              Lock native BTC on Bitcoin L1 in a QSB-hardened / BitVM vault to mint 1:1 in-kind <code>mBTC</code> on the Mastercoin layer once peg activation is enabled — no custodian, no Bitcoin softfork.
+              Lock native BTC on Bitcoin L1 in a QSB-hardened / BitVM vault to mint 1:1 in-kind <code>mBTC</code> on the Mastercoin layer once peg activation is enabled (<code>NEVER_ACTIVATED_BLOCK</code> on all networks today) — no custodian, no Bitcoin softfork.
             </p>
             <div class="pillar-foot">Bitcoin L1 settlement · <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/QSB-ADOPTION.md">QSB</a> + <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/BITVM-BRIDGE.md">BitVM vault</a> · <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/PEG-DESIGN.md">FEATURE_PEGGED (22)</a></div>
           </article>
 
           <article class="pillar">
             <span class="pillar-num">STEP 02 · SHIELD &amp; TRANSACT (SIGNET)</span>
-            <h3>Move <code>mBTC</code> Privately with Zero Grinding</h3>
+            <h3>Move Shielded Assets Privately with Zero Grinding</h3>
             <p>
-              Shield <code>mBTC</code> into the Plonky3 STARK pool (live on Signet, #751). Transfers hide sender, receiver, and amount with hash-only post-quantum proofs — zero GPU grinding per send.
+              Signet #751 shields Mastercoin assets (not <code>mBTC</code>, which is parked at <code>NEVER_ACTIVATED_BLOCK</code> on all networks) in the Plonky3 STARK pool. Transfers hide sender, receiver, and amount with hash-only post-quantum proofs — zero GPU grinding per send.
             </p>
             <div class="pillar-foot"><a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/STARK-PRIVATE-TRANSFER-SPEC.md">Plonky3 STARKs</a> · Zero trusted setup · <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/HASH-ONLY-CRYPTO-RESILIENCE.md">Hash-only PQ proofs</a></div>
           </article>
@@ -283,7 +283,7 @@
             <span class="pillar-num">STEP 03 · PEG OUT (ACTIVATION-GATED)</span>
             <h3>Unshield Back to Native Bitcoin</h3>
             <p>
-              Exit back to native Bitcoin L1 when peg-out is active. QSB grinding is only needed on rare L1 vault settlements until Bitcoin adds native post-quantum opcodes.
+              Exit back to native Bitcoin L1 when peg-out is active. Native BTC <code>force_exit.rs</code> P2WSH scripts use classical <code>secp256k1</code> ECDSA today; an opt-in hybrid QSB escape leaf for vaults is proposed in PR <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1204">#1204</a>.
             </p>
             <div class="pillar-foot"><a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/design/FORCE-EXIT.md">Non-custodial exit</a> · Omni L1 untouched underneath</div>
           </article>
@@ -295,7 +295,7 @@
       <div class="container">
         <div class="section-head">
           <p class="kicker">Settlement Physics &amp; MSC (#1)</p>
-          <h2>One compact Bitcoin transaction. Zero gas-token rent.</h2>
+          <h2>One compact Bitcoin transaction. No gas-token rent on everyday sends.*</h2>
           <p class="section-lede">
             Explore real Class C transaction weights and dust lockups grounded directly in <code>mastercoin-wire</code> and the Phase 3 fee-friction specification.
           </p>
@@ -347,9 +347,9 @@
                 <code>MSC</code> (Property #1, originally Mastercoin / OMNI) is the 2013 genesis asset—preserved byte-for-byte on <code>main</code> and never re-issued.
               </p>
               <ul class="msc-facts msc-facts-spaced">
-                <li><strong>Zero toll on everyday L1 actions:</strong> Standard sends, issuances, and MetaDEx trades pay only Bitcoin miner fees. The legacy Send-To-Owners per-recipient <code>MSC</code> fee remains active under v0.12.0.1 today and is slated for removal behind <code>FEATURE_STO_FEE_REMOVAL (28)</code> (PR #1100, draft/unactivated), making zero-MSC-toll universal once activated.</li>
+                <li><strong>*Zero toll on everyday L1 actions:</strong> Standard sends, issuances, and MetaDEx trades pay only Bitcoin miner fees. The legacy Send-To-Owners per-recipient <code>MSC</code> fee remains active under v0.12.0.1 today and is slated for removal behind <code>FEATURE_STO_FEE_REMOVAL (28)</code> (PR #1100, draft/unactivated), making zero-MSC-toll universal once activated.</li>
                 <li><strong>Zero supply tampering:</strong> Consensus compatibility with Omni v0.12.0.1 is absolute; all existing balances remain untouched.</li>
-                <li><strong>Equal-footing assets:</strong> Use <code>BTC</code>, <code>MSC</code>, or any user-issued asset without protocol rent.</li>
+                <li><strong>Equal-footing assets:</strong> Use <code>BTC</code>, <code>MSC</code>, or any user-issued asset without protocol rent (apart from the legacy STO fee above until #1100 activates).</li>
               </ul>
             </div>
             <div>
@@ -371,7 +371,7 @@
         </div>
 
         <div class="arch-diagram-wrap">
-          <svg class="arch-diagram" viewBox="0 0 960 340" role="img" aria-label="Mastercoin layered architecture from Bitcoin L1 consensus through zero-dependency Rust services to Web Wallet and verifier apps">
+          <svg class="arch-diagram" viewBox="0 0 960 340" role="img" aria-label="Mastercoin layered architecture from Bitcoin L1 consensus through modular Rust services to Web Wallet and verifier apps">
             <rect class="ad-tier-bg" x="16" y="16" width="928" height="84" rx="12" />
             <text class="ad-tier-label" x="34" y="37">TIER 3 · WALLETS &amp; VERIFICATION APPS</text>
             <rect class="ad-box" x="34" y="47" width="212" height="42" rx="8" />
@@ -397,7 +397,7 @@
             <text class="ad-flow-label" x="606" y="116">OP_RETURN hash</text>
 
             <rect class="ad-tier-bg-accent" x="16" y="128" width="928" height="84" rx="12" />
-            <text class="ad-tier-label" x="34" y="149">TIER 2 · ZERO-DEPENDENCY RUST SERVICES &amp; PROOFS</text>
+            <text class="ad-tier-label" x="34" y="149">TIER 2 · MODULAR RUST SERVICES &amp; PROOFS</text>
             <rect class="ad-box" x="34" y="159" width="286" height="42" rx="8" />
             <text class="ad-title" x="177" y="178" text-anchor="middle">mastercoin-indexer &amp; proxy</text>
             <text class="ad-sub" x="177" y="193" text-anchor="middle">std-only · Class C &amp; omni_* parity</text>
@@ -426,7 +426,7 @@
             <text class="ad-sub" x="480" y="305" text-anchor="middle">No Bitcoin softfork required</text>
             <rect class="ad-box-core" x="640" y="271" width="286" height="42" rx="8" />
             <text class="ad-title" x="783" y="290" text-anchor="middle">QSB Hash-Based Spend (Config A)</text>
-            <text class="ad-sub" x="783" y="305" text-anchor="middle">Verified on block 981,797 &amp; Signet</text>
+            <text class="ad-sub" x="783" y="305" text-anchor="middle">Mainnet 981,797 (bits80) &amp; Signet</text>
           </svg>
         </div>
 
@@ -448,7 +448,7 @@
           <p class="kicker">Developer Quickstart</p>
           <h2>Build offline. Verify deterministically.</h2>
           <p class="section-lede">
-            Core crates compile with zero external crates.io dependencies. Reproduce live Signet proofs or run the full non-custodial regtest stack in minutes.
+            13 pure-<code>std</code> crates compile with zero external <code>crates.io</code> dependencies (of 27 total; <code>mastercoin-shielded</code> + 6 dependents inherit RustCrypto custody crates, and 7 are in the Plonky3 boundary). Reproduce live Signet proofs or run the full non-custodial regtest stack in minutes.
           </p>
         </div>
 
@@ -493,9 +493,9 @@
             <span class="tag ok">LIVE TODAY · 2027</span>
             <h3>Verified L1 Parity, v24.1.0rc1 &amp; Signet</h3>
             <ul>
-              <li>Full mainnet replay matched Omni <code>v0.12.0.1</code> at every checkpoint (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1061">#1061</a>/<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1062">#1062</a>) → GPG-signed <a href="/download.html"><code>v24.1.0rc1</code></a> published (<a href="https://github.com/mastercoin-MSC/mastercoin-core/issues/448">#448</a>).</li>
+              <li>GPG-signed <a href="/download.html"><code>v24.1.0rc1</code></a> published (<a href="https://github.com/mastercoin-MSC/mastercoin-core/issues/448">#448</a>): clean mainnet replay matches blocks <code>562,708</code> &amp; <code>982,029</code> (<code>980,413</code> differs pending <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1061">#1061</a>/<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1062">#1062</a>), plus 27-crate <a href="https://github.com/mastercoin-MSC/mastercoin-core/tree/main/rust">Rust workspace</a> on <code>main</code>.</li>
               <li><a href="https://wallet.mastercoin.org/"><code>wallet.mastercoin.org</code></a> PQ PWA &amp; <a href="https://signet.mastercoin.org/"><code>signet.mastercoin.org</code></a> verifier live on public Signet.</li>
-              <li>Unified <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/UNIFIED-MSC1-ADDRESS-SPEC.md"><code>msc1</code> addresses</a>, <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/STARK-PRIVATE-TRANSFER-SPEC.md">Plonky3 STARKs</a>, and <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/VERIFY-MILESTONES.md">mainnet QSB proof</a> (block <code>981,797</code>).</li>
+              <li>Unified <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/UNIFIED-MSC1-ADDRESS-SPEC.md"><code>msc1</code> addresses</a>, <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/STARK-PRIVATE-TRANSFER-SPEC.md">Plonky3 STARKs</a>, and <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/VERIFY-MILESTONES.md">mainnet QSB proof</a> (block <code>981,797</code>, BTC-only <code>bits80</code>).</li>
             </ul>
           </article>
 
@@ -504,7 +504,7 @@
             <h3>Core 32.1 Port &amp; Phase 3 Engines</h3>
             <ul>
               <li>Bitcoin Core <code>32.1</code> CMake port (<a href="https://github.com/mastercoin-MSC/mastercoin-core/tree/port/core-v32.1"><code>port/core-v32.1</code></a>) CI &amp; reorg verification.</li>
-              <li>Phase 3 Rust engines: <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/PEG-DESIGN.md"><code>mastercoin-peg-oracle</code></a>, <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/design/REVERSIBLE-SENDS.md">Savings</a>/<a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/design/RATE-LIMITED-ADDRESSES.md">Rate Limits</a>, and Bonsai signers.</li>
+              <li>Phase 3 Rust engines: <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/PEG-DESIGN.md"><code>mastercoin-peg-oracle</code></a>, <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/design/REVERSIBLE-SENDS.md">Savings</a>/<a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/design/RATE-LIMITED-ADDRESSES.md">Rate Limits</a> (spec-only), and stateless PQ signers (planned; not yet on <code>main</code>).</li>
               <li>Proposal to retire legacy activation multisigs (<a href="https://github.com/OmniLayer/omnicore/issues/1348"><code>OmniLayer/omnicore#1348</code></a>).</li>
             </ul>
           </article>
