@@ -202,6 +202,19 @@ pre,
   flex-shrink: 0;
 }
 
+.brand-root {
+  display: inline-flex;
+  align-items: center;
+  gap: 11px;
+  color: var(--ink);
+  text-decoration: none;
+}
+
+.brand-root:hover {
+  color: var(--accent);
+  text-decoration: none;
+}
+
 .brand-env {
   font-family: var(--font-mono);
   font-size: 0.68rem;
@@ -212,6 +225,12 @@ pre,
   border-radius: 6px;
   background: var(--brand-soft);
   color: var(--accent);
+  text-decoration: none;
+}
+
+.brand-env:hover {
+  background: color-mix(in srgb, var(--brand) 22%, transparent);
+  text-decoration: none;
 }
 
 .nav-links {

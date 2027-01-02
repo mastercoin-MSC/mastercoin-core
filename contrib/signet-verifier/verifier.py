@@ -1547,7 +1547,9 @@ class ApiHandler(BaseHTTPRequestHandler):
         if p == "/health":
             return self._send(200, faucet_status())
         if p == "/":
-            return self._send(200, faucet_html(), "text/html; charset=utf-8")
+            qs = parse_qs(urlparse(self.path).query)
+            prefill = (qs.get("address") or [""])[0].strip()
+            return self._send(200, faucet_html(prefill_address=prefill), "text/html; charset=utf-8")
         if p == "/status":
             return self._send(200, faucet_status())
         return self._send(404, {"error": "not found"})
@@ -1634,19 +1636,20 @@ CHROME_JS = """(function(){
 
 def _header_html(badge_label):
     return """<header class="nav-wrap"><div class="container"><nav class="nav" aria-label="Primary navigation">
-<a class="brand" href="https://mastercoin.org/"><img class="brand-mark" src="/favicon.svg" alt="Mastercoin emblem" width="32" height="32"><span>Mastercoin</span><span class="brand-env">%s</span></a>
+<div class="brand"><a class="brand-root" href="https://mastercoin.org/"><img class="brand-mark" src="/favicon.svg" alt="Mastercoin emblem" width="32" height="32"><span>Mastercoin</span></a><a class="brand-env" href="./">%s</a></div>
 <div class="nav-links">
-<a href="https://mastercoin.org/">Overview</a>
-<a href="https://wallet.mastercoin.org/" target="_blank" rel="noopener">Web Wallet</a>
-<a href="https://signet.mastercoin.org/" target="_blank" rel="noopener">Signet Verifier</a>
-<a href="https://records-demo.mastercoin.org/" target="_blank" rel="noopener">Records</a>
+<a href="https://mastercoin.org/docs/">Docs</a>
+<a href="https://mastercoin.org/updates/">Updates</a>
+<a href="https://wallet.mastercoin.org/">Web Wallet</a>
+<a href="https://signet.mastercoin.org/">Signet Verifier</a>
+<a href="https://records-demo.mastercoin.org/">Records</a>
 </div>
 <div class="nav-actions">
 <button type="button" class="icon-btn" id="btn-theme" aria-label="Switch color theme" title="Switch color theme">
 <svg class="icon-sun" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2.5v2M12 19.5v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2.5 12h2M19.5 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path></svg>
 <svg class="icon-moon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M15.2 3.2A8.8 8.8 0 1 0 20.8 15 7 7 0 0 1 15.2 3.2z"></path></svg>
 </button>
-<a class="btn btn-secondary nav-cta" href="https://signet.mastercoin.org/" target="_blank" rel="noopener">Open Verifier</a>
+<a class="btn btn-secondary nav-cta" href="https://signet.mastercoin.org/">Open Verifier</a>
 <button type="button" class="icon-btn menu-toggle" id="btn-menu" aria-label="Toggle menu" aria-expanded="false" aria-controls="mobile-drawer">
 <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"></path></svg>
 </button>
@@ -1654,15 +1657,18 @@ def _header_html(badge_label):
 </nav></div>
 <div class="mobile-drawer" id="mobile-drawer">
 <a href="https://mastercoin.org/">mastercoin.org</a>
-<a href="https://wallet.mastercoin.org/" target="_blank" rel="noopener">Web Wallet →</a>
-<a href="https://signet.mastercoin.org/" target="_blank" rel="noopener">Signet Verifier →</a>
-<a href="https://records-demo.mastercoin.org/" target="_blank" rel="noopener">Record Vault Demo →</a>
+<a href="https://mastercoin.org/docs/">Docs &amp; Specs →</a>
+<a href="https://mastercoin.org/updates/">Updates →</a>
+<a href="https://wallet.mastercoin.org/">Web Wallet →</a>
+<a href="https://signet.mastercoin.org/">Signet Verifier →</a>
+<a href="https://records-demo.mastercoin.org/">Record Vault Demo →</a>
 </div></header>""" % html.escape(badge_label)
 
-def faucet_html(result=None):
+def faucet_html(result=None, prefill_address=""):
     st = faucet_status()
     bal = st.get("wallet_balance_sats")
     bal_label = "{:,} sats".format(bal) if bal is not None else "Unavailable"
+    safe_prefill = html.escape(str(prefill_address or "").strip()[:120], quote=True)
     msg = ""
     if result is not None:
         if result.get("ok"):
@@ -1672,9 +1678,9 @@ def faucet_html(result=None):
                 '<div class="result-banner result-ok" role="status">'
                 '<strong>Sent %s Signet sats</strong>'
                 '<div>Recipient: <code>%s</code></div>'
-                '<div>Transaction: <a href="%s" target="_blank" rel="noopener"><code>%s</code></a></div>'
+                '<div>Transaction: <a href="%s"><code>%s</code></a></div>'
                 '<div class="result-links">'
-                '<a href="%s" target="_blank" rel="noopener">Verify on Signet Explorer →</a>'
+                '<a href="%s">Verify on Signet Explorer →</a>'
                 '<a href="%s" target="_blank" rel="noopener">Cross-check on mempool.space →</a>'
                 '</div></div>'
             ) % (
@@ -1688,14 +1694,15 @@ def faucet_html(result=None):
         else:
             msg = '<div class="result-banner result-err" role="alert"><strong>Request refused:</strong> %s</div>' % html.escape(result.get("error", "error"))
     if st["available"]:
+        val_attr = (' value="%s"' % safe_prefill) if safe_prefill else ""
         form = """<form class="faucet-form" method="post" action="/claim">
 <label class="field-label" for="faucet-addr">Public Bitcoin Signet address</label>
 <div class="claim-row">
-<input id="faucet-addr" name="address" placeholder="tb1q… or tb1p… Signet address" autocomplete="off" spellcheck="false" required>
+<input id="faucet-addr" name="address" placeholder="tb1q… or tb1p… Signet address"%s autocomplete="off" spellcheck="false" required>
 <button type="submit" class="btn btn-primary claim-btn">Claim %s Signet sats</button>
 </div>
-<p class="field-help">Signet coins go to public Bitcoin Signet <code>tb1…</code> addresses (such as the SegWit address in the Send tab of <a href="https://wallet.mastercoin.org/" target="_blank" rel="noopener">wallet.mastercoin.org</a>). Private <code>smsc1…</code> addresses are wallet-side only and cannot receive faucet drips directly.</p>
-</form>""" % "{:,}".format(DRIP_SATS)
+<p class="field-help">Signet coins go to public Bitcoin Signet <code>tb1…</code> addresses (such as the SegWit address in the Send tab of <a href="https://wallet.mastercoin.org/">wallet.mastercoin.org</a>). Private <code>smsc1…</code> addresses are wallet-side only and cannot receive faucet drips directly.</p>
+</form>""" % (val_attr, "{:,}".format(DRIP_SATS))
     else:
         form = """<div class="result-banner result-warn" role="status">
 <strong>Faucet temporarily paused</strong>
@@ -1706,6 +1713,18 @@ def faucet_html(result=None):
 </div></div>"""
     return """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="color-scheme" content="light dark"><meta name="theme-color" content="#005b99">
+<meta name="description" content="Free public Bitcoin Signet test sats for trying Mastercoin, Post-Quantum QSB spends, and Plonky3 STARK shielded transfers.">
+<link rel="canonical" href="https://faucet.mastercoin.org/">
+<meta property="og:type" content="website"><meta property="og:site_name" content="Mastercoin">
+<meta property="og:title" content="Mastercoin Public Signet Faucet">
+<meta property="og:description" content="Free Signet test sats for trying Mastercoin, Post-Quantum QSB spends, and shielded transfers on public Bitcoin Signet.">
+<meta property="og:url" content="https://faucet.mastercoin.org/">
+<meta property="og:image" content="https://mastercoin.org/og/faucet.png">
+<meta property="og:image:width" content="1200"><meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Mastercoin Public Signet Faucet">
+<meta name="twitter:description" content="Free Signet test sats for Mastercoin on public Bitcoin Signet.">
+<meta name="twitter:image" content="https://mastercoin.org/og/faucet.png">
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <title>Mastercoin Public Signet Faucet</title><style>%s</style><script>%s</script></head><body>
 %s
@@ -1725,18 +1744,19 @@ def faucet_html(result=None):
 %s
 </section>
 <section class="steps-grid" aria-label="Three-step Signet workflow">
-<a class="step-card" href="https://wallet.mastercoin.org/" target="_blank" rel="noopener"><span class="kicker">01 · Create Wallet</span><strong>Open Web Wallet</strong><span>Generate a self-custodial browser wallet and copy your Signet <code>tb1…</code> receive address.</span></a>
+<a class="step-card" href="https://wallet.mastercoin.org/"><span class="kicker">01 · Create Wallet</span><strong>Open Web Wallet</strong><span>Generate a self-custodial browser wallet and copy your Signet <code>tb1…</code> receive address.</span></a>
 <div class="step-card step-card-active"><span class="kicker">02 · Fund Wallet</span><strong>Claim Test Sats</strong><span>Request %s free Signet sats above to test transactions without CLI setup.</span></div>
-<a class="step-card" href="https://signet.mastercoin.org/" target="_blank" rel="noopener"><span class="kicker">03 · Verify Live</span><strong>Inspect on Signet</strong><span>Look up your transaction, Class C payloads, QSB spends, and shielded proofs.</span></a>
+<a class="step-card" href="https://signet.mastercoin.org/"><span class="kicker">03 · Verify Live</span><strong>Inspect on Signet</strong><span>Look up your transaction, Class C payloads, QSB spends, and shielded proofs.</span></a>
 </section>
 </main>
 <footer class="footer"><div class="container footer-row">
 <span>Mastercoin Public Signet Faucet · Testnet coins have no value</span>
 <div class="footer-links">
 <a href="https://mastercoin.org/">mastercoin.org</a>
-<a href="https://wallet.mastercoin.org/" target="_blank" rel="noopener">Web Wallet</a>
-<a href="https://signet.mastercoin.org/" target="_blank" rel="noopener">Signet Verifier</a>
-<a href="https://records-demo.mastercoin.org/" target="_blank" rel="noopener">Records Demo</a>
+<a href="https://mastercoin.org/docs/">Docs</a>
+<a href="https://wallet.mastercoin.org/">Web Wallet</a>
+<a href="https://signet.mastercoin.org/">Signet Verifier</a>
+<a href="https://records-demo.mastercoin.org/">Records Demo</a>
 <a href="https://mempool.space/signet" target="_blank" rel="noopener">mempool.space/signet</a>
 </div></div></footer>
 </body></html>""" % (
@@ -1799,9 +1819,11 @@ code{font-family:var(--font-mono);font-size:0.86em}
 .nav-wrap{position:sticky;top:0;z-index:40;background:color-mix(in srgb,var(--bg) 86%,transparent);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);border-bottom:1px solid var(--line)}
 .nav{display:flex;align-items:center;justify-content:space-between;gap:16px;height:64px}
 .brand{display:inline-flex;align-items:center;gap:10px;color:var(--ink);font-weight:700;font-size:1.06rem;letter-spacing:-.035em;text-decoration:none;white-space:nowrap}
-.brand:hover{text-decoration:none;color:var(--accent)}
+.brand-root{display:inline-flex;align-items:center;gap:10px;color:var(--ink);text-decoration:none}
+.brand-root:hover{text-decoration:none;color:var(--accent)}
 .brand-mark{width:32px;height:32px;border-radius:50%;display:block}
-.brand-env{font-family:var(--font-mono);font-size:.68rem;font-weight:700;letter-spacing:.08em;text-transform:uppercase;padding:3px 8px;border-radius:var(--radius-sm);background:var(--brand-soft);color:var(--accent)}
+.brand-env{font-family:var(--font-mono);font-size:.68rem;font-weight:700;letter-spacing:.08em;text-transform:uppercase;padding:3px 8px;border-radius:var(--radius-sm);background:var(--brand-soft);color:var(--accent);text-decoration:none}
+.brand-env:hover{text-decoration:none;background:color-mix(in srgb,var(--brand) 22%,transparent)}
 .nav-links{display:flex;align-items:center;gap:6px}
 .nav-links a{color:var(--muted);font-size:.9rem;font-weight:500;padding:6px 10px;border-radius:var(--radius-sm);white-space:nowrap}
 .nav-links a:hover{color:var(--ink);background:var(--brand-soft);text-decoration:none}

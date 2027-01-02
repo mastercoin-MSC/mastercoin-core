@@ -558,6 +558,22 @@ class TestFaucetAndFaviconHtml(unittest.TestCase):
         self.assertIn("&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;", doc_ok)
         self.assertNotIn("<script>alert", doc_ok)
 
+    def test_faucet_html_prefill_address_and_escaping(self) -> None:
+        from unittest import mock
+
+        with mock.patch.object(
+            self.v,
+            "faucet_status",
+            return_value={"available": True, "wallet_balance_sats": 10_000_000},
+        ):
+            doc = self.v.faucet_html(prefill_address="tb1qprefilltest0000000000000000000000000")
+            doc_xss = self.v.faucet_html(prefill_address='"><script>alert(1)</script>')
+
+        self.assertIn('value="tb1qprefilltest0000000000000000000000000"', doc)
+        self.assertIn('og:image" content="https://mastercoin.org/og/faucet.png"', doc)
+        self.assertNotIn("<script>alert", doc_xss)
+        self.assertIn("&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;", doc_xss)
+
     def test_favicon_and_ui_html_hygiene(self) -> None:
         self.assertTrue(self.v.FAVICON_SVG.lstrip().startswith("<svg"))
         self.assertIn("/favicon.svg", self.v.UI_HTML)

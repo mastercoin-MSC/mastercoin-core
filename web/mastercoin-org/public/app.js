@@ -470,4 +470,31 @@
       renderCalc();
       renderArch("l1");
       renderQs();
+
+      const hbDot = document.getElementById("hb-dot");
+      const hbLabel = document.getElementById("hb-label");
+      const hbTip = document.getElementById("hb-tip");
+      const hbMcpt = document.getElementById("hb-mcpt");
+      const hbSupply = document.getElementById("hb-supply");
+      if (hbLabel && hbTip && hbMcpt && hbSupply) {
+        fetch("https://signet-api.mastercoin.org/summary", { cache: "no-store" })
+          .then(function (r) {
+            if (!r.ok) throw new Error("HTTP " + r.status);
+            return r.json();
+          })
+          .then(function (d) {
+            const mc = d.mastercoin_core || {};
+            const sp = d.shielded_pool || {};
+            const synced = mc.available && (mc.synced || (mc.blocks_behind_tip || 0) <= 0);
+            if (hbDot) hbDot.classList.toggle("hb-dot-warn", !synced);
+            hbLabel.textContent = synced ? "Public Signet live" : "Public Signet syncing";
+            hbTip.textContent = typeof d.tip_height === "number" ? d.tip_height.toLocaleString("en-US") : "—";
+            hbMcpt.textContent = typeof sp.applied_total === "number" ? sp.applied_total.toLocaleString("en-US") : "—";
+            hbSupply.textContent = ((sp.shielded_supply_by_property || {})["1"] || "0") + " MSC";
+          })
+          .catch(function () {
+            if (hbDot) hbDot.classList.add("hb-dot-warn");
+            hbLabel.textContent = "Signet verifier";
+          });
+      }
     })();

@@ -9,6 +9,19 @@
   <meta name="color-scheme" content="light dark" />
   <meta name="referrer" content="no-referrer" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self' https://signet-api.mastercoin.org; object-src 'none'; base-uri 'none'; form-action 'self'" />
+  <link rel="canonical" href="https://signet.mastercoin.org/" />
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="Mastercoin" />
+  <meta property="og:title" content="Mastercoin Public Signet Verifier — Shielded STARK &amp; QSB Explorer" />
+  <meta property="og:description" content="Independently verify Mastercoin #767 Plonky3 STARK shielded MSC transfers, PQSB-SegWit post-quantum spends, and public Bitcoin Signet transactions." />
+  <meta property="og:url" content="https://signet.mastercoin.org/" />
+  <meta property="og:image" content="https://mastercoin.org/og/signet.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Mastercoin Public Signet Verifier" />
+  <meta name="twitter:description" content="Verify live Class C payloads, PQSB-SegWit spends, Plonky3 STARK transfers, and mUSD proofs on public Bitcoin Signet." />
+  <meta name="twitter:image" content="https://mastercoin.org/og/signet.png" />
   <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
@@ -16,19 +29,21 @@
   <header class="nav-wrap">
     <div class="container">
       <nav class="nav" aria-label="Primary navigation">
-        <a class="brand" href="#top" id="brand-home">
-          <span class="brand-mark"><img src="/logo.svg" alt="Mastercoin emblem" width="32" height="32" /></span>
-          <span>Mastercoin</span>
-          <span class="brand-env">Signet</span>
-        </a>
+        <div class="brand">
+          <a class="brand-root" href="https://mastercoin.org/" aria-label="Mastercoin home">
+            <span class="brand-mark"><img src="/logo.svg" alt="Mastercoin emblem" width="32" height="32" /></span>
+            <span>Mastercoin</span>
+          </a>
+          <a class="brand-env" href="./" id="brand-home">Signet</a>
+        </div>
 
         <div class="nav-links">
           <a href="#featured">Featured</a>
           <a href="#musd-sandbox">mUSD Sandbox</a>
-          <a href="https://faucet.mastercoin.org/" target="_blank" rel="noopener">Faucet</a>
-          <a href="https://wallet.mastercoin.org/" target="_blank" rel="noopener">Web Wallet</a>
-          <a href="https://records-demo.mastercoin.org/" target="_blank" rel="noopener">Records</a>
-          <a href="https://mastercoin.org/">mastercoin.org</a>
+          <a href="https://mastercoin.org/docs/">Docs</a>
+          <a href="https://faucet.mastercoin.org/">Faucet</a>
+          <a href="https://wallet.mastercoin.org/">Web Wallet</a>
+          <a href="https://records-demo.mastercoin.org/">Records</a>
         </div>
 
         <div class="nav-actions">
@@ -41,7 +56,7 @@
               <path d="M15.2 3.2A8.8 8.8 0 1 0 20.8 15 7 7 0 0 1 15.2 3.2z"></path>
             </svg>
           </button>
-          <a class="btn btn-primary nav-cta" href="https://faucet.mastercoin.org/" target="_blank" rel="noopener">Get Signet Coins</a>
+          <a class="btn btn-primary nav-cta" href="https://faucet.mastercoin.org/">Get Signet Coins</a>
           <button type="button" class="icon-btn menu-toggle" id="btn-menu" aria-label="Toggle menu" aria-expanded="false" aria-controls="mobile-drawer">
             <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
               <path d="M4 7h16M4 12h16M4 17h16"></path>
@@ -54,10 +69,11 @@
       <a href="#featured">Featured Verifications</a>
       <a href="#musd-sandbox">mUSD Sandbox</a>
       <span class="mobile-drawer-sep">Mastercoin Network</span>
-      <a href="https://faucet.mastercoin.org/" target="_blank" rel="noopener">Get Signet Coins (Faucet) →</a>
-      <a href="https://wallet.mastercoin.org/" target="_blank" rel="noopener">Web Wallet →</a>
-      <a href="https://records-demo.mastercoin.org/" target="_blank" rel="noopener">Record Vault Demo →</a>
       <a href="https://mastercoin.org/">mastercoin.org →</a>
+      <a href="https://mastercoin.org/docs/">Docs &amp; Specs →</a>
+      <a href="https://faucet.mastercoin.org/">Get Signet Coins (Faucet) →</a>
+      <a href="https://wallet.mastercoin.org/">Web Wallet →</a>
+      <a href="https://records-demo.mastercoin.org/">Record Vault Demo →</a>
     </div>
   </header>
 

@@ -4,56 +4,82 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://giscus.app; style-src 'self'; img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src https://giscus.app">
-<script src="/updates/theme.js?v=20270102b"></script>
+<script src="/updates/theme.js?v=20270102c"></script>
 <meta name="color-scheme" content="light dark">
 <meta name="theme-color" content="#005b99">
 <meta name="referrer" content="no-referrer">
 <meta name="description" content="Phases 0–2 are complete: the replay matched at every checkpoint, 24.1.0rc1 is signed and published, the first recorded contributor award is anchored, and a proposal to retire the legacy activation multisigs.">
 <title>002: Phases 0–2 Complete — the signed 24.1 release, the first recorded award, and a proposal to retire the activation multisigs — Mastercoin</title>
-<link rel="canonical" href="https://mastercoin.org/updates/002-phases-0-2-complete.html">
 <link rel="alternate" type="application/atom+xml" title="Mastercoin Updates" href="/updates/feed.xml">
-<link rel="stylesheet" href="/styles.css?v=20270102b">
-<link rel="stylesheet" href="/updates/updates.css?v=20270102b">
+<link rel="stylesheet" href="/styles.css?v=20270102c">
+<link rel="stylesheet" href="/updates/updates.css?v=20270102c">
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="canonical" href="https://mastercoin.org/updates/002-phases-0-2-complete.html" />
+  <meta property="og:type" content="article" />
+  <meta property="og:site_name" content="Mastercoin" />
+  <meta property="og:title" content="Phases 0–2 Complete — Mastercoin Updates #002" />
+  <meta property="og:description" content="PGP-signed engineering update summarizing completion of Phases 0–2 and the road ahead to v24.1.0." />
+  <meta property="og:url" content="https://mastercoin.org/updates/002-phases-0-2-complete.html" />
+  <meta property="og:image" content="https://mastercoin.org/og/updates.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Phases 0–2 Complete — Mastercoin Updates #002" />
+  <meta name="twitter:description" content="PGP-signed engineering update summarizing completion of Phases 0–2 and the road ahead to v24.1.0." />
+  <meta name="twitter:image" content="https://mastercoin.org/og/updates.png" />
 </head>
 <body>
 <header class="nav-wrap">
-<div class="container">
-<nav class="nav" aria-label="Primary navigation">
-<a class="brand" href="/"><span class="brand-mark"><img src="/logo.svg" alt="Mastercoin emblem" width="32" height="32"></span><span>Mastercoin</span></a>
-<div class="nav-links">
-<a href="/">Overview</a>
-<a href="/updates/" aria-current="page">Updates</a>
-<a href="/integrate.html">Integrate</a>
-<a href="/contribute.html">Contribute</a>
-<a href="/contributors.html">Contributors</a>
-<a href="https://signet.mastercoin.org/" target="_blank" rel="noopener">Signet</a>
-</div>
-<div class="nav-actions">
-<button type="button" class="icon-btn" id="btn-theme" aria-label="Switch color theme" title="Switch color theme">
-<svg class="icon-sun" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2.5v2M12 19.5v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2.5 12h2M19.5 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path></svg>
-<svg class="icon-moon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M15.2 3.2A8.8 8.8 0 1 0 20.8 15 7 7 0 0 1 15.2 3.2z"></path></svg>
-</button>
-<a class="btn btn-primary btn-wallet-nav" href="https://wallet.mastercoin.org/" target="_blank" rel="noopener">Open Wallet</a>
-<button type="button" class="icon-btn menu-toggle" id="btn-menu" aria-label="Toggle menu" aria-expanded="false" aria-controls="mobile-drawer">
-<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"></path></svg>
-</button>
-</div>
-</nav>
-</div>
-<div class="mobile-drawer" id="mobile-drawer">
-<a href="/">Overview</a>
-<a href="/updates/" aria-current="page">Updates</a>
-<a href="/integrate.html">Integrate</a>
-<a href="/contribute.html">Contribute</a>
-<a href="/contributors.html">Hall of Contributors</a>
-<span class="mobile-drawer-sep">Apps &amp; Live Networks</span>
-<a href="https://wallet.mastercoin.org/" target="_blank" rel="noopener">Web Wallet →</a>
-<a href="https://faucet.mastercoin.org/" target="_blank" rel="noopener">Signet Faucet →</a>
-<a href="https://signet.mastercoin.org/" target="_blank" rel="noopener">Signet Verifier →</a>
-<a href="https://records-demo.mastercoin.org/" target="_blank" rel="noopener">Record Vault Demo →</a>
-</div>
-</header>
+    <div class="container">
+      <nav class="nav" aria-label="Primary navigation">
+        <a class="brand" href="/">
+          <span class="brand-mark"><img src="/logo.svg" alt="Mastercoin emblem" width="32" height="32" /></span>
+          <span>Mastercoin</span>
+        </a>
+        <div class="nav-links">
+          <a href="/docs/">Docs</a>
+          <a href="/updates/" aria-current="page">Updates</a>
+          <a href="/download.html">Download</a>
+          <a href="/security.html">Security</a>
+          <a href="/contribute.html">Contribute</a>
+          <a href="https://signet.mastercoin.org/">Signet</a>
+        </div>
+        <div class="nav-actions">
+          <button type="button" class="icon-btn" id="btn-theme" aria-label="Switch color theme" title="Switch color theme">
+            <svg class="icon-sun" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4"></circle>
+              <path d="M12 2.5v2M12 19.5v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2.5 12h2M19.5 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+            </svg>
+            <svg class="icon-moon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true">
+              <path d="M15.2 3.2A8.8 8.8 0 1 0 20.8 15 7 7 0 0 1 15.2 3.2z"></path>
+            </svg>
+          </button>
+          <a class="btn btn-primary btn-wallet-nav" href="https://wallet.mastercoin.org/">Open Wallet</a>
+          <button type="button" class="icon-btn menu-toggle" id="btn-menu" aria-label="Toggle menu" aria-expanded="false" aria-controls="mobile-drawer">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+              <path d="M4 7h16M4 12h16M4 17h16"></path>
+            </svg>
+          </button>
+        </div>
+      </nav>
+    </div>
+    <div class="mobile-drawer" id="mobile-drawer">
+      <a href="/">Overview</a>
+      <a href="/docs/">Docs &amp; Specs</a>
+      <a href="/updates/">Updates</a>
+      <a href="/download.html">Download</a>
+      <a href="/security.html">Security &amp; PGP</a>
+      <a href="/integrate.html">Integrate</a>
+      <a href="/contribute.html">Contribute</a>
+      <a href="/contributors.html">Hall of Contributors</a>
+      <a href="/status.html">Live Status</a>
+      <span class="mobile-drawer-sep">Apps &amp; Live Networks</span>
+      <a href="https://wallet.mastercoin.org/">Web Wallet →</a>
+      <a href="https://faucet.mastercoin.org/">Signet Faucet →</a>
+      <a href="https://signet.mastercoin.org/">Signet Verifier →</a>
+      <a href="https://records-demo.mastercoin.org/">Record Vault Demo →</a>
+    </div>
+  </header>
 <main class="container">
 <div class="updates-wrap">
 <article class="updates">
@@ -341,7 +367,7 @@ of the roadmap's last two stages, Phases 4 and 5.</p>
   deprecate them entirely: no successor committee, no
   rotation, no new keys. Activations should be height-gated in code,
   reviewed in public like any other consensus change, in both
-  codebases. The proposal is with the people who hold the history on
+  codebases. <a href="https://github.com/OmniLayer/omnicore/issues/1348">The proposal</a> is with the people who hold the history on
   it; what is decided will be reported here. And the proposal names its
   own first exercise, listed in the Next below: if the legacy
   maintainer activation is deprecated, the first activation under the
@@ -441,11 +467,29 @@ the <a href="https://mastercoin.org/contribute.html">contributing page</a> or th
 <p>— Antony Vo</p>
 <p><em><a href="/updates/002-phases-0-2-complete.asc">002-phases-0-2-complete.asc</a> · <a href="https://keys.openpgp.org/vks/v1/by-fingerprint/1507464E056535359A5AB43F3A9BF5AC2D3312B6">1507 464E 0565 3535 9A5A B43F 3A9B F5AC 2D33 12B6</a></em></p></section>
 <p class="updates-meta">Signed source: <a href="/updates/002-phases-0-2-complete.md">002-phases-0-2-complete.md</a> — verify with <code>gpg --verify 002-phases-0-2-complete.asc 002-phases-0-2-complete.md</code>.</p>
-<p class="page-actions"><a href="/updates/">← All updates</a></p>
+<nav class="issue-pager" aria-label="Issue navigation">
+<a class="issue-pager-card" href="/updates/001-entering-2027.html">
+<span class="issue-pager-dir">← Previous issue</span>
+<strong>001: Mastercoin enters 2027</strong>
+<span class="issue-pager-meta">31 December 2026</span>
+</a>
+<a class="issue-pager-card issue-pager-next" href="/updates/">
+<span class="issue-pager-dir">All updates →</span>
+<strong>Updates archive</strong>
+<span class="issue-pager-meta">Latest issue · Atom feed</span>
+</a>
+</nav>
 </article>
 <section class="comments" aria-labelledby="comments-h">
-<h2 id="comments-h">Comments</h2>
-<p>Comments are hosted in <a href="https://github.com/orgs/mastercoin-MSC/discussions/categories/updates-comments">GitHub Discussions</a> — sign in with GitHub to join in. The same thread appears here and there.</p>
+<div class="comments-head">
+<div>
+<p class="comments-kicker">GitHub Discussions</p>
+<h2 id="comments-h">Discussion</h2>
+</div>
+<a class="comments-ext" href="https://github.com/orgs/mastercoin-MSC/discussions/categories/updates-comments">Open on GitHub ↗</a>
+</div>
+<p class="comments-note">Comments are hosted in <a href="https://github.com/orgs/mastercoin-MSC/discussions/categories/updates-comments">GitHub Discussions</a> — sign in with GitHub to join in. The same thread appears here and there.</p>
+<div class="comments-box">
 <script src="https://giscus.app/client.js"
         data-repo="mastercoin-MSC/mastercoin-core"
         data-repo-id="R_kgDOVd752Q"
@@ -455,19 +499,20 @@ the <a href="https://mastercoin.org/contribute.html">contributing page</a> or th
         data-strict="0"
         data-reactions-enabled="1"
         data-emit-metadata="0"
-        data-input-position="bottom"
+        data-input-position="top"
         data-theme="preferred_color_scheme"
         data-lang="en"
         crossorigin="anonymous"
         async>
 </script>
+</div>
 </section>
 </div>
 </main>
 <footer>
 <div class="container updates-footer">
 <p>Open-source MIT software. Maintained fork of Omni Core on Bitcoin.</p>
-<nav aria-label="Footer"><a href="/">Home</a><a href="/updates/">Updates</a><a href="/contribute.html">Contribute</a><a href="/contributors.html">Hall of Contributors</a><a href="https://wallet.mastercoin.org/" target="_blank" rel="noopener">Wallet</a><a href="https://signet.mastercoin.org/" target="_blank" rel="noopener">Signet</a><a href="https://faucet.mastercoin.org/" target="_blank" rel="noopener">Faucet</a><a href="/updates/feed.xml">Atom feed</a></nav>
+<nav aria-label="Footer"><a href="/">Home</a><a href="/updates/">Updates</a><a href="/contribute.html">Contribute</a><a href="/contributors.html">Hall of Contributors</a><a href="https://wallet.mastercoin.org/">Wallet</a><a href="https://signet.mastercoin.org/">Signet</a><a href="https://faucet.mastercoin.org/">Faucet</a><a href="/updates/feed.xml">Atom feed</a></nav>
 </div>
 </footer>
 </body>

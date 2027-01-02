@@ -1,0 +1,7 @@
+Contact: mailto:antonyvo@mastercoin.org
+Contact: mailto:security@antonyvo.com
+Encryption: https://mastercoin.org/pgp.asc
+Canonical: https://mastercoin.org/.well-known/security.txt
+Policy: https://mastercoin.org/security.html
+Preferred-Languages: en
+Expires: 2028-01-01T00:00:00.000Z

@@ -991,3 +991,21 @@ input:focus, textarea:focus, select:focus, button:focus-visible, a:focus-visible
   .status-pill { display: none; }
 }
 
+a.brand-sub {
+  display: inline-block;
+  text-decoration: none;
+}
+
+a.brand-sub:hover {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+  margin-top: 0.75rem;
+}
+

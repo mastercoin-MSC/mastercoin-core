@@ -994,11 +994,21 @@
 
   function route() {
     const h = location.hash || "";
+    const qp = new URLSearchParams(location.search || "").get("q");
+    const q = qp ? qp.trim() : "";
     let m;
     if ((m = h.match(/^#\/tx\/([0-9a-fA-F]{64})/))) {
       showTx(m[1]);
     } else if ((m = h.match(/^#\/address\/([a-zA-Z0-9]+)/))) {
       showAddress(m[1]);
+    } else if (q && /^[0-9a-fA-F]{64}$/.test(q)) {
+      const input = document.getElementById("q");
+      if (input) input.value = q;
+      showTx(q);
+    } else if (q && /^[a-zA-Z0-9]{14,120}$/.test(q)) {
+      const input = document.getElementById("q");
+      if (input) input.value = q;
+      showAddress(q);
     } else {
       currentTarget = "";
       highlightActiveFeatured();

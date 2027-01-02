@@ -19,7 +19,13 @@
   }
 
   function giscusTheme() {
-    return isDark() ? "transparent_dark" : "noborder_light";
+    var dark = isDark();
+    if (location.protocol === "https:" && location.hostname === "mastercoin.org") {
+      return dark
+        ? "https://mastercoin.org/updates/giscus-dark.css?v=20270102c"
+        : "https://mastercoin.org/updates/giscus-light.css?v=20270102c";
+    }
+    return dark ? "transparent_dark" : "noborder_light";
   }
 
   function updateMeta() {
