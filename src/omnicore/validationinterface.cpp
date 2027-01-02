@@ -251,6 +251,7 @@ void COmniValidationInterface::SyncToTip(int loadedBlock)
     // check if using seed block filter should be disabled
     bool seedBlockFilterEnabled = gArgs.GetBoolArg("-omniseedblockfilter", MainNet());
 
+    scanIncomplete = true;
     for (nBlock = nFirstBlock; nBlock <= nLastBlock; ++nBlock)
     {
         if (ShutdownRequested()) {
@@ -290,7 +291,8 @@ void COmniValidationInterface::SyncToTip(int loadedBlock)
         EndProcessTx(pblockindex, nTxsFoundInBlock);
     }
 
-    if (nBlock < nLastBlock) {
+    scanIncomplete = (nBlock <= nLastBlock);
+    if (scanIncomplete) {
         PrintToConsole("Scan stopped early at block %d of block %d\n", nBlock, nLastBlock);
     }
 

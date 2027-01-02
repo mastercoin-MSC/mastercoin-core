@@ -49,6 +49,7 @@ public:
 class COmniValidationInterface : public CValidationInterface {
     CChainIndex chain;
     std::set<uint256> txsToDelete;
+    std::atomic_bool scanIncomplete{false};
     bool disconnectInitiated = false;
     std::atomic_bool initialBlockDownload = false, processingBlock = false;
     std::vector<std::pair<CAddressIndexKey, CAmount>> addressIndexToDelete;
@@ -61,6 +62,11 @@ class COmniValidationInterface : public CValidationInterface {
     void EndProcessTx(const CBlockIndex* pindex, unsigned int countMP);
 
 public:
+    /**
+     * Returns true if the most recent SyncToTip() scan stopped before
+     * processing the active chain tip (e.g. shutdown requested or disk read failure).
+     */
+    bool ScanIncomplete() const { return scanIncomplete; }
     /**
      * Initialize tip and sync to it if needed
      */
