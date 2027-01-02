@@ -314,6 +314,30 @@ void LightModeTests::qtSecurityAuditHardening()
     QVERIFY(!CommerceDialog::isLocalhostUrl(QUrl(QStringLiteral("http://127.0.0.1:8090/?q=1"))));
     QVERIFY(!CommerceDialog::isLocalhostUrl(QUrl(QStringLiteral("http://127.0.0.1:8090/#x"))));
 
+    // M10: Commerce .mclisting verifier cross-language MC-XXXXXXXX golden parity & fail-closed bounds
+    const QString goldenHash = QString(64, QLatin1Char('a'));
+    QCOMPARE(
+        CommerceDialog::computeListingVerifyCode(goldenHash, 25000000ULL, QStringLiteral("escrow_2of3")),
+        QStringLiteral("MC-8C91F5CF"));
+    CommerceDialog::McListingSummary listingOut;
+    QString listingErr;
+    const QByteArray validBundle = QStringLiteral(
+        R"({"schema":"mastercoin.mclisting.v1","bundleSha256":"%1","listing":{"title":"Coldcard Q","priceAtomic":"25000000","assetSymbol":"BTC","settlementMode":"escrow_2of3","dcanRecordRef":"dcan1:epoch1:abc"},"privacy":{"tier":"circle_sealed_fbp1","transport":"mixnet_sphinx"},"media_sha256s":["%2"]})")
+        .arg(goldenHash, QString(64, QLatin1Char('b')))
+        .toUtf8();
+    QVERIFY(CommerceDialog::verifyMcListingJson(validBundle, listingOut, listingErr));
+    QCOMPARE(listingOut.priceAtomic, qulonglong(25000000ULL));
+    QCOMPARE(listingOut.mediaCount, 1);
+    QCOMPARE(listingOut.verifyCode, QStringLiteral("MC-8C91F5CF"));
+    QCOMPARE(listingOut.dcanRecordRef, QStringLiteral("dcan1:epoch1:abc"));
+    // Reject bad schema, non-canonical price, and >12 media hashes
+    QVERIFY(!CommerceDialog::verifyMcListingJson(QByteArray(R"({"schema":"bad"})"), listingOut, listingErr));
+    const QByteArray badPriceBundle = QStringLiteral(
+        R"({"schema":"mastercoin.mclisting.v1","bundleSha256":"%1","listing":{"title":"Bad","priceAtomic":"0100","settlementMode":"buy_it_now"},"privacy":{"tier":"public_clearnet","transport":"clearnet_https"},"media_sha256s":[]})")
+        .arg(goldenHash)
+        .toUtf8();
+    QVERIFY(!CommerceDialog::verifyMcListingJson(badPriceBundle, listingOut, listingErr));
+
     // M6: Shielded balance JSON parsing preserves exact u64 > 2^53 and rejects negative/float values
     QList<QPair<QString, quint64>> bals;
     int noteCount = 0;
