@@ -17,6 +17,7 @@ pub mod btc_escrow;
 pub mod commerce_link;
 pub mod commercial_desk;
 pub mod digital_goods;
+pub mod discovery;
 pub mod dispute;
 pub mod dlc;
 pub mod flow;
@@ -58,6 +59,24 @@ pub use digital_goods::{
     DIGITAL_GOOD_CIPHERTEXT_HASH_DOMAIN, DIGITAL_GOOD_CIPHERTEXT_MAC_DOMAIN,
     DIGITAL_GOOD_CIPHERTEXT_VERSION, MAX_DIGITAL_GOOD_PLAINTEXT_BYTES, MAX_EXTRA_FEE_INPUTS,
     MAX_LICENSE_PRODUCT_ID_BYTES, MAX_LICENSE_TIER_BYTES, MAX_SCRIPT_SIZE,
+};
+pub use discovery::{
+    gtin14_shard_bucket, is_discovery_actor_revoked, validate_catalog_path,
+    validate_discovery_endpoint, CatalogManifestRegistry, DiscoveryAdmissionController,
+    DiscoveryAdmissionPolicy, DiscoveryAdmissionTier, DiscoveryEndpoint, DiscoveryPoWStamp,
+    DiscoveryQuery, DiscoveryShardKey, DiscoverySortOrder, IndexerMisbehaviorKind,
+    IndexerReputationLedger, IndexerReputationRecord, IndexerSearchHit, IndexerSearchResponse,
+    RoutedIndexerTarget, ScatterGatherAggregator, ShardRouter, SignedCatalogManifest,
+    SignedRelayAnnouncement, VerifiedDiscoveryHit, VerifiedDiscoveryResult,
+    DISCOVERY_CATALOG_MANIFEST_DOMAIN, DISCOVERY_DEFAULT_QUARANTINE_THRESHOLD,
+    DISCOVERY_GTIN_SHARD_DOMAIN, DISCOVERY_MAX_CATALOG_ITEMS, DISCOVERY_MAX_CLOCK_SKEW_SECS,
+    DISCOVERY_MAX_CURATOR_FEE_BPS, DISCOVERY_MAX_ENDPOINT_LEN, DISCOVERY_MAX_KEYWORD_LEN,
+    DISCOVERY_MAX_MANIFESTS, DISCOVERY_MAX_MANIFESTS_PER_ORIGIN, DISCOVERY_MAX_MANIFEST_SHARDS,
+    DISCOVERY_MAX_MANIFEST_TTL_SECS, DISCOVERY_MAX_OMNI_ATOMIC, DISCOVERY_MAX_PAGE_SIZE,
+    DISCOVERY_MAX_PATH_LEN, DISCOVERY_MAX_POW_BITS, DISCOVERY_MAX_RELAYS,
+    DISCOVERY_MAX_RELAY_SHARDS, DISCOVERY_MAX_RELAY_TTL_SECS, DISCOVERY_MAX_SCATTER_FANOUT,
+    DISCOVERY_MAX_USED_POW_STAMPS, DISCOVERY_POW_STAMP_DOMAIN, DISCOVERY_PROTOCOL_VERSION,
+    DISCOVERY_QUERY_DIGEST_DOMAIN, DISCOVERY_RELAY_ANNOUNCE_DOMAIN,
 };
 pub use dispute::{
     compute_dispute_payout_split, DisputeError, DisputeFreezeEvent, DisputeOutcome,
