@@ -10,6 +10,9 @@
     "mastercoin_buildPaymentUri",
     "mastercoin_verifyL1Anchor",
     "mastercoin_requestFreebayCheckout",
+    "mastercoin_requestDraftCheckout",
+    "mastercoin_requestSubscriptionMandate",
+    "mastercoin_verifyCommerceReceipt",
     "mastercoin_disconnect",
   ]);
   const MAX_PAYLOAD_BYTES = 16 * 1024;

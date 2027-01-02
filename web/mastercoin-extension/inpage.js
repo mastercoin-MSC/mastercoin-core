@@ -68,6 +68,25 @@
         method: "mastercoin_requestFreebayCheckout",
         params: { checkout: invoiceOrListing },
       }),
+    // Mastercoin Commerce Stack (POS, Subscriptions, Classifieds, Merchant Bridge, SDK):
+    // Draft checkouts and subscription mandates NEVER auto-sign — they queue TOCTOU
+    // digest-pinned approval requests in the extension popup.
+    requestDraftCheckout: (uriOrDraft) =>
+      request({
+        method: "mastercoin_requestDraftCheckout",
+        params: { draft: uriOrDraft },
+      }),
+    requestSubscriptionMandate: (mandate) =>
+      request({
+        method: "mastercoin_requestSubscriptionMandate",
+        params: { mandate },
+      }),
+    // Read-only offline RFC 9162 Merkle inclusion & BigInt conservation verifier (no popup).
+    verifyCommerceReceipt: (receipt) =>
+      request({
+        method: "mastercoin_verifyCommerceReceipt",
+        params: { receipt },
+      }),
     disconnect: () => request({ method: "mastercoin_disconnect" }),
   });
 

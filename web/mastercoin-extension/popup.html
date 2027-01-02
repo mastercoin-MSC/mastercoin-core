@@ -96,6 +96,46 @@
         </div>
       </section>
 
+      <section id="draft-checkout-section" class="card hidden">
+        <h2>Unverified Merchant Draft Checkout</h2>
+        <div class="stack">
+          <div id="draft-warning-banner" class="alert warn-banner">UNVERIFIED MERCHANT DRAFT — verify recipient &amp; amount before paying</div>
+          <div id="draft-pending-list" class="stack"></div>
+        </div>
+      </section>
+
+      <section id="mandate-section" class="card hidden">
+        <h2>Subscription Mandate Approval</h2>
+        <div class="stack">
+          <span class="badge fee-zero-badge">Non-Custodial · 0% Protocol Fee</span>
+          <div id="mandate-pending-list" class="stack"></div>
+        </div>
+      </section>
+
+      <section id="signet-sign-section" class="card hidden">
+        <h2>Signet Experimental Sign (Raw Hex)</h2>
+        <div class="stack">
+          <div class="alert warn-banner">Experimental Signet/regtest only — never auto-broadcasts, no real funds</div>
+          <span id="signet-sign-checkout-summary" class="muted"></span>
+          <label class="muted" for="signet-change-input">Change address (Signet/regtest; legacy P2PKH/P2SH for Omni)</label>
+          <input id="signet-change-input" type="text" placeholder="tb1… or m…" autocomplete="off" spellcheck="false" />
+          <label class="muted" for="signet-fee-rate-input">Fee rate (sat/vB)</label>
+          <input id="signet-fee-rate-input" type="text" value="1" inputmode="numeric" autocomplete="off" spellcheck="false" />
+          <label class="muted" for="signet-utxos-input">UTXOs (JSON array: txid, vout, value_sats, script_pubkey)</label>
+          <textarea id="signet-utxos-input" rows="3" class="mono-box" placeholder="[]" autocomplete="off" spellcheck="false"></textarea>
+          <div class="row">
+            <button id="btn-signet-review" type="button" class="btn sm primary">1. Review Signet TX</button>
+            <button id="btn-signet-sign" type="button" class="btn sm primary hidden">2. Sign Signet TX</button>
+          </div>
+          <pre id="signet-review-output" class="mono-box hidden"></pre>
+          <div id="signet-signed-box" class="stack hidden">
+            <textarea id="signet-signed-hex" rows="3" class="mono-box" readonly></textarea>
+            <button id="btn-signet-copy" type="button" class="btn sm secondary">Copy signed hex</button>
+            <span id="signet-broadcast-note" class="muted"></span>
+          </div>
+        </div>
+      </section>
+
       <section class="card">
         <h2>Connected Sites (<code>window.mastercoin</code>)</h2>
         <div id="connected-list" class="stack"></div>

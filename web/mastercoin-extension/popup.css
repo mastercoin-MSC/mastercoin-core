@@ -135,5 +135,19 @@ input, textarea {
   background: var(--surface-inset); border: 1px solid rgba(245, 158, 11, 0.45);
   font-size: 0.75rem; word-break: break-word;
 }
+.warn-banner {
+  margin-top: 0;
+  background: rgba(245, 158, 11, 0.16);
+  border: 1px solid rgba(245, 158, 11, 0.72);
+  color: #fde68a;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+}
+.fee-zero-badge {
+  color: var(--ok);
+  background: var(--ok-soft);
+  border-color: rgba(52, 211, 153, 0.35);
+}
 .muted { color: var(--muted); font-size: 0.78rem; }
+textarea.mono-box { width: 100%; resize: vertical; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 .hidden { display: none !important; }
