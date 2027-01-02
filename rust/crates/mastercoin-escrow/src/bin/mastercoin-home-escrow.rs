@@ -959,6 +959,7 @@ fn cmd_fund(args: &[String]) -> Result<(), String> {
     let inputs_for_verify = inputs.clone();
     let res = build_btc_funding_tx(&escrow, inputs, change, fee_rate)?;
     if !res.signed {
+        validate_btc_funding_tx(&res.tx, &escrow)?;
         // Unsigned txid changes once an external wallet signs, so the
         // unsigned outpoint must never be persisted. Emit the raw tx
         // only; the caller signs it and re-runs with --funding-tx-hex.
@@ -1545,6 +1546,199 @@ mod tests {
         .collect();
         let err = cmd_verify_surety(&verify_args3).unwrap_err();
         assert!(err.contains("created state"), "{err}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cli_fund_enforces_conservation_on_imported_and_local_paths() {
+        use mastercoin_wire::address::Address as WAddress;
+        use mastercoin_wire::tx::{TxIn, TxOut, DEFAULT_SEQUENCE};
+        let dir = std::env::temp_dir().join(format!(
+            "mastercoin_home_escrow_fund_conservation_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, text: &str| -> String {
+            let p = dir.join(name);
+            std::fs::write(&p, text).unwrap();
+            p.to_string_lossy().into_owned()
+        };
+        let key = |seed: u8| {
+            let mut b = [0u8; 32];
+            b[31] = seed;
+            SecretKey::from_bytes(b, Network::Regtest).unwrap()
+        };
+        let (homeowner, contractor, arbiter, insurer) = (key(11), key(22), key(33), key(44));
+        let now = 1_700_000_000u64;
+        let profile = mastercoin_channel_escrow::issue_profile(
+            &arbiter, &insurer, 0, 1_000_000, None, [9u8; 32], now - 10, now + 100_000,
+        )
+        .unwrap();
+        let profile_file = write("profile.json", &surety_profile_json(&profile));
+        let insurer_file = write("i.pk", &hex::encode(&insurer.compressed_pubkey()));
+        let status_file = write("status.json", &{
+            let mut st = ArbiterRevocationStatus::for_revocations(
+                arbiter.compressed_pubkey(),
+                insurer.compressed_pubkey(),
+                now,
+                &[],
+            );
+            st.sign(&insurer).unwrap();
+            format!(
+                "{{\"arbiter_pubkey\":\"{}\",\"insurer_pubkey\":\"{}\",\"as_of_unix\":{},\"revocation_digests\":[],\"insurer_signature_hex\":\"{}\"}}",
+                hex::encode(&st.arbiter_pubkey),
+                hex::encode(&st.insurer_pubkey),
+                st.as_of_unix,
+                hex::encode(&st.insurer_signature)
+            )
+        });
+        let homeowner_addr =
+            WAddress::p2wpkh_from_pubkey(&homeowner.compressed_pubkey(), Network::Regtest);
+        let contractor_addr =
+            WAddress::p2wpkh_from_pubkey(&contractor.compressed_pubkey(), Network::Regtest);
+        let h_pk = write("h.pk", &hex::encode(&homeowner.compressed_pubkey()));
+        let c_pk = write("c.pk", &hex::encode(&contractor.compressed_pubkey()));
+        let a_pk = write("a.pk", &hex::encode(&arbiter.compressed_pubkey()));
+        let h_key = write("h.key", &homeowner.to_wif());
+
+        let mk_escrow = |name: &str, locktime: &str| -> String {
+            let out = dir.join(name).to_string_lossy().into_owned();
+            let args: Vec<String> = [
+                "--network", "regtest",
+                "--homeowner-pubkey-file", &h_pk,
+                "--contractor-pubkey-file", &c_pk,
+                "--arbiter-pubkey-file", &a_pk,
+                "--homeowner-address", &homeowner_addr.encode(),
+                "--contractor-address", &contractor_addr.encode(),
+                "--amount-sats", "100000",
+                "--refund-locktime", locktime,
+                "--job-digest", &hex::encode(&[7u8; 32]),
+                "--surety-profile-file", &profile_file,
+                "--trusted-insurer-pubkey-file", &insurer_file,
+                "--revocation-status-file", &status_file,
+                "--now-unix", &now.to_string(),
+                "--out", &out,
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+            cmd_create(&args).unwrap();
+            out
+        };
+
+        let escrow1_path = mk_escrow("escrow1.json", "500000");
+        let escrow1 = load_escrow(&escrow1_path).unwrap();
+
+        // 1) Imported --funding-tx-hex spending 1,000 sats to pay 100,000 sats must fail closed.
+        let tiny_prev_tx = Transaction {
+            version: 2,
+            inputs: vec![TxIn {
+                previous_output: OutPoint { txid: [0x11; 32], vout: 0 },
+                script_sig: vec![0x01, 0x01],
+                sequence: DEFAULT_SEQUENCE,
+                witness: Vec::new(),
+            }],
+            outputs: vec![TxOut {
+                value: 1_000,
+                script_pubkey: homeowner_addr.script_pubkey(),
+            }],
+            lock_time: 0,
+        };
+        let tiny_outpoint = OutPoint { txid: txid_of(&tiny_prev_tx), vout: 0 };
+        let mut bogus_tx = Transaction {
+            version: 2,
+            inputs: vec![TxIn {
+                previous_output: tiny_outpoint.clone(),
+                script_sig: Vec::new(),
+                sequence: DEFAULT_SEQUENCE,
+                witness: Vec::new(),
+            }],
+            outputs: vec![TxOut {
+                value: escrow1.terms.amount_sats,
+                script_pubkey: escrow1.escrow_script.script_pubkey.clone(),
+            }],
+            lock_time: 0,
+        };
+        mastercoin_tx::sighash::sign_p2wpkh_input(&mut bogus_tx, 0, 1_000, &homeowner).unwrap();
+        let bad_out = dir.join("bad_funded.json");
+        let import_bad_args: Vec<String> = [
+            "--escrow", &escrow1_path,
+            "--funding-tx-hex", &hex::encode(&bogus_tx.serialize()),
+            "--utxo", &format!("{}:0:1000:p2wpkh", tiny_outpoint.display_txid()),
+            "--prev-tx-hex", &hex::encode(&tiny_prev_tx.serialize()),
+            "--trusted-insurer-pubkey-file", &insurer_file,
+            "--revocation-status-file", &status_file,
+            "--now-unix", &now.to_string(),
+            "--out", &bad_out.to_string_lossy(),
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert!(cmd_fund(&import_bad_args).is_err());
+        assert!(!bad_out.exists());
+
+        // 2) Locally built funding (200,000 sats in -> 100,000 escrow + change + fee) succeeds,
+        // and importing that same conserving signed tx on a second escrow also succeeds.
+        let good_prev_tx = Transaction {
+            version: 2,
+            inputs: vec![TxIn {
+                previous_output: OutPoint { txid: [0x22; 32], vout: 0 },
+                script_sig: vec![0x01, 0x02],
+                sequence: DEFAULT_SEQUENCE,
+                witness: Vec::new(),
+            }],
+            outputs: vec![TxOut {
+                value: 200_000,
+                script_pubkey: homeowner_addr.script_pubkey(),
+            }],
+            lock_time: 0,
+        };
+        let good_outpoint = OutPoint { txid: txid_of(&good_prev_tx), vout: 0 };
+        let good_utxo_spec = format!("{}:0:200000:p2wpkh", good_outpoint.display_txid());
+        let local_out = dir.join("local_funded.json").to_string_lossy().into_owned();
+        let local_args: Vec<String> = [
+            "--escrow", &escrow1_path,
+            "--utxo", &good_utxo_spec,
+            "--homeowner-key-file", &h_key,
+            "--change", &homeowner_addr.encode(),
+            "--fee-rate", "5",
+            "--trusted-insurer-pubkey-file", &insurer_file,
+            "--revocation-status-file", &status_file,
+            "--now-unix", &now.to_string(),
+            "--out", &local_out,
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        cmd_fund(&local_args).unwrap();
+        assert_eq!(load_escrow(&local_out).unwrap().state, BtcEscrowState::Funded);
+
+        let escrow2_path = mk_escrow("escrow2.json", "500010");
+        let escrow2 = load_escrow(&escrow2_path).unwrap();
+        let built = build_btc_funding_tx(
+            &escrow2,
+            vec![parse_utxo(&good_utxo_spec, Some(&homeowner)).unwrap()],
+            homeowner_addr,
+            5,
+        )
+        .unwrap();
+        let imported_out = dir.join("imported_funded.json").to_string_lossy().into_owned();
+        let import_ok_args: Vec<String> = [
+            "--escrow", &escrow2_path,
+            "--funding-tx-hex", &hex::encode(&built.tx.serialize()),
+            "--utxo", &good_utxo_spec,
+            "--prev-tx-hex", &hex::encode(&good_prev_tx.serialize()),
+            "--trusted-insurer-pubkey-file", &insurer_file,
+            "--revocation-status-file", &status_file,
+            "--now-unix", &now.to_string(),
+            "--out", &imported_out,
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        cmd_fund(&import_ok_args).unwrap();
+        assert_eq!(load_escrow(&imported_out).unwrap().state, BtcEscrowState::Funded);
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

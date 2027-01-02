@@ -906,6 +906,9 @@ pub fn build_btc_funding_tx(
     if escrow.funding.is_some() {
         return Err("funding already recorded; never overwrite funding".to_string());
     }
+    if escrow.terms.amount_sats == 0 || escrow.terms.amount_sats > MAX_MONEY_SATS {
+        return Err("amount_sats must be in 1..=MAX_MONEY_SATS".to_string());
+    }
     for (i, u) in homeowner_inputs.iter().enumerate() {
         if u.value_sats == 0 || u.value_sats > MAX_MONEY_SATS {
             return Err(format!("input {i} value out of range 1..=MAX_MONEY_SATS"));
@@ -1017,6 +1020,11 @@ pub fn build_btc_funding_tx(
         outputs,
         lock_time: 0,
     };
+    let input_values: Vec<u64> = homeowner_inputs.iter().map(|u| u.value_sats).collect();
+    let verified_fee = verify_funding_value_conservation(&input_values, &tx.outputs)?;
+    if verified_fee != fee_sats {
+        return Err("funding fee mismatch after conservation check".to_string());
+    }
     let mut signed_count = 0usize;
     for idx in 0..homeowner_inputs.len() {
         if homeowner_inputs[idx].secret_key.is_some() {
@@ -1041,8 +1049,68 @@ pub fn build_btc_funding_tx(
     })
 }
 
+fn verify_funding_output_values(outputs: &[TxOut]) -> Result<u64, String> {
+    if outputs.is_empty() {
+        return Err("funding transaction has no outputs".to_string());
+    }
+    let mut total_out: u64 = 0;
+    for (i, out) in outputs.iter().enumerate() {
+        if out.value == 0 || out.value > MAX_MONEY_SATS {
+            return Err(format!(
+                "funding output {i} value out of range 1..=MAX_MONEY_SATS"
+            ));
+        }
+        total_out = total_out
+            .checked_add(out.value)
+            .ok_or_else(|| "funding total output value overflow".to_string())?;
+        if total_out > MAX_MONEY_SATS {
+            return Err("funding total output value exceeds MAX_MONEY_SATS".to_string());
+        }
+    }
+    Ok(total_out)
+}
+
+fn verify_funding_value_conservation(
+    prevout_values: &[u64],
+    outputs: &[TxOut],
+) -> Result<u64, String> {
+    if prevout_values.is_empty() {
+        return Err("transaction has no inputs".to_string());
+    }
+    let mut total_in: u64 = 0;
+    for (i, &val) in prevout_values.iter().enumerate() {
+        if val == 0 || val > MAX_MONEY_SATS {
+            return Err(format!(
+                "previous output value out of range 1..=MAX_MONEY_SATS at input {i}"
+            ));
+        }
+        total_in = total_in
+            .checked_add(val)
+            .ok_or_else(|| "funding total input value overflow".to_string())?;
+        if total_in > MAX_MONEY_SATS {
+            return Err("funding total input value exceeds MAX_MONEY_SATS".to_string());
+        }
+    }
+    let total_out = verify_funding_output_values(outputs)?;
+    if total_in < total_out {
+        return Err(format!(
+            "funding transaction outputs ({total_out} sats) exceed inputs ({total_in} sats)"
+        ));
+    }
+    let fee = total_in - total_out;
+    if fee == 0 {
+        return Err(
+            "funding transaction must pay a strictly positive fee (total_in == total_out)"
+                .to_string(),
+        );
+    }
+    Ok(fee)
+}
+
 /// Validate a funding tx: exactly the escrow P2SH output present,
-/// no OP_RETURN, and its value is at least the escrow amount.
+/// no OP_RETURN, every output value in `1..=MAX_MONEY_SATS` with
+/// checked total output value `<= MAX_MONEY_SATS`, and the escrow
+/// output value is at least the escrow amount.
 pub fn validate_btc_funding_tx(tx: &Transaction, escrow: &BtcEscrow) -> Result<BtcFundingRef, String> {
     for out in &tx.outputs {
         if !out.script_pubkey.is_empty() && out.script_pubkey[0] == 0x6a {
@@ -1067,7 +1135,9 @@ pub fn validate_btc_funding_tx(tx: &Transaction, escrow: &BtcEscrow) -> Result<B
             });
         }
     }
-    found.ok_or_else(|| "funding tx has no output to the escrow P2SH address".to_string())
+    let funding = found.ok_or_else(|| "funding tx has no output to the escrow P2SH address".to_string())?;
+    verify_funding_output_values(&tx.outputs)?;
+    Ok(funding)
 }
 
 /// Previous-output data for one funding input, obtained from the
@@ -1201,6 +1271,8 @@ pub fn verify_btc_funding_tx_inputs(
         }
         aligned.push(prev);
     }
+    let aligned_values: Vec<u64> = aligned.iter().map(|p| p.value_sats).collect();
+    verify_funding_value_conservation(&aligned_values, &tx.outputs)?;
     let bip341_prevouts: Vec<PrevOut> = aligned
         .iter()
         .map(|p| PrevOut { value_sats: p.value_sats, script_pubkey: p.script_pubkey.clone() })
@@ -2296,6 +2368,124 @@ mod tests {
         )
         .unwrap();
         assert!(verify_btc_funding_tx_inputs(&wrong_key_tx, &[prev]).is_err());
+    }
+
+    #[test]
+    fn mb157_p1_verify_btc_funding_tx_rejects_inputs_below_outputs_inflation() {
+        let f = fixture(Network::Regtest);
+        let tiny_utxo = UtxoInput {
+            outpoint: OutPoint { txid: [0xee; 32], vout: 0 },
+            value_sats: 1_000, // 1,000 sats in vs 100,000 sats escrow output
+            kind: SpendingKind::P2wpkh,
+            secret_key: Some(f.homeowner.clone()),
+        };
+        let prev = funding_prevout_for_input(&tiny_utxo).unwrap();
+        let mut bogus_tx = Transaction {
+            version: 2,
+            inputs: vec![TxIn { previous_output: tiny_utxo.outpoint.clone(), script_sig: Vec::new(), sequence: DEFAULT_SEQUENCE, witness: Vec::new() }],
+            outputs: vec![TxOut { value: f.escrow.terms.amount_sats, script_pubkey: f.escrow.escrow_script.script_pubkey.clone() }],
+            lock_time: 0,
+        };
+        mastercoin_tx::sighash::sign_p2wpkh_input(&mut bogus_tx, 0, 1_000, &f.homeowner).unwrap();
+        assert!(verify_btc_funding_tx(&bogus_tx, &f.escrow, &[prev]).is_err(), "inflation tx (total_in < total_out) must fail funding verification");
+    }
+
+    #[test]
+    fn funding_conservation_checks_bounds_sums_and_positive_fee() {
+        let f = fixture(Network::Regtest);
+        let mk_utxo = |tag: u8, vout: u32, value_sats: u64| UtxoInput {
+            outpoint: OutPoint { txid: [tag; 32], vout },
+            value_sats,
+            kind: SpendingKind::P2wpkh,
+            secret_key: Some(f.homeowner.clone()),
+        };
+        let change_spk = f.escrow.terms.homeowner_address.script_pubkey();
+        let escrow_spk = f.escrow.escrow_script.script_pubkey.clone();
+
+        // Zero-fee funding tx (total_in == total_out) is rejected.
+        let exact_utxo = mk_utxo(0xe1, 0, 100_000);
+        let exact_prev = funding_prevout_for_input(&exact_utxo).unwrap();
+        let mut zero_fee_tx = Transaction {
+            version: 2,
+            inputs: vec![TxIn {
+                previous_output: exact_utxo.outpoint.clone(),
+                script_sig: Vec::new(),
+                sequence: DEFAULT_SEQUENCE,
+                witness: Vec::new(),
+            }],
+            outputs: vec![TxOut { value: 100_000, script_pubkey: escrow_spk.clone() }],
+            lock_time: 0,
+        };
+        mastercoin_tx::sighash::sign_p2wpkh_input(&mut zero_fee_tx, 0, 100_000, &f.homeowner).unwrap();
+        assert!(verify_btc_funding_tx(&zero_fee_tx, &f.escrow, &[exact_prev]).is_err());
+
+        // Multi-input / multi-output conservation: 120,000 in vs 120,001 out rejected;
+        // 120,000 in vs 119,000 out (1,000 sat fee) accepted.
+        let u1 = mk_utxo(0xe2, 0, 60_000);
+        let u2 = mk_utxo(0xe3, 1, 60_000);
+        let p1 = funding_prevout_for_input(&u1).unwrap();
+        let p2 = funding_prevout_for_input(&u2).unwrap();
+        let mut multi_bad = Transaction {
+            version: 2,
+            inputs: vec![
+                TxIn { previous_output: u1.outpoint.clone(), script_sig: Vec::new(), sequence: DEFAULT_SEQUENCE, witness: Vec::new() },
+                TxIn { previous_output: u2.outpoint.clone(), script_sig: Vec::new(), sequence: DEFAULT_SEQUENCE, witness: Vec::new() },
+            ],
+            outputs: vec![
+                TxOut { value: 100_000, script_pubkey: escrow_spk.clone() },
+                TxOut { value: 20_001, script_pubkey: change_spk.clone() },
+            ],
+            lock_time: 0,
+        };
+        mastercoin_tx::sighash::sign_p2wpkh_input(&mut multi_bad, 0, 60_000, &f.homeowner).unwrap();
+        mastercoin_tx::sighash::sign_p2wpkh_input(&mut multi_bad, 1, 60_000, &f.homeowner).unwrap();
+        assert!(verify_btc_funding_tx(&multi_bad, &f.escrow, &[p1.clone(), p2.clone()]).is_err());
+
+        let mut multi_ok = multi_bad.clone();
+        multi_ok.outputs[1].value = 19_000;
+        multi_ok.inputs[0].witness.clear();
+        multi_ok.inputs[1].witness.clear();
+        mastercoin_tx::sighash::sign_p2wpkh_input(&mut multi_ok, 0, 60_000, &f.homeowner).unwrap();
+        mastercoin_tx::sighash::sign_p2wpkh_input(&mut multi_ok, 1, 60_000, &f.homeowner).unwrap();
+        assert!(verify_btc_funding_tx(&multi_ok, &f.escrow, &[p1, p2]).is_ok());
+
+        // Zero-value output and output sum exceeding MAX_MONEY_SATS are rejected.
+        let good_utxo = mk_utxo(0xe4, 0, 200_000);
+        let good_prev = funding_prevout_for_input(&good_utxo).unwrap();
+        let mut zero_out_tx = Transaction {
+            version: 2,
+            inputs: vec![TxIn { previous_output: good_utxo.outpoint.clone(), script_sig: Vec::new(), sequence: DEFAULT_SEQUENCE, witness: Vec::new() }],
+            outputs: vec![
+                TxOut { value: 100_000, script_pubkey: escrow_spk.clone() },
+                TxOut { value: 0, script_pubkey: change_spk.clone() },
+            ],
+            lock_time: 0,
+        };
+        mastercoin_tx::sighash::sign_p2wpkh_input(&mut zero_out_tx, 0, 200_000, &f.homeowner).unwrap();
+        assert!(verify_btc_funding_tx(&zero_out_tx, &f.escrow, std::slice::from_ref(&good_prev)).is_err());
+
+        let mut over_max_out_tx = zero_out_tx.clone();
+        over_max_out_tx.outputs[1].value = MAX_MONEY_SATS;
+        assert!(validate_btc_funding_tx(&over_max_out_tx, &f.escrow).is_err());
+        assert!(verify_btc_funding_tx(&over_max_out_tx, &f.escrow, &[good_prev]).is_err());
+
+        // Checked input sum exceeding MAX_MONEY_SATS is rejected even if each input <= MAX_MONEY_SATS.
+        let big1 = mk_utxo(0xe5, 0, MAX_MONEY_SATS);
+        let big2 = mk_utxo(0xe6, 0, 1_000);
+        let bp1 = funding_prevout_for_input(&big1).unwrap();
+        let bp2 = funding_prevout_for_input(&big2).unwrap();
+        let mut big_in_tx = Transaction {
+            version: 2,
+            inputs: vec![
+                TxIn { previous_output: big1.outpoint.clone(), script_sig: Vec::new(), sequence: DEFAULT_SEQUENCE, witness: Vec::new() },
+                TxIn { previous_output: big2.outpoint.clone(), script_sig: Vec::new(), sequence: DEFAULT_SEQUENCE, witness: Vec::new() },
+            ],
+            outputs: vec![TxOut { value: 100_000, script_pubkey: escrow_spk }],
+            lock_time: 0,
+        };
+        mastercoin_tx::sighash::sign_p2wpkh_input(&mut big_in_tx, 0, MAX_MONEY_SATS, &f.homeowner).unwrap();
+        mastercoin_tx::sighash::sign_p2wpkh_input(&mut big_in_tx, 1, 1_000, &f.homeowner).unwrap();
+        assert!(verify_btc_funding_tx(&big_in_tx, &f.escrow, &[bp1, bp2]).is_err());
     }
 
     #[test]
