@@ -1,7 +1,9 @@
 //! Shared private-note view used by `mastercoin-private-sender` and the
 //! browser WASM wallet. Key, address, commitment, packet, and WAL logic
-//! are the same functions the CLI uses; this crate does not prove or
-//! verify STARKs.
+//! are the same functions the CLI uses. When the default-on `p3a4-verify`
+//! feature is enabled (disabled by `mastercoin-wasm`), this crate also
+//! verifies compact `P3A4` folded batches and statement Merkle inclusion
+//! proofs without running any STARK prover.
 
 #![forbid(unsafe_code)]
 
@@ -19,6 +21,17 @@ use mastercoin_wire::hex;
 use mastercoin_wire::unified_addr::{decode_unified_address, UnifiedReceiver};
 
 pub type VResult<T> = Result<T, String>;
+
+#[cfg(feature = "p3a4-verify")]
+pub mod p3a4_view;
+
+#[cfg(feature = "p3a4-verify")]
+pub use p3a4_view::{
+    build_statement_inclusion_proof, verify_p3a4_folded_batch_for_view,
+    verify_p3a4_note_membership, verify_p3a4_note_membership_in_batch,
+    verify_statement_inclusion_proof, P3a4ViewBatchSummary, StatementMerkleProof,
+    VerifiedNoteMembership,
+};
 
 /// Property ID 1 is MSC.
 pub const ASSET_MSC: u32 = 1;
@@ -311,7 +324,7 @@ fn parse_flag01(v: &str, what: &str) -> VResult<bool> {
     }
 }
 
-fn note_commitment(
+pub(crate) fn note_commitment(
     network: LedgerNetwork,
     pk_hash: StarkDigest,
     note: &PrivateNote,

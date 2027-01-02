@@ -85,6 +85,24 @@ pub fn proto_v3_agg_constants() -> (u32, u32) {
     (w0, w1)
 }
 
+// --- Phase P3A4: Unified InnerVerifierAir / Recursive Fold (`MCL1-STARK-v4-FOLD`) ---
+
+/// Domain-separation string for the v4 constant-size recursive fold (`P3A4`).
+pub const PROTOCOL_DOMAIN_V4_FOLD: &[u8] = b"MCL1-STARK-v4-FOLD";
+
+/// `u32_be(SHA256("MCL1-STARK-v4-FOLD")[0..4]) & 0x3fff_ffff`.
+pub const PROTO_V4_0: u32 = 0x0f57_6ebb;
+/// `u32_be(SHA256("MCL1-STARK-v4-FOLD")[4..8]) & 0x3fff_ffff`.
+pub const PROTO_V4_1: u32 = 0x05c3_25a5;
+
+/// Recompute `(PROTO_V4_0, PROTO_V4_1)` from the v4 fold domain string.
+pub fn proto_v4_constants() -> (u32, u32) {
+    let h = sha256(PROTOCOL_DOMAIN_V4_FOLD);
+    let w0 = u32::from_be_bytes([h[0], h[1], h[2], h[3]]) & 0x3fff_ffff;
+    let w1 = u32::from_be_bytes([h[4], h[5], h[6], h[7]]) & 0x3fff_ffff;
+    (w0, w1)
+}
+
 /// Exact `degree_bits` for every v3 inner single-transfer proof (`N = 1`,
 /// base trace height 512 + `ZK_DEGREE_BITS_OFFSET = 1` = `10`).
 pub const EXPECTED_INNER_PROOF_DEGREE_BITS: usize = 10;
@@ -338,6 +356,19 @@ mod tests {
             (PROTO_V3_AGG_0, PROTO_V3_AGG_1),
             (PROTO_V3_INNER_0, PROTO_V3_INNER_1)
         );
+    }
+
+    #[test]
+    fn proto_v4_constants_pinned_by_recomputation() {
+        let (w0, w1) = proto_v4_constants();
+        assert_eq!(w0, PROTO_V4_0);
+        assert_eq!(w1, PROTO_V4_1);
+        assert!(PROTO_V4_0 < mastercoin_ledger_core::BABY_BEAR_P);
+        assert!(PROTO_V4_1 < mastercoin_ledger_core::BABY_BEAR_P);
+        assert_ne!((PROTO_V4_0, PROTO_V4_1), (PROTO_0, PROTO_1));
+        assert_ne!((PROTO_V4_0, PROTO_V4_1), (PROTO_V2_0, PROTO_V2_1));
+        assert_ne!((PROTO_V4_0, PROTO_V4_1), (PROTO_V3_INNER_0, PROTO_V3_INNER_1));
+        assert_ne!((PROTO_V4_0, PROTO_V4_1), (PROTO_V3_AGG_0, PROTO_V3_AGG_1));
     }
 
     #[test]

@@ -15,4 +15,4 @@ mastercoin-tx = { path = "../mastercoin-tx" }
 mastercoin-shielded = { path = "../mastercoin-shielded" }
 mastercoin-ledger-core = { path = "../mastercoin-ledger-core" }
 mastercoin-stark = { path = "../mastercoin-stark", default-features = false }
-mastercoin-private-view = { path = "../mastercoin-private-view" }
+mastercoin-private-view = { path = "../mastercoin-private-view", default-features = false }
