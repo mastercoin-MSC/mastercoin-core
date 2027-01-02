@@ -1,5 +1,7 @@
 # Mastercoin Core first-release readiness checklist
 
+> **Current scope (31 Dec 2026):** see [REMAINING-WORK.md](REMAINING-WORK.md) for the remaining work, priorities and cut scope; where this document duplicates or conflicts with it, REMAINING-WORK.md takes precedence.
+
 Scope: this document checks what the tree on the current branch defines for
 the first Mastercoin Core release. It creates no release and no tag.
 Status values are `done`, `open`, or `unknown` only; anything that cannot be
