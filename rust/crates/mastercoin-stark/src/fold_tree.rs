@@ -1,58 +1,65 @@
-//! Phase P3A4 Phase 3: Unified `InnerVerifierAir` (`K = 1` leaf prover/verifier),
-//! `P3A4` wire codec (zero `inner_proofs` serialized on the wire), and binary
-//! `Poseidon2BabyBear<24>` `statements_merkle_root` commitment for `#1151`.
+//! Phase P3A4 Phase 4: Multi-leaf `InnerVerifierAir` (`N in 1..=4`, capacity
+//! `K = N.next_power_of_two() in {1, 2, 4}`), in-circuit binary
+//! `Poseidon2BabyBear<24>` statement Merkle tree folding, and compact `P3A4`
+//! wire codec (zero `inner_proofs` serialized on the wire) for `#1151`.
 //!
-//! # Architecture & Honest Scope Status
+//! # Architecture
 //!
-//! This module implements a **100% sound, fail-closed, zero-trust `K = 1` leaf**
-//! `InnerVerifierAir` compiled into a single outer SHA-256-FRI Plonky3 STARK proof
-//! (`magic = b"P3A4"`, `PROTOCOL_DOMAIN_V4_FOLD = b"MCL1-STARK-v4-FOLD"`,
-//! constant 14-word public inputs, **zero** `inner_proofs` on the wire, **zero**
-//! calls to `p3_uni_stark::verify` on any inner proof at verify time):
+//! This module implements a **100% sound, fail-closed, zero-trust multi-leaf**
+//! (`N in 1..=4`) `InnerVerifierAir` compiled into a single outer SHA-256-FRI
+//! Plonky3 STARK proof (`magic = b"P3A4"`, `PROTOCOL_DOMAIN_V4_FOLD =
+//! b"MCL1-STARK-v4-FOLD"`, constant 14-word public inputs, **zero**
+//! `inner_proofs` on the wire, **zero** calls to `p3_uni_stark::verify` on any
+//! inner proof at verify time):
 //!
-//! 1. **`STMT_DIGEST` (rows `0..10`, 2 perms):** hashes `pi_inner[0..22]` via
-//!    domain-separated `PaddingFreeSponge<Poseidon2BabyBear<24>, 24, 16, 8>` and
-//!    binds the output directly to `public_inputs[4..12]` (`statements_merkle_root`).
-//! 2. **`SPONGE_1/2/3` (rows `10..75`, `75..700`, `1325..1375`, 148 perms):**
-//!    in-circuit replay of the entire `p3-uni-stark = "=0.8.0"` + `HidingFriPcs`
-//!    `DuplexChallenger` transcript, pinning fixed domain-separator constants and
-//!    `pi_inner[0..22]`, capturing all 7 MMCS roots, `alpha`, `zeta`, `pcs_alpha`,
-//!    4 FRI `beta`s, `final_poly`, both canonical 16-bit PoW checks (`< BABY_BEAR_P`),
-//!    and all 26 raw canonical query-index words.
-//! 3. **`OPEN_BIND` (rows `700..1325`, 125 perms):** replays `S_open_pre -> S_open_post`
-//!    over all 1,980 `claimed_openings` elements and computes exact `SUM_Z_CURR` /
-//!    `SUM_Z_NEXT` directly from `C_RATE[0..16]` via the `X`-shift `EF5` stream.
-//! 4. **`MMCS_AND_FRI` (rows `1375..15207`, 26 queries × 532 rows = 13,832 rows):**
-//!    - Canonical 31-bit `< BABY_BEAR_P` decomposition tied directly to `C_Q_IDX[q]`
-//!      + exact `bitrev15` coset point chain producing `(x_q, s_0, s_1, s_2, s_3)`.
-//!    - All `26 × 7 = 182` MMCS leaf hashes (overwrite-mode `PaddingFreeSponge`,
-//!      `728` perms) and positional Merkle paths (`TruncatedPermutation`, `2,002`
-//!      perms) with `CUR_IDX == 2 * next + is_right` bit pinning and tree-root checks.
-//!    - In-place `SUM_X_CURR` / `SUM_X_NEXT` directly from `C_RATE[0..16]` (skipping
-//!      the 4 salt lanes per matrix, using verified `pcs_alpha^153` for `trace_next`),
-//!      reduced opening `(sum_z - sum_x) / (pt - x_q)`, exact direct-copy
-//!      `FRI_BUF[40]`, all 4 binary-tree FRI folds (`[3, 3, 3, 1]`), and
-//!      `final_poly` equality.
-//! 5. **`OOD_REPLAY` (rows `15207..15832`, 125 perms) + `PERIODIC_AT_ZETA`
-//!    (rows `15832..16344`, 512 rows) + final checks (rows `16344..16358`):**
-//!    - Replays `S_open_pre -> S_open_post` to evaluate all `448` `BatchTransferAir`
-//!      constraints directly in `EF5` (matching `verifier_ood_eval.rs` bit-for-bit)
-//!      into factored `COEFF_*` buckets plus `Q(zeta)` recomposition from the 8
-//!      quotient chunks via verified `zps[0..8]`.
-//!    - Verifies every claimed periodic evaluation at `zeta` (`ph0..4`,
-//!      `nx_merk_level`, `w_active`, `ev_bind_out`, `ev_check_root`, `stmt8_bind`,
-//!      `stmt8_root`), `Z_H(zeta)`, `is_first_row(zeta)`, `is_transition(zeta)`,
-//!      `pcs_alpha^153`, `alpha` powers, and asserts `C(zeta) == Z_H(zeta) * Q(zeta)`.
+//! Each power-of-two capacity `K = N.next_power_of_two() in {1, 2, 4}` stacks
+//! `K` 16,384-row slots vertically (`trace_height = K * 16,384`, ZK
+//! `degree_bits = 14 + log2(K) + ZK_DEGREE_BITS_OFFSET`). The real-vs-padded
+//! slot schedule is **100% verifier-controlled** via `periodic_columns()`
+//! derived solely from `(network, statements)` and bound in-circuit to
+//! `public_inputs[3] == statements.len()`:
 //!
-//! **Follow-up gap (honestly documented):** The recursive 2-to-1 `FoldNodeAir`
-//! (`N >= 2` binary tree merging two `InnerVerifierAir` Poseidon2-FRI proofs into
-//! a single proof) exceeds the 4-vCPU VM's 4-minute / RAM budget when stacked on
-//! top of two `2^14`-row leaf proves (`2^16` rows × `~200+` cols × `2^5` LDE).
-//! Accordingly, [`prove_p3a4_folded_batch`] and [`verify_p3a4_folded_batch`]
-//! enforce `statements.len() == 1` fail-closed (NEVER stubbing or skipping proof
-//! verification), while [`compute_statements_merkle_root`] and
-//! [`verify_statements_merkle_root`] implement the full binary Poseidon2 statement
-//! tree for arbitrary `N >= 1`.
+//! - **Real slots (`s < N`):** each slot runs the full 16,359-row
+//!   `BatchTransferAir` verifier block:
+//!   1. **`STMT_DIGEST` (rows `0..10`, 2 perms):** hashes `pi_inner[s][0..22]`
+//!      via domain-separated `PaddingFreeSponge<Poseidon2BabyBear<24>, 24, 16, 8>`
+//!      and either binds directly to `public_inputs[4..12]` (`K == 1`) or
+//!      stashes `leaf_digest[s]` into persistent `C_FOLD_LEFT` / `C_FOLD_RIGHT`.
+//!   2. **`SPONGE_1/2/3` (rows `10..75`, `75..700`, `1325..1375`, 148 perms):**
+//!      in-circuit replay of the entire `p3-uni-stark = "=0.8.0"` +
+//!      `HidingFriPcs` `DuplexChallenger` transcript, capturing all 7 MMCS
+//!      roots, `alpha`, `zeta`, `pcs_alpha`, 4 FRI `beta`s, `final_poly`, both
+//!      canonical 16-bit PoW checks (`< BABY_BEAR_P`), and all 26 raw canonical
+//!      query-index words.
+//!   3. **`OPEN_BIND` (rows `700..1325`, 125 perms):** replays
+//!      `S_open_pre -> S_open_post` over all 1,980 `claimed_openings` elements
+//!      and computes exact `SUM_Z_CURR` / `SUM_Z_NEXT`.
+//!   4. **`MMCS_AND_FRI` (rows `1375..15207`, 26 queries × 532 rows):**
+//!      canonical 31-bit query decomposition, `bitrev15` coset points, all
+//!      `26 × 7 = 182` MMCS leaf hashes + positional Merkle paths, in-place
+//!      `SUM_X_CURR` / `SUM_X_NEXT`, reduced opening, and all 4 binary-tree FRI
+//!      folds ending at `final_poly`.
+//!   5. **`OOD_REPLAY` + `PERIODIC_AT_ZETA` + final checks (`15207..16359`):**
+//!      evaluates all 448 `BatchTransferAir` constraints in `EF5`, verifies
+//!      barycentric periodic evaluations at `zeta`, `Z_H(zeta)`, selectors,
+//!      quotient `zps[0..8]`, auxiliary powers, and asserts
+//!      `C(zeta) == Z_H(zeta) * Q(zeta)`.
+//! - **Padded slot (`s == 3` when `N == 3, K == 4`):** inner verifier periodic
+//!   selectors stay zero and the right input of `fold(d2, right)` is pinned
+//!   directly to `empty_statement_node()` via verifier-owned periodic constants.
+//! - **In-circuit binary Merkle tree folding (`R_FOLD_0..R_FOLD_1+10`, rows
+//!   `16359..16379` of slot 1 and slot 3):** runs exact 2-perm
+//!   `fold_statement_pair` (`PaddingFreeSponge`, `DOMAIN_FOLD_NODE`) for
+//!   `node_01 = fold(d0, d1)` (slot 1 tail, bound to `public_inputs[4..12]` if
+//!   `K == 2` or stashed in `C_FOLD_NODE01` if `K == 4`), then `node_23 =
+//!   fold(d2, d3_or_empty)` and `root = fold(node_01, node_23)` (slot 3 tail,
+//!   bound to `public_inputs[4..12]`), plus full in-circuit pinning of all 14
+//!   public inputs (`PROTO_V4_0/1`, `network`, `batch_count`, `root[8]`,
+//!   `domain_sep_lo/hi`).
+//!
+//! Batches with `N == 0` or `N > MAX_P3A4_DIRECT_LEAVES` (`4`) fail closed with
+//! `LedgerError::InvalidPrivateStatement`, while [`compute_statements_merkle_root`]
+//! and [`verify_statements_merkle_root`] support arbitrary `N <= 4,096`.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -127,17 +134,43 @@ pub const FOLD_PROOF_VERSION: u8 = 1;
 /// `[PROTO_V4_0, PROTO_V4_1, network_tag, batch_count, statements_merkle_root[8], domain_sep_lo, domain_sep_hi]`.
 pub const P3A4_PUBLIC_INPUTS_LEN: usize = 14;
 
-/// Maximum serialized byte length for a `P3A4` proof envelope.
+/// Maximum serialized byte length for a `P3A4` proof envelope (512 KiB;
+/// measured sizes: N=1 ~332 KiB, N=2 ~339 KiB, N=3 ~351 KiB, N=4 ~352 KiB).
 pub const MAX_P3A4_PROOF_BYTES: usize = 524_288;
+
+/// Maximum number of real statements verified and folded directly in a single
+/// `InnerVerifierAir` proof (`K = N.next_power_of_two() in {1, 2, 4}`).
+pub const MAX_P3A4_DIRECT_LEAVES: usize = 4;
 
 /// Maximum batch size accepted by the standalone binary `statements_merkle_root` helpers.
 pub const MAX_P3A4_STATEMENTS_TREE_LEAVES: usize = 4_096;
 
-/// Base trace height for `InnerVerifierAir` (`2^14 = 16,384` rows).
+/// Per-slot base trace height for `InnerVerifierAir` (`2^14 = 16,384` rows).
 pub const EXPECTED_INNER_VERIFIER_TRACE_HEIGHT: usize = 16_384;
 
-/// Extended ZK `degree_bits` for `InnerVerifierAir` (`14 + 1 = 15`).
+/// Extended ZK `degree_bits` for a single-slot (`K = 1`) `InnerVerifierAir` (`14 + 1 = 15`).
 pub const EXPECTED_INNER_VERIFIER_DEGREE_BITS: usize = 14 + ZK_DEGREE_BITS_OFFSET;
+
+/// Compute the required power-of-two slot capacity `K in {1, 2, 4}` for `batch_count in 1..=4`.
+pub fn expected_p3a4_slot_count(batch_count: usize) -> Result<usize, LedgerError> {
+    if batch_count == 0 || batch_count > MAX_P3A4_DIRECT_LEAVES {
+        return Err(LedgerError::InvalidPrivateStatement);
+    }
+    Ok(batch_count.next_power_of_two())
+}
+
+/// Compute the required `InnerVerifierAir` trace height (`K * 16,384`) for `batch_count in 1..=4`.
+pub fn expected_p3a4_trace_height(batch_count: usize) -> Result<usize, LedgerError> {
+    let k = expected_p3a4_slot_count(batch_count)?;
+    Ok(k * EXPECTED_INNER_VERIFIER_TRACE_HEIGHT)
+}
+
+/// Compute the required extended ZK `degree_bits` (`14 + log2(K) + ZK_DEGREE_BITS_OFFSET`)
+/// for `batch_count in 1..=4`.
+pub fn expected_p3a4_degree_bits(batch_count: usize) -> Result<usize, LedgerError> {
+    let k = expected_p3a4_slot_count(batch_count)?;
+    Ok(14 + k.trailing_zeros() as usize + ZK_DEGREE_BITS_OFFSET)
+}
 
 const STMT_LEAF_TAG: u32 = 0x1001;
 const STMT_NODE_TAG: u32 = 0x1002;
@@ -445,10 +478,11 @@ impl<'a> CodecReader<'a> {
 
 /// Encode a [`P3a4Proof`] into compact canonical `P3A4` wire bytes (46-byte header + outer proof).
 pub fn encode_p3a4_proof(proof: &P3a4Proof, expected_width: usize) -> Result<Vec<u8>, LedgerError> {
-    if proof.batch_count == 0 || proof.batch_count as usize > MAX_P3A4_STATEMENTS_TREE_LEAVES {
-        return Err(LedgerError::InvalidPrivateStatement);
-    }
+    let expected_deg = expected_p3a4_degree_bits(proof.batch_count as usize)?;
     let sp = &proof.outer_proof;
+    if sp.degree_bits != expected_deg {
+        return Err(LedgerError::InvalidStarkProof);
+    }
     let random_com = sp.commitments.random.as_ref().ok_or(LedgerError::InvalidStarkProof)?;
     let trace_next = sp.opened_values.trace_next.as_ref().ok_or(LedgerError::InvalidStarkProof)?;
     let random_evals = sp.opened_values.random.as_ref().ok_or(LedgerError::InvalidStarkProof)?;
@@ -555,14 +589,16 @@ pub fn decode_p3a4_proof(bytes: &[u8], expected_width: usize) -> Result<P3a4Proo
     if r.read_u8()? != FOLD_PROOF_VERSION as usize { return Err(LedgerError::InvalidStarkProof); }
     let network = LedgerNetwork::from_tag_byte(r.take(1)?[0]).ok_or(LedgerError::InvalidStarkProof)?;
     let batch_count = r.read_u32()?;
-    if batch_count == 0 || batch_count as usize > MAX_P3A4_STATEMENTS_TREE_LEAVES {
-        return Err(LedgerError::InvalidStarkProof);
-    }
+    let expected_deg = expected_p3a4_degree_bits(batch_count as usize)
+        .map_err(|_| LedgerError::InvalidStarkProof)?;
     let mut statements_merkle_root = [Val::ZERO; 8];
     for limb in &mut statements_merkle_root { *limb = r.read_val()?; }
     let domain_sep_lo = r.read_u16()? as u16;
     let domain_sep_hi = r.read_u16()? as u16;
     let degree_bits = r.read_u8()?;
+    if degree_bits != expected_deg {
+        return Err(LedgerError::InvalidStarkProof);
+    }
     let ood_pow_witness = r.read_val()?;
     let commitments = Commitments {
         trace: r.read_cap()?,
@@ -995,11 +1031,14 @@ const R_ZPS_START: usize = 16_348; // 8 rows: 16348..16356
 pub(crate) const R_FINAL_OOD: usize = 16_356;
 pub(crate) const R_AUX_POWS: usize = 16_357; // verifies pcs_alpha^153 and alpha^258, alpha^324, alpha^444, alpha^21
 pub(crate) const R_AUX_POWS2: usize = 16_358; // verifies alpha_inv^2/^15, alpha^396/^348/^282/^443/^395, s8_apow
+const R_FOLD_0: usize = 16_359; // 10 rows (2 perms): fold(d0, d1) in slot 1, fold(d2, d3_or_empty) in slot 3
+const R_FOLD_1: usize = 16_369; // 10 rows (2 perms): fold(node_01, node_23) in slot 3 when K == 4
 
 const _: () = assert!(R_MMCS + BATCH_FRI_NUM_QUERIES * MMCS_ROWS_PER_QUERY == R_OOD);
 const _: () = assert!(R_OOD + 625 == R_PER);
 const _: () = assert!(R_PER + 512 == R_BATCH_POW);
-const _: () = assert!(R_AUX_POWS2 + 1 < EXPECTED_INNER_VERIFIER_TRACE_HEIGHT);
+const _: () = assert!(R_AUX_POWS2 + 1 == R_FOLD_0);
+const _: () = assert!(R_FOLD_1 + 10 <= EXPECTED_INNER_VERIFIER_TRACE_HEIGHT);
 
 const QO_BITS: usize = 0;
 const QO_PTS: usize = 1;
@@ -1100,8 +1139,12 @@ pub(crate) const C_OOD_ALPHA_443: usize = 1160; // [5]
 pub(crate) const C_OOD_ALPHA_395: usize = 1165; // [5]
 pub(crate) const C_OOD_APOW_N: usize = 1170; // [5]
 pub(crate) const C_OOD_FO_TAIL: usize = 1175; // [80] preserves full_out[8..24] across LOAD_NS_H for P38_N2_SETUP
+// Dedicated persistent multi-leaf binary Merkle folding stash (24 cols: 1255..1279):
+const C_FOLD_LEFT: usize = 1255; // [8] stashed leaf_digest[0] (slots 0..1) and leaf_digest[2] (slots 2..3)
+const C_FOLD_RIGHT: usize = 1263; // [8] stashed leaf_digest[1] (slot 1) and leaf_digest[3] (slot 3 when N == 4)
+const C_FOLD_NODE01: usize = 1271; // [8] stashed node_01 = fold(d0, d1) across slots 1..3 when K == 4
 /// Total main trace width of `InnerVerifierAir`.
-pub const INNER_VERIFIER_WIDTH: usize = 1255;
+pub const INNER_VERIFIER_WIDTH: usize = 1279;
 
 // In `R_PER` (15832..16344), `240..640` (400 cols) are free for accumulators & work!
 pub(crate) const C_PER_COEFFS: usize = 240; // [18][5] = 90 cols (240..330)
@@ -1116,7 +1159,8 @@ const C_PER_END: usize = 450;
 
 const _: () = assert!(C_MMCS_END <= INNER_VERIFIER_WIDTH);
 const _: () = assert!(C_PER_END <= C_OOD_PH);
-const _: () = assert!(C_OOD_FO_TAIL + 80 == INNER_VERIFIER_WIDTH);
+const _: () = assert!(C_OOD_FO_TAIL + 80 == C_FOLD_LEFT);
+const _: () = assert!(C_FOLD_NODE01 + 8 == INNER_VERIFIER_WIDTH);
 
 // Periodic columns (compact fixed schedule independent of inner proof!):
 pub(crate) const PP_PH: usize = 0; // [5]
@@ -1196,9 +1240,20 @@ const PP_STREAM_S13_INIT: usize = 184;
 const PP_HOLD_RO_VAL: usize = 185;
 const PP_SUM_X_HOLD_ONLY: usize = 186;
 pub(crate) const PP_AUX_POWS2: usize = 187;
-const PP_FRI_IDX_LOAD: usize = fold_tree_ood::PP_OOD_END; // 292: on m_base of trees 3..6
-const PP_FRI_IDX_HOLD: usize = fold_tree_ood::PP_OOD_END + 1; // 293: holds C_CUR_IDX_SAVED m_base..f_row
-const INNER_VERIFIER_NUM_PERIODIC: usize = fold_tree_ood::PP_OOD_END + 2; // 294
+const PP_FRI_IDX_LOAD: usize = fold_tree_ood::PP_OOD_END; // 295: on m_base of trees 3..6
+const PP_FRI_IDX_HOLD: usize = fold_tree_ood::PP_OOD_END + 1; // 296: holds C_CUR_IDX_SAVED m_base..f_row
+// Multi-leaf binary Merkle folding periodic selectors (10 cols, 100% verifier-controlled):
+const PP_FOLD_SAVE_LEFT: usize = fold_tree_ood::PP_OOD_END + 2;
+const PP_FOLD_SAVE_RIGHT: usize = fold_tree_ood::PP_OOD_END + 3;
+const PP_FOLD_SAVE_N01: usize = fold_tree_ood::PP_OOD_END + 4;
+const PP_FOLD_HOLD_LEFT: usize = fold_tree_ood::PP_OOD_END + 5;
+const PP_FOLD_HOLD_RIGHT: usize = fold_tree_ood::PP_OOD_END + 6;
+const PP_FOLD_HOLD_N01: usize = fold_tree_ood::PP_OOD_END + 7;
+const PP_FOLD_LOAD_LEFT: usize = fold_tree_ood::PP_OOD_END + 8;
+const PP_FOLD_LOAD_RIGHT: usize = fold_tree_ood::PP_OOD_END + 9;
+const PP_FOLD_LOAD_N01: usize = fold_tree_ood::PP_OOD_END + 10;
+const PP_FOLD_CHAIN_RIGHT: usize = fold_tree_ood::PP_OOD_END + 11;
+const INNER_VERIFIER_NUM_PERIODIC: usize = fold_tree_ood::PP_OOD_END + 12;
 
 pub(crate) const PER_LINEAR_PCOLS: [usize; 18] = [
     P_KEEP_A, P_KEEP_B, P_KEEP_DUMMY, P_KEEP_ACC,
@@ -1207,29 +1262,50 @@ pub(crate) const PER_LINEAR_PCOLS: [usize; 18] = [
     P_EV_LOAD_A_OUT, P_NX_MERK, P_EV_SEED, P_EV_CONS,
 ];
 
-/// Unified `K = 1` leaf `InnerVerifierAir` for `P3A4`.
+/// Unified multi-leaf (`N in 1..=4`, `K = N.next_power_of_two() in {1, 2, 4}`)
+/// `InnerVerifierAir` for `P3A4`.
 ///
-/// Constructed ONLY from public `(network, statement)` — zero inner proof bytes
-/// or prover-supplied claims ever enter `periodic`.
+/// Constructed ONLY from public `(network, statements)` — zero inner proof bytes
+/// or prover-supplied claims ever enter `periodic`, and the real-vs-padded slot
+/// schedule is 100% verifier-controlled.
 pub struct InnerVerifierAir {
     pub network: LedgerNetwork,
-    pub statement: PrivateTransferStatement,
-    pub pi_inner: [u32; BATCH_PUBLIC_INPUTS_LEN],
+    pub statements: Vec<PrivateTransferStatement>,
+    pub num_real_leaves: usize,
+    pub num_slots: usize,
     pub periodic: Vec<Vec<Val>>,
 }
 
 impl InnerVerifierAir {
+    /// Construct a single-leaf (`N = 1, K = 1`) `InnerVerifierAir`.
     pub fn new(
         network: LedgerNetwork,
         statement: &PrivateTransferStatement,
     ) -> Result<Self, LedgerError> {
+        Self::new_batch(network, std::slice::from_ref(statement))
+    }
+
+    /// Construct a multi-leaf (`N in 1..=4`, `K = N.next_power_of_two()`) `InnerVerifierAir`.
+    pub fn new_batch(
+        network: LedgerNetwork,
+        statements: &[PrivateTransferStatement],
+    ) -> Result<Self, LedgerError> {
         if !private_transfers_activated(network) {
             return Err(LedgerError::InvalidStarkProof);
         }
-        validate_statement_shape(statement)?;
-        let pi_inner = build_inner_public_inputs(network, statement)?;
-        let periodic = build_inner_verifier_periodic_columns(network, statement, &pi_inner)?;
-        Ok(Self { network, statement: statement.clone(), pi_inner, periodic })
+        let num_real_leaves = statements.len();
+        let num_slots = expected_p3a4_slot_count(num_real_leaves)?;
+        for stmt in statements {
+            validate_statement_shape(stmt)?;
+        }
+        let periodic = build_inner_verifier_periodic_columns(network, statements)?;
+        Ok(Self {
+            network,
+            statements: statements.to_vec(),
+            num_real_leaves,
+            num_slots,
+            periodic,
+        })
     }
 }
 
@@ -1262,7 +1338,7 @@ fn delta_contrib_words_v4(stmt: &PrivateTransferStatement) -> [Val; 4] {
     })
 }
 
-fn build_inner_verifier_periodic_columns(
+fn build_single_slot_periodic_columns(
     network: LedgerNetwork,
     statement: &PrivateTransferStatement,
     pi_inner: &[u32; BATCH_PUBLIC_INPUTS_LEN],
@@ -1310,7 +1386,6 @@ fn build_inner_verifier_periodic_columns(
             cols[PP_PIN_VAL + j][r] = stmt_pre[start + j];
         }
     }
-    cols[PP_STMT_CHECK][R_STMT + 9] = Val::ONE;
 
     // 2. SPONGE_1 (rows 10..75, steps 0..13).
     cols[PP_IS_INIT][R_SPONGE_1] = Val::ONE;
@@ -1555,8 +1630,128 @@ fn build_inner_verifier_periodic_columns(
     cols[PP_AUX_POWS][R_AUX_POWS] = Val::ONE;
     cols[PP_AUX_POWS2][R_AUX_POWS2] = Val::ONE;
 
-    // 11. OOD_REPLAY & P38 periodic schedule.
-    fold_tree_ood::fill_ood_periodic(&mut cols);
+    // 11. OOD_REPLAY & P38 periodic schedule (including statement asset & delta constants).
+    fold_tree_ood::fill_ood_periodic(&mut cols, 0, statement);
+
+    Ok(cols)
+}
+
+enum FoldRightSrc {
+    Reg(usize),
+    PinEmpty,
+    Chained,
+}
+
+fn build_inner_verifier_periodic_columns(
+    network: LedgerNetwork,
+    statements: &[PrivateTransferStatement],
+) -> Result<Vec<Vec<Val>>, LedgerError> {
+    let num_real_leaves = statements.len();
+    let num_slots = expected_p3a4_slot_count(num_real_leaves)?;
+    let slot_h = EXPECTED_INNER_VERIFIER_TRACE_HEIGHT;
+    let total_h = num_slots * slot_h;
+    let mut cols = vec![vec![Val::ZERO; total_h]; INNER_VERIFIER_NUM_PERIODIC];
+
+    // Real slots (`0..num_real_leaves`): full inner STARK verifier schedule.
+    // Padded slot (`3` when `N = 3, K = 4`): ZERO inner verifier periodic flags.
+    for (slot, statement) in statements.iter().enumerate() {
+        let pi_inner = build_inner_public_inputs(network, statement)?;
+        let slot_cols = build_single_slot_periodic_columns(network, statement, &pi_inner)?;
+        let base = slot * slot_h;
+        for (c, col) in slot_cols.iter().enumerate() {
+            cols[c][base..base + slot_h].copy_from_slice(col);
+        }
+        if num_slots == 1 {
+            cols[PP_STMT_CHECK][base + R_STMT + 9] = Val::ONE;
+        } else if slot % 2 == 0 {
+            cols[PP_FOLD_SAVE_LEFT][base + R_STMT + 9] = Val::ONE;
+        } else {
+            cols[PP_FOLD_SAVE_RIGHT][base + R_STMT + 9] = Val::ONE;
+        }
+    }
+
+    // In-circuit binary Poseidon2 statement Merkle tree folding (`K in {2, 4}`).
+    if num_slots >= 2 {
+        let empty = empty_statement_node();
+        let node_tag_pre = [
+            Val::new(PROTO_V4_0),
+            Val::new(PROTO_V4_1),
+            Val::new(STMT_NODE_TAG),
+            Val::ZERO,
+            Val::ZERO,
+            Val::ZERO,
+            Val::ZERO,
+            Val::ZERO,
+        ];
+        let mark_fold_pair = |cols: &mut Vec<Vec<Val>>, r0: usize, load_left_col: usize, right_src: FoldRightSrc| {
+            // Perm 0 (`r0..r0+5`): absorb `left[0..8] || right[0..8]` from zero state.
+            for ph in 0..5 { cols[PP_PH + ph][r0 + ph] = Val::ONE; }
+            cols[PP_CHAIN_PREV][r0 + 4] = Val::ONE;
+            cols[PP_IS_INIT][r0] = Val::ONE;
+            cols[PP_SPONGE_STEP0][r0] = Val::ONE;
+            for j in 0..16 { cols[PP_ABS_MASK + j][r0] = Val::ONE; }
+            cols[load_left_col][r0] = Val::ONE;
+            match right_src {
+                FoldRightSrc::Reg(col) => cols[col][r0] = Val::ONE,
+                FoldRightSrc::PinEmpty => {
+                    for j in 0..8 {
+                        cols[PP_PIN_MASK + 8 + j][r0] = Val::ONE;
+                        cols[PP_PIN_VAL + 8 + j][r0] = empty[j];
+                    }
+                }
+                FoldRightSrc::Chained => {}
+            }
+            // Perm 1 (`r0+5..r0+10`): absorb `[PROTO_V4_0, PROTO_V4_1, STMT_NODE_TAG, 0..0]` (8 words).
+            let r1 = r0 + 5;
+            for ph in 0..5 { cols[PP_PH + ph][r1 + ph] = Val::ONE; }
+            cols[PP_SPONGE_STEP0][r1] = Val::ONE;
+            for j in 0..8 {
+                cols[PP_ABS_MASK + j][r1] = Val::ONE;
+                cols[PP_PIN_MASK + j][r1] = Val::ONE;
+                cols[PP_PIN_VAL + j][r1] = node_tag_pre[j];
+            }
+        };
+
+        // Slot 1 tail (`r_s1`): fold `node_01 = fold(d0, d1)`.
+        let r_s1 = slot_h + R_FOLD_0;
+        for r in R_STMT + 9..r_s1 { cols[PP_FOLD_HOLD_LEFT][r] = Val::ONE; }
+        for r in slot_h + R_STMT + 9..r_s1 { cols[PP_FOLD_HOLD_RIGHT][r] = Val::ONE; }
+        mark_fold_pair(&mut cols, r_s1, PP_FOLD_LOAD_LEFT, FoldRightSrc::Reg(PP_FOLD_LOAD_RIGHT));
+
+        if num_slots == 2 {
+            cols[PP_STMT_CHECK][r_s1 + 9] = Val::ONE;
+        } else {
+            debug_assert_eq!(num_slots, 4);
+            cols[PP_FOLD_SAVE_N01][r_s1 + 9] = Val::ONE;
+            let r_s3_0 = 3 * slot_h + R_FOLD_0;
+            let r_s3_1 = 3 * slot_h + R_FOLD_1;
+            for r in r_s1 + 9..r_s3_1 { cols[PP_FOLD_HOLD_N01][r] = Val::ONE; }
+            for r in 2 * slot_h + R_STMT + 9..r_s3_0 { cols[PP_FOLD_HOLD_LEFT][r] = Val::ONE; }
+            if num_real_leaves == 4 {
+                for r in 3 * slot_h + R_STMT + 9..r_s3_0 { cols[PP_FOLD_HOLD_RIGHT][r] = Val::ONE; }
+                mark_fold_pair(&mut cols, r_s3_0, PP_FOLD_LOAD_LEFT, FoldRightSrc::Reg(PP_FOLD_LOAD_RIGHT));
+            } else {
+                debug_assert_eq!(num_real_leaves, 3);
+                mark_fold_pair(&mut cols, r_s3_0, PP_FOLD_LOAD_LEFT, FoldRightSrc::PinEmpty);
+            }
+            // Chain `node_23` from `r_s3_0 + 9` into `C_RATE[8..16]` of `r_s3_1`.
+            cols[PP_FOLD_CHAIN_RIGHT][r_s3_0 + 9] = Val::ONE;
+            mark_fold_pair(&mut cols, r_s3_1, PP_FOLD_LOAD_N01, FoldRightSrc::Chained);
+            cols[PP_STMT_CHECK][r_s3_1 + 9] = Val::ONE;
+        }
+    }
+
+    // Compress each periodic column to its exact minimal power-of-two period dividing `total_h`.
+    for col in &mut cols {
+        while col.len() > 1 {
+            let half = col.len() / 2;
+            if col[..half] == col[half..] {
+                col.truncate(half);
+            } else {
+                break;
+            }
+        }
+    }
 
     Ok(cols)
 }
@@ -1698,8 +1893,39 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for InnerVerifierAir {
             builder.when_transition().assert_zero(hold_rate.clone() * (vn(C_RATE + j) - v(C_RATE + j)));
         }
         let stmt_chk = per(PP_STMT_CHECK);
+        let (dom_lo, dom_hi) = p3a4_domain_sep(self.network);
+        builder.assert_zero(stmt_chk.clone() * (pis[0].clone() - E::<AB>::from_u32(PROTO_V4_0)));
+        builder.assert_zero(stmt_chk.clone() * (pis[1].clone() - E::<AB>::from_u32(PROTO_V4_1)));
+        builder.assert_zero(stmt_chk.clone() * (pis[2].clone() - E::<AB>::from_u32(u32::from(self.network.tag_byte()))));
+        builder.assert_zero(stmt_chk.clone() * (pis[3].clone() - E::<AB>::from_u32(self.num_real_leaves as u32)));
         for j in 0..8 {
             builder.assert_zero(stmt_chk.clone() * (full_out[j].clone() - pis[4 + j].clone()));
+        }
+        builder.assert_zero(stmt_chk.clone() * (pis[12].clone() - E::<AB>::from_u32(u32::from(dom_lo))));
+        builder.assert_zero(stmt_chk * (pis[13].clone() - E::<AB>::from_u32(u32::from(dom_hi))));
+
+        // Multi-leaf binary statement Merkle folding captures, holds, and input loads (all degree <= 3!).
+        let fold_save_l = per(PP_FOLD_SAVE_LEFT);
+        let fold_save_r = per(PP_FOLD_SAVE_RIGHT);
+        let fold_save_n01 = per(PP_FOLD_SAVE_N01);
+        let fold_hold_l = per(PP_FOLD_HOLD_LEFT);
+        let fold_hold_r = per(PP_FOLD_HOLD_RIGHT);
+        let fold_hold_n01 = per(PP_FOLD_HOLD_N01);
+        let fold_load_l = per(PP_FOLD_LOAD_LEFT);
+        let fold_load_r = per(PP_FOLD_LOAD_RIGHT);
+        let fold_load_n01 = per(PP_FOLD_LOAD_N01);
+        let fold_chain_r = per(PP_FOLD_CHAIN_RIGHT);
+        for j in 0..8 {
+            builder.assert_zero(fold_save_l.clone() * (v(C_FOLD_LEFT + j) - full_out[j].clone()));
+            builder.assert_zero(fold_save_r.clone() * (v(C_FOLD_RIGHT + j) - full_out[j].clone()));
+            builder.assert_zero(fold_save_n01.clone() * (v(C_FOLD_NODE01 + j) - full_out[j].clone()));
+            builder.when_transition().assert_zero(fold_hold_l.clone() * (vn(C_FOLD_LEFT + j) - v(C_FOLD_LEFT + j)));
+            builder.when_transition().assert_zero(fold_hold_r.clone() * (vn(C_FOLD_RIGHT + j) - v(C_FOLD_RIGHT + j)));
+            builder.when_transition().assert_zero(fold_hold_n01.clone() * (vn(C_FOLD_NODE01 + j) - v(C_FOLD_NODE01 + j)));
+            builder.assert_zero(fold_load_l.clone() * (v(C_RATE + j) - v(C_FOLD_LEFT + j)));
+            builder.assert_zero(fold_load_r.clone() * (v(C_RATE + 8 + j) - v(C_FOLD_RIGHT + j)));
+            builder.assert_zero(fold_load_n01.clone() * (v(C_RATE + j) - v(C_FOLD_NODE01 + j)));
+            builder.when_transition().assert_zero(fold_chain_r.clone() * (vn(C_RATE + 8 + j) - full_out[j].clone()));
         }
 
         // Merkle `TruncatedPermutation` + positional `CUR_IDX == 2*next + is_right`.
@@ -2320,7 +2546,7 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for InnerVerifierAir {
         for j in 0..40 { builder.when_transition().assert_zero(hold_ood.clone() * (vn(C_OOD_S8_APOW + j) - v(C_OOD_S8_APOW + j))); }
 
         // Full 448-constraint OOD_REPLAY + P38 + R_PER COEFF/stmt8 + R_AUX_POWS2 + R_FINAL_OOD!
-        fold_tree_ood::eval_ood_and_p38(builder, &local, &next, &pv, self.network, &self.statement);
+        fold_tree_ood::eval_ood_and_p38(builder, &local, &next, &pv, self.network);
 
         let _ = (PP_OOD_BIND_ROW, PP_ZPS_ROW);
     }
@@ -2330,11 +2556,11 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for InnerVerifierAir {
 // 5. Honest Witness Builder & P3A4 Prover / Verifier Entry Points
 // =============================================================================
 
-fn build_inner_verifier_trace(
+fn fill_single_leaf_slot_trace(
     network: LedgerNetwork,
     statement: &PrivateTransferStatement,
     inner_proof_bytes: &[u8],
-) -> Result<(RowMajorMatrix<Val>, [Val; 8]), LedgerError> {
+) -> Result<(Vec<Val>, [Val; 8]), LedgerError> {
     if !private_transfers_activated(network) { return Err(LedgerError::InvalidStarkProof); }
     if inner_proof_bytes.len() > MAX_INNER_STARK_PROOF_BYTES { return Err(LedgerError::ProofTooLarge); }
     let stmt_root = statement_digest(network, statement)?;
@@ -2906,33 +3132,163 @@ fn build_inner_verifier_trace(
     )?;
 
     let _ = delta_contrib_words_v4;
-    Ok((RowMajorMatrix::new(values, w), stmt_root))
+    Ok((values, stmt_root))
 }
 
-/// Prove a single-transfer (`K = 1` leaf) `P3A4` proof wrapping one real `P3I3`
-/// inner proof into a single outer SHA-256-FRI STARK with **no** `inner_proofs`
-/// serialized on the wire.
+fn fill_fold_pair_rows(
+    values: &mut [Val],
+    r0: usize,
+    left: &[Val; 8],
+    right: &[Val; 8],
+) -> Result<[Val; 8], LedgerError> {
+    let w = INNER_VERIFIER_WIDTH;
+    let set_perm = |values: &mut [Val], r: usize, prev: &[Val; W], rate: &[Val; 16], perm_rows: &[[Val; P_COLS]; 5]| {
+        for ph in 0..5 {
+            let off = (r + ph) * w;
+            values[off..off + P_COLS].copy_from_slice(&perm_rows[ph]);
+            values[off + C_RATE..off + C_RATE + 16].copy_from_slice(rate);
+        }
+        values[r * w + C_S_PREV..r * w + C_S_PREV + W].copy_from_slice(prev);
+    };
+
+    let mut rate0 = [Val::ZERO; 16];
+    rate0[0..8].copy_from_slice(left);
+    rate0[8..16].copy_from_slice(right);
+    let mut inp0 = [Val::ZERO; W];
+    inp0[..16].copy_from_slice(&rate0);
+    let (rows0, out0) = generate_perm_rows(&inp0);
+    set_perm(values, r0, &[Val::ZERO; W], &rate0, &rows0);
+
+    let mut rate1 = [Val::ZERO; 16];
+    rate1[0] = Val::new(PROTO_V4_0);
+    rate1[1] = Val::new(PROTO_V4_1);
+    rate1[2] = Val::new(STMT_NODE_TAG);
+    let mut inp1 = out0;
+    inp1[..8].copy_from_slice(&rate1[..8]);
+    let (rows1, out1) = generate_perm_rows(&inp1);
+    set_perm(values, r0 + 5, &out0, &rate1, &rows1);
+
+    let out_digest: [Val; 8] = core::array::from_fn(|j| out1[j]);
+    if out_digest != fold_statement_pair(left, right) {
+        return Err(LedgerError::InvalidStarkProof);
+    }
+    Ok(out_digest)
+}
+
+fn build_inner_verifier_trace_batch(
+    network: LedgerNetwork,
+    entries: &[(PrivateTransferStatement, Vec<u8>)],
+) -> Result<(RowMajorMatrix<Val>, [Val; 8]), LedgerError> {
+    if !private_transfers_activated(network) { return Err(LedgerError::InvalidStarkProof); }
+    let num_real_leaves = entries.len();
+    let num_slots = expected_p3a4_slot_count(num_real_leaves)?;
+    let w = INNER_VERIFIER_WIDTH;
+    let slot_h = EXPECTED_INNER_VERIFIER_TRACE_HEIGHT;
+    let total_h = num_slots * slot_h;
+    let mut values = vec![Val::ZERO; total_h * w];
+    let mut leaf_digests = Vec::with_capacity(num_real_leaves);
+
+    for (slot, (statement, inner_proof_bytes)) in entries.iter().enumerate() {
+        let (slot_vals, digest) = fill_single_leaf_slot_trace(network, statement, inner_proof_bytes)?;
+        let dst = slot * slot_h * w;
+        values[dst..dst + slot_h * w].copy_from_slice(&slot_vals);
+        leaf_digests.push(digest);
+    }
+
+    let root = match num_slots {
+        1 => leaf_digests[0],
+        2 => {
+            let r_s1 = slot_h + R_FOLD_0;
+            for r in R_STMT + 9..=r_s1 {
+                values[r * w + C_FOLD_LEFT..r * w + C_FOLD_LEFT + 8].copy_from_slice(&leaf_digests[0]);
+            }
+            for r in slot_h + R_STMT + 9..=r_s1 {
+                values[r * w + C_FOLD_RIGHT..r * w + C_FOLD_RIGHT + 8].copy_from_slice(&leaf_digests[1]);
+            }
+            fill_fold_pair_rows(&mut values, r_s1, &leaf_digests[0], &leaf_digests[1])?
+        }
+        4 => {
+            let r_s1 = slot_h + R_FOLD_0;
+            let r_s3_0 = 3 * slot_h + R_FOLD_0;
+            let r_s3_1 = 3 * slot_h + R_FOLD_1;
+            for r in R_STMT + 9..=r_s1 {
+                values[r * w + C_FOLD_LEFT..r * w + C_FOLD_LEFT + 8].copy_from_slice(&leaf_digests[0]);
+            }
+            for r in slot_h + R_STMT + 9..=r_s1 {
+                values[r * w + C_FOLD_RIGHT..r * w + C_FOLD_RIGHT + 8].copy_from_slice(&leaf_digests[1]);
+            }
+            let node_01 = fill_fold_pair_rows(&mut values, r_s1, &leaf_digests[0], &leaf_digests[1])?;
+            for r in r_s1 + 9..=r_s3_1 {
+                values[r * w + C_FOLD_NODE01..r * w + C_FOLD_NODE01 + 8].copy_from_slice(&node_01);
+            }
+            for r in 2 * slot_h + R_STMT + 9..=r_s3_0 {
+                values[r * w + C_FOLD_LEFT..r * w + C_FOLD_LEFT + 8].copy_from_slice(&leaf_digests[2]);
+            }
+            let right_23 = if num_real_leaves == 4 {
+                for r in 3 * slot_h + R_STMT + 9..=r_s3_0 {
+                    values[r * w + C_FOLD_RIGHT..r * w + C_FOLD_RIGHT + 8].copy_from_slice(&leaf_digests[3]);
+                }
+                leaf_digests[3]
+            } else {
+                empty_statement_node()
+            };
+            let node_23 = fill_fold_pair_rows(&mut values, r_s3_0, &leaf_digests[2], &right_23)?;
+            fill_fold_pair_rows(&mut values, r_s3_1, &node_01, &node_23)?
+        }
+        _ => return Err(LedgerError::InvalidPrivateStatement),
+    };
+
+    let statements: Vec<PrivateTransferStatement> = entries.iter().map(|(s, _)| s.clone()).collect();
+    if root != compute_statements_merkle_root(network, &statements)? {
+        return Err(LedgerError::InvalidStarkProof);
+    }
+
+    Ok((RowMajorMatrix::new(values, w), root))
+}
+
+#[cfg(test)]
+fn build_inner_verifier_trace(
+    network: LedgerNetwork,
+    statement: &PrivateTransferStatement,
+    inner_proof_bytes: &[u8],
+) -> Result<(RowMajorMatrix<Val>, [Val; 8]), LedgerError> {
+    build_inner_verifier_trace_batch(network, &[(statement.clone(), inner_proof_bytes.to_vec())])
+}
+
+/// Prove a multi-leaf (`N in 1..=4`, `K = N.next_power_of_two() in {1, 2, 4}`)
+/// `P3A4` proof wrapping `N` real `P3I3` inner proofs into a single outer
+/// SHA-256-FRI STARK with **no** `inner_proofs` serialized on the wire.
 pub fn prove_p3a4_folded_batch(
     network: LedgerNetwork,
     entries: &[(PrivateTransferStatement, Vec<u8>)],
 ) -> Result<Vec<u8>, LedgerError> {
     if !private_transfers_activated(network) { return Err(LedgerError::InvalidStarkProof); }
-    if entries.len() != 1 { return Err(LedgerError::InvalidPrivateStatement); }
-    let (statement, inner_proof_bytes) = &entries[0];
-    let (trace, stmt_root) = build_inner_verifier_trace(network, statement, inner_proof_bytes)?;
-    let pi_u32 = build_p3a4_public_inputs(network, 1, &stmt_root)?;
+    let batch_count = entries.len();
+    let _ = expected_p3a4_slot_count(batch_count)?;
+    let (trace, stmt_root) = build_inner_verifier_trace_batch(network, entries)?;
+    let pi_u32 = build_p3a4_public_inputs(network, batch_count as u32, &stmt_root)?;
     let pi: Vec<Val> = pi_u32.iter().map(|&x| Val::new(x)).collect();
-    let air = InnerVerifierAir::new(network, statement)?;
+    let statements: Vec<PrivateTransferStatement> = entries.iter().map(|(s, _)| s.clone()).collect();
+    let air = InnerVerifierAir::new_batch(network, &statements)?;
     let config: Config = p3a4_prover_config();
     let outer_proof = p3_uni_stark::prove(&config, &air, trace, &pi).map_err(|_| LedgerError::InvalidStarkProof)?;
     let (domain_sep_lo, domain_sep_hi) = p3a4_domain_sep(network);
     encode_p3a4_proof(
-        &P3a4Proof { network, batch_count: 1, statements_merkle_root: stmt_root, domain_sep_lo, domain_sep_hi, outer_proof },
+        &P3a4Proof {
+            network,
+            batch_count: batch_count as u32,
+            statements_merkle_root: stmt_root,
+            domain_sep_lo,
+            domain_sep_hi,
+            outer_proof,
+        },
         INNER_VERIFIER_WIDTH,
     )
 }
 
-/// Fail-closed verifier for a `P3A4` proof against ONLY `(network, statements, p3a4_bytes)`.
+/// Fail-closed verifier for a `P3A4` proof (`N in 1..=4`) against ONLY
+/// `(network, statements, p3a4_bytes)` — zero `inner_proofs` on the wire and
+/// zero calls to `p3_uni_stark::verify` on any inner proof.
 pub fn verify_p3a4_folded_batch(
     network: LedgerNetwork,
     statements: &[PrivateTransferStatement],
@@ -2940,25 +3296,28 @@ pub fn verify_p3a4_folded_batch(
 ) -> Result<(), LedgerError> {
     if !private_transfers_activated(network) { return Err(LedgerError::InvalidStarkProof); }
     if p3a4_bytes.len() > MAX_P3A4_PROOF_BYTES { return Err(LedgerError::ProofTooLarge); }
-    if statements.len() != 1 { return Err(LedgerError::InvalidPrivateStatement); }
-    validate_statement_shape(&statements[0])?;
+    let batch_count = statements.len();
+    let expected_deg = expected_p3a4_degree_bits(batch_count)?;
+    for stmt in statements {
+        validate_statement_shape(stmt)?;
+    }
     let expected_root = compute_statements_merkle_root(network, statements)?;
     let (expected_lo, expected_hi) = p3a4_domain_sep(network);
 
     let decoded = decode_p3a4_proof(p3a4_bytes, INNER_VERIFIER_WIDTH)?;
     if decoded.network != network
-        || decoded.batch_count != 1
+        || decoded.batch_count as usize != batch_count
         || decoded.statements_merkle_root != expected_root
         || decoded.domain_sep_lo != expected_lo
         || decoded.domain_sep_hi != expected_hi
-        || decoded.outer_proof.degree_bits != EXPECTED_INNER_VERIFIER_DEGREE_BITS
+        || decoded.outer_proof.degree_bits != expected_deg
     {
         return Err(LedgerError::InvalidStarkProof);
     }
 
-    let pi_u32 = build_p3a4_public_inputs(network, 1, &expected_root)?;
+    let pi_u32 = build_p3a4_public_inputs(network, batch_count as u32, &expected_root)?;
     let pi: Vec<Val> = pi_u32.iter().map(|&x| Val::new(x)).collect();
-    let air = InnerVerifierAir::new(network, &statements[0])?;
+    let air = InnerVerifierAir::new_batch(network, statements)?;
     let config: Config = p3a4_verifier_config();
 
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2991,7 +3350,12 @@ mod tests {
         ])
     }
 
-    fn sample_inner(net: LedgerNetwork, seed: u8, amount: u64) -> (PrivateTransferStatement, Vec<u8>) {
+    fn sample_inner_asset(
+        net: LedgerNetwork,
+        seed: u8,
+        asset: u32,
+        amount: u64,
+    ) -> (PrivateTransferStatement, Vec<u8>) {
         let root = empty_root(net).to_bytes();
         let (_sk, pk) = keypair_from_seed(net, &[seed; 32]);
         let mut acct: AccountId = [0x02u8; 33];
@@ -3008,7 +3372,7 @@ mod tests {
         };
         crate::inner_stark::prove_inner_private_transfer(
             net,
-            1,
+            asset,
             PrivateDeltaMode::Shield,
             amount,
             Some(acct),
@@ -3016,6 +3380,10 @@ mod tests {
             &wit,
         )
         .expect("sample inner P3I3 proof")
+    }
+
+    fn sample_inner(net: LedgerNetwork, seed: u8, amount: u64) -> (PrivateTransferStatement, Vec<u8>) {
+        sample_inner_asset(net, seed, 1, amount)
     }
 
     struct DebugFolder<'a> {
@@ -3134,7 +3502,7 @@ mod tests {
         assert_eq!(ref_c, zh * c_ref.quotient_zps.iter().zip(&c_ref.quotient_chunks).map(|(&a, &b)| a * b).sum::<Challenge>());
         assert_eq!(ref_cnt, 448);
 
-        let h = EXPECTED_INNER_VERIFIER_TRACE_HEIGHT;
+        let h = trace.values.len() / w;
         let mut per_row = vec![Val::ZERO; INNER_VERIFIER_NUM_PERIODIC];
         let mut total_fails = Vec::new();
         for r in 0..h {
@@ -3142,7 +3510,8 @@ mod tests {
             let nxt_r = (r + 1) % h;
             let nxt = &trace.values[nxt_r * w..(nxt_r + 1) * w];
             for c in 0..INNER_VERIFIER_NUM_PERIODIC {
-                per_row[c] = air.periodic[c][r];
+                let col = &air.periodic[c];
+                per_row[c] = col[r % col.len()];
             }
             let mut df = DebugFolder {
                 row: r,
@@ -3168,8 +3537,8 @@ mod tests {
     }
 
     fn eval_failures(air: &InnerVerifierAir, trace: &RowMajorMatrix<Val>, pi: &[Val]) -> usize {
-        let h = EXPECTED_INNER_VERIFIER_TRACE_HEIGHT;
         let w = INNER_VERIFIER_WIDTH;
+        let h = trace.values.len() / w;
         let mut per_row = vec![Val::ZERO; INNER_VERIFIER_NUM_PERIODIC];
         let mut count = 0usize;
         for r in 0..h {
@@ -3177,7 +3546,8 @@ mod tests {
             let nxt_r = (r + 1) % h;
             let nxt = &trace.values[nxt_r * w..(nxt_r + 1) * w];
             for c in 0..INNER_VERIFIER_NUM_PERIODIC {
-                per_row[c] = air.periodic[c][r];
+                let col = &air.periodic[c];
+                per_row[c] = col[r % col.len()];
             }
             let mut df = DebugFolder {
                 row: r,
@@ -3274,8 +3644,11 @@ mod tests {
         assert!(decode_p3a4_proof(&vec![0u8; MAX_P3A4_PROOF_BYTES + 1], INNER_VERIFIER_WIDTH).is_err());
     }
 
+    static P3A4_TEST_MUTEX: Mutex<()> = Mutex::new(());
+
     #[test]
     fn fold_tree_p3a4_end_to_end_prove_verify_and_tampers() {
+        let _guard = P3A4_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let net = LedgerNetwork::Signet;
         let (stmt, inner) = sample_inner(net, 0x81, 123_456);
         let t0 = std::time::Instant::now();
@@ -3295,7 +3668,8 @@ mod tests {
         let witness_bytes = proof_bytes.len();
         let approx_vb = (witness_bytes + 3) / 4 + 120; // witness discounted 4:1 + ~120 vB base tx
         println!(
-            "P3A4 K=1 E2E: bytes={witness_bytes} ({:.1} KiB), prove_ms={prove_ms}, verify_ms={verify_ms}, approx_taproot_vb={approx_vb}",
+            "P3A4 N=1 (K=1, deg={}) E2E: bytes={witness_bytes} ({:.1} KiB), prove_ms={prove_ms}, verify_ms={verify_ms}, approx_taproot_vb={approx_vb}",
+            expected_p3a4_degree_bits(1).unwrap(),
             witness_bytes as f64 / 1024.0
         );
 
@@ -3323,5 +3697,254 @@ mod tests {
                 "flipped byte at {pos} MUST fail verify_p3a4_folded_batch"
             );
         }
+    }
+
+    #[test]
+    fn fold_tree_debug_multi_leaf_n1_n2_n3_n4_and_fold_tampers() {
+        let net = LedgerNetwork::Signet;
+        let all_entries = [
+            sample_inner_asset(net, 0x91, 1, 11_000),
+            sample_inner_asset(net, 0x92, 2, 22_000),
+            sample_inner_asset(net, 0x93, 3, 33_000),
+            sample_inner_asset(net, 0x94, 4, 44_000),
+        ];
+        let cfg = p3a4_verifier_config();
+        let w = INNER_VERIFIER_WIDTH;
+        let slot_h = EXPECTED_INNER_VERIFIER_TRACE_HEIGHT;
+
+        for n in 1..=MAX_P3A4_DIRECT_LEAVES {
+            let entries = &all_entries[..n];
+            let stmts: Vec<PrivateTransferStatement> = entries.iter().map(|(s, _)| s.clone()).collect();
+            let (trace, root) = build_inner_verifier_trace_batch(net, entries).expect("batch trace");
+            let expected_h = expected_p3a4_trace_height(n).expect("height");
+            assert_eq!(trace.values.len(), expected_h * w);
+            assert_eq!(root, compute_statements_merkle_root(net, &stmts).expect("root"));
+
+            let pi_u32 = build_p3a4_public_inputs(net, n as u32, &root).expect("pi");
+            let pi: Vec<Val> = pi_u32.iter().map(|&x| Val::new(x)).collect();
+            let air = InnerVerifierAir::new_batch(net, &stmts).expect("air");
+            assert_eq!(air.num_real_leaves, n);
+            assert_eq!(air.num_slots, expected_p3a4_slot_count(n).unwrap());
+
+            let dom = <crate::config::Pcs as Pcs<Challenge, crate::config::Challenger>>::natural_domain_for_degree(
+                cfg.pcs(),
+                expected_h,
+            );
+            let layout = AirLayout {
+                main_width: air.width(),
+                num_public_values: air.num_public_values(),
+                num_periodic_columns: air.num_periodic_columns(),
+                ..Default::default()
+            };
+            let log_q = get_log_num_quotient_chunks_for_domain::<Val, _>(&air, layout, dom, cfg.is_zk());
+            assert_eq!(log_q, 2, "N={n} InnerVerifierAir must stay strictly log_q == 2");
+            assert_eq!(eval_failures(&air, &trace, &pi), 0, "N={n} DebugFolder MUST have zero constraint failures");
+
+            // Mutating `pis[3]` (`batch_count`) or `pis[4]` (`statements_merkle_root[0]`) MUST fail!
+            let mut bad_pi_cnt = pi.clone();
+            bad_pi_cnt[3] += Val::ONE;
+            assert!(eval_failures(&air, &trace, &bad_pi_cnt) > 0, "N={n}: batch_count PI tamper must fail");
+            let mut bad_pi_root = pi.clone();
+            bad_pi_root[4] += Val::ONE;
+            assert!(eval_failures(&air, &trace, &bad_pi_root) > 0, "N={n}: root PI tamper must fail");
+
+            // Fold-specific witness tampers for N >= 2:
+            if n >= 2 {
+                let mut m = trace.clone();
+                m.values[(slot_h + R_FOLD_0) * w + C_FOLD_LEFT] += Val::ONE;
+                assert!(eval_failures(&air, &m, &pi) > 0, "N={n}: C_FOLD_LEFT tamper must fail");
+                let mut m = trace.clone();
+                m.values[(slot_h + R_FOLD_0) * w + C_FOLD_RIGHT] += Val::ONE;
+                assert!(eval_failures(&air, &m, &pi) > 0, "N={n}: C_FOLD_RIGHT tamper must fail");
+            }
+            if n == 3 {
+                // Padded slot 3 right input MUST be pinned to `empty_statement_node()`.
+                let mut m = trace.clone();
+                m.values[(3 * slot_h + R_FOLD_0) * w + C_RATE + 8] += Val::ONE;
+                assert!(eval_failures(&air, &m, &pi) > 0, "N=3: padded empty_statement_node tamper must fail");
+                let mut m = trace.clone();
+                m.values[(3 * slot_h + R_FOLD_1) * w + C_FOLD_NODE01] += Val::ONE;
+                assert!(eval_failures(&air, &m, &pi) > 0, "N=3: C_FOLD_NODE01 tamper must fail");
+            }
+            if n == 4 {
+                // Slot 3 real inner proof check MUST be enforced.
+                let mut m = trace.clone();
+                m.values[(3 * slot_h + R_FINAL_OOD) * w + C_PER_COEFF_BO] += Val::ONE;
+                assert!(eval_failures(&air, &m, &pi) > 0, "N=4: slot 3 OOD tamper must fail");
+            }
+        }
+    }
+
+    #[test]
+    fn fold_tree_p3a4_e2e_n2_and_adversarial() {
+        let _guard = P3A4_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let net = LedgerNetwork::Signet;
+        let e0 = sample_inner_asset(net, 0xA1, 1, 15_000);
+        let e1 = sample_inner_asset(net, 0xA2, 2, 25_000);
+        let e2 = sample_inner_asset(net, 0xA3, 3, 35_000);
+        let stmts2 = vec![e0.0.clone(), e1.0.clone()];
+
+        // Fail-closed bounds: N = 0 and N = 5 rejected for P3A4 direct prove/verify,
+        // while standalone statements Merkle root still supports N = 5.
+        let five_entries = [e0.clone(), e1.clone(), e2.clone(), e0.clone(), e1.clone()];
+        let five_stmts: Vec<PrivateTransferStatement> = five_entries.iter().map(|(s, _)| s.clone()).collect();
+        assert!(compute_statements_merkle_root(net, &five_stmts).is_ok());
+        assert_eq!(prove_p3a4_folded_batch(net, &[]), Err(LedgerError::InvalidPrivateStatement));
+        assert_eq!(prove_p3a4_folded_batch(net, &five_entries), Err(LedgerError::InvalidPrivateStatement));
+        assert_eq!(verify_p3a4_folded_batch(net, &[], b"P3A4"), Err(LedgerError::InvalidPrivateStatement));
+        assert_eq!(verify_p3a4_folded_batch(net, &five_stmts, b"P3A4"), Err(LedgerError::InvalidPrivateStatement));
+
+        let t0 = std::time::Instant::now();
+        let proof_bytes = prove_p3a4_folded_batch(net, &[e0.clone(), e1.clone()])
+            .expect("real P3A4 N=2 prove");
+        let prove_ms = t0.elapsed().as_millis();
+        assert_eq!(&proof_bytes[..4], b"P3A4");
+        assert!(proof_bytes.len() <= MAX_P3A4_PROOF_BYTES);
+        let decoded = decode_p3a4_proof(&proof_bytes, INNER_VERIFIER_WIDTH).expect("decode N=2");
+        assert_eq!(decoded.batch_count, 2);
+        assert_eq!(decoded.outer_proof.degree_bits, expected_p3a4_degree_bits(2).unwrap());
+
+        let t1 = std::time::Instant::now();
+        verify_p3a4_folded_batch(net, &stmts2, &proof_bytes).expect("real P3A4 N=2 verify");
+        let verify_ms = t1.elapsed().as_millis();
+        let approx_vb = (proof_bytes.len() + 3) / 4 + 120;
+        println!(
+            "P3A4 N=2 (K=2, deg={}) E2E: bytes={} ({:.1} KiB), prove_ms={prove_ms}, verify_ms={verify_ms}, approx_taproot_vb={approx_vb}",
+            decoded.outer_proof.degree_bits,
+            proof_bytes.len(),
+            proof_bytes.len() as f64 / 1024.0,
+        );
+
+        // Adversarial negative test 1: Mutate statement [1] in an N = 2 batch -> verify MUST fail.
+        let mut mutated_n2 = stmts2.clone();
+        mutated_n2[1].delta_amount += 1;
+        assert!(verify_p3a4_folded_batch(net, &mutated_n2, &proof_bytes).is_err());
+
+        // Adversarial negative test 2: Swap statement [0] and [1] in an N = 2 batch -> verify MUST fail.
+        let swapped_n2 = vec![stmts2[1].clone(), stmts2[0].clone()];
+        assert!(verify_p3a4_folded_batch(net, &swapped_n2, &proof_bytes).is_err());
+
+        // Adversarial negative test 3: Mutate statements_merkle_root, batch_count, and degree_bits in header -> MUST fail.
+        // Header: magic[0..4], version[4], net[5], batch_count[6..10], root[10..42], dom_lo[42..44], dom_hi[44..46], degree_bits[46].
+        let mut bad_root = proof_bytes.clone();
+        bad_root[10] ^= 0x01;
+        assert!(verify_p3a4_folded_batch(net, &stmts2, &bad_root).is_err());
+
+        let mut bad_batch_count = proof_bytes.clone();
+        bad_batch_count[6] = 3; // claims N=3 with degree_bits=16 (expected 17)
+        assert!(decode_p3a4_proof(&bad_batch_count, INNER_VERIFIER_WIDTH).is_err());
+        assert!(verify_p3a4_folded_batch(net, &[e0.0.clone(), e1.0.clone(), e2.0.clone()], &bad_batch_count).is_err());
+
+        let mut bad_deg_bits = proof_bytes.clone();
+        bad_deg_bits[46] = (expected_p3a4_degree_bits(2).unwrap() + 1) as u8;
+        assert!(decode_p3a4_proof(&bad_deg_bits, INNER_VERIFIER_WIDTH).is_err());
+        assert!(verify_p3a4_folded_batch(net, &stmts2, &bad_deg_bits).is_err());
+
+        // Adversarial negative test 4: Tampered inner proof for leaf 1 in an N = 2 batch -> prove MUST reject.
+        let mut tampered_inner_1 = e1.1.clone();
+        let mid = tampered_inner_1.len() / 2;
+        tampered_inner_1[mid] ^= 0x01;
+        assert!(prove_p3a4_folded_batch(net, &[e0.clone(), (e1.0.clone(), tampered_inner_1)]).is_err());
+        // Mismatched statement/proof for leaf 1 (valid proof for e2 paired with e1's statement):
+        assert!(prove_p3a4_folded_batch(net, &[e0, (e1.0, e2.1)]).is_err());
+    }
+
+    #[test]
+    fn fold_tree_p3a4_e2e_n3_odd_padded_and_smuggle_reject() {
+        let _guard = P3A4_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let net = LedgerNetwork::Signet;
+        let e0 = sample_inner_asset(net, 0xB1, 1, 15_000);
+        let e1 = sample_inner_asset(net, 0xB2, 2, 25_000);
+        let e2 = sample_inner_asset(net, 0xB3, 3, 35_000);
+        let e3 = sample_inner_asset(net, 0xB4, 4, 45_000);
+        let stmts3 = vec![e0.0.clone(), e1.0.clone(), e2.0.clone()];
+        let stmts4 = vec![e0.0.clone(), e1.0.clone(), e2.0.clone(), e3.0.clone()];
+
+        let t0 = std::time::Instant::now();
+        let proof_bytes = prove_p3a4_folded_batch(net, &[e0, e1, e2])
+            .expect("real P3A4 N=3 (odd padded K=4) prove");
+        let prove_ms = t0.elapsed().as_millis();
+        assert_eq!(&proof_bytes[..4], b"P3A4");
+        assert!(proof_bytes.len() <= MAX_P3A4_PROOF_BYTES);
+        let decoded = decode_p3a4_proof(&proof_bytes, INNER_VERIFIER_WIDTH).expect("decode N=3");
+        assert_eq!(decoded.batch_count, 3);
+        assert_eq!(decoded.outer_proof.degree_bits, expected_p3a4_degree_bits(3).unwrap());
+
+        let t1 = std::time::Instant::now();
+        verify_p3a4_folded_batch(net, &stmts3, &proof_bytes).expect("real P3A4 N=3 verify");
+        let verify_ms = t1.elapsed().as_millis();
+        let approx_vb = (proof_bytes.len() + 3) / 4 + 120;
+        println!(
+            "P3A4 N=3 (K=4, deg={}) E2E: bytes={} ({:.1} KiB), prove_ms={prove_ms}, verify_ms={verify_ms}, approx_taproot_vb={approx_vb}",
+            decoded.outer_proof.degree_bits,
+            proof_bytes.len(),
+            proof_bytes.len() as f64 / 1024.0,
+        );
+
+        // Adversarial negative test 5: N = 3 proof MUST NOT verify against N = 4 statements
+        // (padded slot 3 cannot smuggle an unverified 4th statement!).
+        assert!(verify_p3a4_folded_batch(net, &stmts4, &proof_bytes).is_err());
+        // Even if an attacker edits header `batch_count` 3 -> 4 (same degree_bits=17!) AND replaces header root with root4:
+        let mut smuggled = proof_bytes.clone();
+        smuggled[6] = 4;
+        let root4 = compute_statements_merkle_root(net, &stmts4).unwrap();
+        for (i, limb) in root4.iter().enumerate() {
+            smuggled[10 + i * 4..14 + i * 4].copy_from_slice(&limb.as_canonical_u32().to_le_bytes());
+        }
+        assert!(verify_p3a4_folded_batch(net, &stmts4, &smuggled).is_err());
+        // Mutating statement [2] or swapping [1]/[2] MUST fail.
+        let mut mutated_n3 = stmts3.clone();
+        mutated_n3[2].delta_amount += 1;
+        assert!(verify_p3a4_folded_batch(net, &mutated_n3, &proof_bytes).is_err());
+        let swapped_n3 = vec![stmts3[0].clone(), stmts3[2].clone(), stmts3[1].clone()];
+        assert!(verify_p3a4_folded_batch(net, &swapped_n3, &proof_bytes).is_err());
+    }
+
+    #[test]
+    fn fold_tree_p3a4_e2e_n4_and_adversarial() {
+        let _guard = P3A4_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let net = LedgerNetwork::Signet;
+        let e0 = sample_inner_asset(net, 0xC1, 1, 15_000);
+        let e1 = sample_inner_asset(net, 0xC2, 2, 25_000);
+        let e2 = sample_inner_asset(net, 0xC3, 3, 35_000);
+        let e3 = sample_inner_asset(net, 0xC4, 4, 45_000);
+        let stmts4 = vec![e0.0.clone(), e1.0.clone(), e2.0.clone(), e3.0.clone()];
+
+        let t0 = std::time::Instant::now();
+        let proof_bytes = prove_p3a4_folded_batch(net, &[e0, e1, e2, e3])
+            .expect("real P3A4 N=4 (K=4) prove");
+        let prove_ms = t0.elapsed().as_millis();
+        assert_eq!(&proof_bytes[..4], b"P3A4");
+        assert!(proof_bytes.len() <= MAX_P3A4_PROOF_BYTES);
+        let decoded = decode_p3a4_proof(&proof_bytes, INNER_VERIFIER_WIDTH).expect("decode N=4");
+        assert_eq!(decoded.batch_count, 4);
+        assert_eq!(decoded.outer_proof.degree_bits, expected_p3a4_degree_bits(4).unwrap());
+
+        let t1 = std::time::Instant::now();
+        verify_p3a4_folded_batch(net, &stmts4, &proof_bytes).expect("real P3A4 N=4 verify");
+        let verify_ms = t1.elapsed().as_millis();
+        let approx_vb = (proof_bytes.len() + 3) / 4 + 120;
+        println!(
+            "P3A4 N=4 (K=4, deg={}) E2E: bytes={} ({:.1} KiB), prove_ms={prove_ms}, verify_ms={verify_ms}, approx_taproot_vb={approx_vb}",
+            decoded.outer_proof.degree_bits,
+            proof_bytes.len(),
+            proof_bytes.len() as f64 / 1024.0,
+        );
+
+        // N = 4 proof MUST NOT verify against N = 3 statements (even if header edited to 3 + root3).
+        assert!(verify_p3a4_folded_batch(net, &stmts4[..3], &proof_bytes).is_err());
+        let mut dropped = proof_bytes.clone();
+        dropped[6] = 3;
+        let root3 = compute_statements_merkle_root(net, &stmts4[..3]).unwrap();
+        for (i, limb) in root3.iter().enumerate() {
+            dropped[10 + i * 4..14 + i * 4].copy_from_slice(&limb.as_canonical_u32().to_le_bytes());
+        }
+        assert!(verify_p3a4_folded_batch(net, &stmts4[..3], &dropped).is_err());
+        // Mutating leaf [3] or swapping [2]/[3] MUST fail.
+        let mut mutated_n4 = stmts4.clone();
+        mutated_n4[3].delta_amount += 1;
+        assert!(verify_p3a4_folded_batch(net, &mutated_n4, &proof_bytes).is_err());
+        let swapped_n4 = vec![stmts4[0].clone(), stmts4[1].clone(), stmts4[3].clone(), stmts4[2].clone()];
+        assert!(verify_p3a4_folded_batch(net, &swapped_n4, &proof_bytes).is_err());
     }
 }

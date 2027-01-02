@@ -94,10 +94,11 @@ pub use digest::{join_u32_be, join_u64_be, split_u32_be, split_u64_be, StarkDige
 #[cfg(feature = "prover")]
 pub use fold_tree::{
     build_p3a4_public_inputs, compute_statements_merkle_root, decode_p3a4_proof,
-    empty_statement_node, encode_p3a4_proof, fold_statement_pair, prove_p3a4_folded_batch,
-    statement_digest, verify_p3a4_folded_batch, verify_statements_merkle_root, InnerVerifierAir,
-    P3a4Proof, EXPECTED_INNER_VERIFIER_DEGREE_BITS, EXPECTED_INNER_VERIFIER_TRACE_HEIGHT,
-    FOLD_PROOF_MAGIC, FOLD_PROOF_VERSION, INNER_VERIFIER_WIDTH, MAX_P3A4_PROOF_BYTES,
+    empty_statement_node, encode_p3a4_proof, expected_p3a4_degree_bits, expected_p3a4_slot_count,
+    expected_p3a4_trace_height, fold_statement_pair, prove_p3a4_folded_batch, statement_digest,
+    verify_p3a4_folded_batch, verify_statements_merkle_root, InnerVerifierAir, P3a4Proof,
+    EXPECTED_INNER_VERIFIER_DEGREE_BITS, EXPECTED_INNER_VERIFIER_TRACE_HEIGHT, FOLD_PROOF_MAGIC,
+    FOLD_PROOF_VERSION, INNER_VERIFIER_WIDTH, MAX_P3A4_DIRECT_LEAVES, MAX_P3A4_PROOF_BYTES,
     P3A4_PUBLIC_INPUTS_LEN,
 };
 #[cfg(feature = "prover")]

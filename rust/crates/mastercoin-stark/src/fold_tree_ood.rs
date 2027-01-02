@@ -213,16 +213,23 @@ fn delta_words(stmt: &PrivateTransferStatement) -> [Val; 4] {
     })
 }
 
-pub(crate) fn fill_ood_periodic(cols: &mut [Vec<Val>]) {
+pub(crate) fn fill_ood_periodic(
+    cols: &mut [Vec<Val>],
+    slot_offset: usize,
+    statement: &PrivateTransferStatement,
+) {
     let constants = round_constants();
     let begin = constants.beginning_full_round_constants();
     let end = constants.ending_full_round_constants();
     let prc = constants.partial_round_constants();
     let cmap = ood_comp_map();
+    let r_ood = slot_offset + R_OOD;
+    let r_per = slot_offset + R_PER;
+    let r_final_ood = slot_offset + R_FINAL_OOD;
 
-    cols[PP_OOD_INIT_ALL][R_OOD] = Val::ONE;
+    cols[PP_OOD_INIT_ALL][r_ood] = Val::ONE;
     for rr in 0..625usize {
-        let r = R_OOD + rr;
+        let r = r_ood + rr;
         let s = 13 + rr / 5;
         let ph = rr % 5;
         if rr + 1 < 625 {
@@ -400,7 +407,7 @@ pub(crate) fn fill_ood_periodic(cols: &mut [Vec<Val>]) {
     }
     // Second pass: clear hold_apow / hold_apow_p right before any `PP_P38_APOW_START` or `P38_START`.
     for rr in 0..624usize {
-        let r = R_OOD + rr;
+        let r = r_ood + rr;
         let nxt_is_start = cols[PP_P38_APOW_START][r + 1] == Val::ONE
             || cols[PP_P38_APOW_START + 1][r + 1] == Val::ONE
             || cols[PP_P38_APOW_START + 2][r + 1] == Val::ONE
@@ -421,62 +428,80 @@ pub(crate) fn fill_ood_periodic(cols: &mut [Vec<Val>]) {
         }
     }
 
-    // P38 flags (rows R_OOD+490..+615):
-    cols[PP_P38_BOOLEANS][R_OOD + P38_START] = Val::ONE;
+    // P38 flags (rows r_ood+490..+615):
+    cols[PP_P38_BOOLEANS][r_ood + P38_START] = Val::ONE;
     for j in 0..8 {
-        cols[PP_P38_KEEP_AB][R_OOD + P38_KEEP_AB + j] = Val::ONE;
-        cols[PP_P38_PAIR_IDX + j][R_OOD + P38_KEEP_AB + j] = Val::ONE;
+        cols[PP_P38_KEEP_AB][r_ood + P38_KEEP_AB + j] = Val::ONE;
+        cols[PP_P38_PAIR_IDX + j][r_ood + P38_KEEP_AB + j] = Val::ONE;
     }
-    cols[PP_P38_KEEP_DA][R_OOD + P38_KEEP_DA] = Val::ONE;
-    cols[PP_P38_KEEP_A12][R_OOD + P38_KEEP_A12] = Val::ONE;
-    cols[PP_P38_KEEP_A3][R_OOD + P38_KEEP_A3] = Val::ONE;
-    cols[PP_P38_RNG_BOOL][R_OOD + P38_RNG_BOOL] = Val::ONE;
-    cols[PP_P38_RG01][R_OOD + P38_RG01] = Val::ONE;
-    cols[PP_P38_RG23][R_OOD + P38_RG23] = Val::ONE;
+    cols[PP_P38_KEEP_DA][r_ood + P38_KEEP_DA] = Val::ONE;
+    cols[PP_P38_KEEP_A12][r_ood + P38_KEEP_A12] = Val::ONE;
+    cols[PP_P38_KEEP_A3][r_ood + P38_KEEP_A3] = Val::ONE;
+    cols[PP_P38_RNG_BOOL][r_ood + P38_RNG_BOOL] = Val::ONE;
+    cols[PP_P38_RG01][r_ood + P38_RG01] = Val::ONE;
+    cols[PP_P38_RG23][r_ood + P38_RG23] = Val::ONE;
     let setups = [P38_PK_SETUP, P38_N1I_SETUP, P38_N1O_SETUP, P38_N2_SETUP, P38_NF_SETUP, P38_MERK_SETUP];
     let rots = [P38_PK_ROT, P38_N1I_ROT, P38_N1O_ROT, P38_N2_ROT, P38_NF_ROT, P38_MERK_ROT];
     for idx in 0..6 {
-        cols[PP_P38_SETUP_ST + idx][R_OOD + setups[idx]] = Val::ONE;
+        cols[PP_P38_SETUP_ST + idx][r_ood + setups[idx]] = Val::ONE;
         for k in 0..12 {
-            cols[PP_P38_ROT2_ST + idx][R_OOD + rots[idx] + k] = Val::ONE;
+            cols[PP_P38_ROT2_ST + idx][r_ood + rots[idx] + k] = Val::ONE;
             if k < 11 {
-                cols[PP_P38_EXT_ROT][R_OOD + rots[idx] + k] = Val::ONE;
+                cols[PP_P38_EXT_ROT][r_ood + rots[idx] + k] = Val::ONE;
             }
         }
     }
-    cols[PP_OOD_FO_SAVE][R_OOD + 445] = Val::ONE;
+    // Statement-dependent P38 constants (`asset_hi/lo` on N1I/N1O setup, `delta_words` on SEED rows).
+    // `PP_PIN_MASK[0..16]` is zero for all `s in 14..=136` (`rr in 490..615`), so `PP_PIN_VAL[0..2]`
+    // is completely disjoint from sponge pinning here.
+    let ahi = Val::new((statement.asset >> 16) & 0xFFFF);
+    let alo = Val::new(statement.asset & 0xFFFF);
+    for rr_setup in [P38_N1I_SETUP, P38_N1O_SETUP] {
+        debug_assert_eq!(cols[PP_PIN_MASK][r_ood + rr_setup], Val::ZERO);
+        debug_assert_eq!(cols[PP_PIN_MASK + 1][r_ood + rr_setup], Val::ZERO);
+        cols[PP_PIN_VAL][r_ood + rr_setup] = ahi;
+        cols[PP_PIN_VAL + 1][r_ood + rr_setup] = alo;
+    }
+    let dcs = delta_words(statement);
+    for k in 0..2 {
+        debug_assert_eq!(cols[PP_PIN_MASK][r_ood + P38_SEED + k], Val::ZERO);
+        debug_assert_eq!(cols[PP_PIN_MASK + 1][r_ood + P38_SEED + k], Val::ZERO);
+        cols[PP_PIN_VAL][r_ood + P38_SEED + k] = dcs[2 * k];
+        cols[PP_PIN_VAL + 1][r_ood + P38_SEED + k] = dcs[2 * k + 1];
+    }
+    cols[PP_OOD_FO_SAVE][r_ood + 445] = Val::ONE;
     for rr in 446..P38_N2_SETUP {
-        cols[PP_OOD_FO_HOLD][R_OOD + rr] = Val::ONE;
+        cols[PP_OOD_FO_HOLD][r_ood + rr] = Val::ONE;
     }
     for k in 0..4 {
-        cols[PP_P38_N1I_AUX][R_OOD + P38_N1I_AUX + k] = Val::ONE;
-        cols[PP_P38_PAIR_IDX + k][R_OOD + P38_N1I_AUX + k] = Val::ONE;
-        cols[PP_P38_NF_B][R_OOD + P38_NF_B + k] = Val::ONE;
-        cols[PP_P38_PAIR_IDX + k][R_OOD + P38_NF_B + k] = Val::ONE;
-        cols[PP_P38_MERK_F][R_OOD + P38_MERK_F + k] = Val::ONE;
-        cols[PP_P38_PAIR_IDX + k][R_OOD + P38_MERK_F + k] = Val::ONE;
-        cols[PP_P38_LOAD_A][R_OOD + P38_LOAD_A + k] = Val::ONE;
-        cols[PP_P38_PAIR_IDX + k][R_OOD + P38_LOAD_A + k] = Val::ONE;
-        cols[PP_P38_BIND_ROOT][R_OOD + P38_BIND_ROOT + k] = Val::ONE;
-        cols[PP_P38_PAIR_IDX + k][R_OOD + P38_BIND_ROOT + k] = Val::ONE;
+        cols[PP_P38_N1I_AUX][r_ood + P38_N1I_AUX + k] = Val::ONE;
+        cols[PP_P38_PAIR_IDX + k][r_ood + P38_N1I_AUX + k] = Val::ONE;
+        cols[PP_P38_NF_B][r_ood + P38_NF_B + k] = Val::ONE;
+        cols[PP_P38_PAIR_IDX + k][r_ood + P38_NF_B + k] = Val::ONE;
+        cols[PP_P38_MERK_F][r_ood + P38_MERK_F + k] = Val::ONE;
+        cols[PP_P38_PAIR_IDX + k][r_ood + P38_MERK_F + k] = Val::ONE;
+        cols[PP_P38_LOAD_A][r_ood + P38_LOAD_A + k] = Val::ONE;
+        cols[PP_P38_PAIR_IDX + k][r_ood + P38_LOAD_A + k] = Val::ONE;
+        cols[PP_P38_BIND_ROOT][r_ood + P38_BIND_ROOT + k] = Val::ONE;
+        cols[PP_P38_PAIR_IDX + k][r_ood + P38_BIND_ROOT + k] = Val::ONE;
     }
     for k in 0..2 {
-        cols[PP_P38_N1O_AUX][R_OOD + P38_N1O_AUX + k] = Val::ONE;
-        cols[PP_P38_PAIR_IDX + k][R_OOD + P38_N1O_AUX + k] = Val::ONE;
-        cols[PP_P38_SEED][R_OOD + P38_SEED + k] = Val::ONE;
-        cols[PP_P38_PAIR_IDX + k][R_OOD + P38_SEED + k] = Val::ONE;
-        cols[PP_P38_CONS_LIMB][R_OOD + P38_CONS_LIMB + k] = Val::ONE;
-        cols[PP_P38_PAIR_IDX + k][R_OOD + P38_CONS_LIMB + k] = Val::ONE;
+        cols[PP_P38_N1O_AUX][r_ood + P38_N1O_AUX + k] = Val::ONE;
+        cols[PP_P38_PAIR_IDX + k][r_ood + P38_N1O_AUX + k] = Val::ONE;
+        cols[PP_P38_SEED][r_ood + P38_SEED + k] = Val::ONE;
+        cols[PP_P38_PAIR_IDX + k][r_ood + P38_SEED + k] = Val::ONE;
+        cols[PP_P38_CONS_LIMB][r_ood + P38_CONS_LIMB + k] = Val::ONE;
+        cols[PP_P38_PAIR_IDX + k][r_ood + P38_CONS_LIMB + k] = Val::ONE;
     }
     for k in 0..6 {
-        cols[PP_P38_CONS_BIT][R_OOD + P38_CONS_BIT + k] = Val::ONE;
-        cols[PP_P38_PAIR_IDX + k][R_OOD + P38_CONS_BIT + k] = Val::ONE;
+        cols[PP_P38_CONS_BIT][r_ood + P38_CONS_BIT + k] = Val::ONE;
+        cols[PP_P38_PAIR_IDX + k][r_ood + P38_CONS_BIT + k] = Val::ONE;
     }
-    cols[PP_OOD_DUMMY_COPY][R_OOD + P38_END] = Val::ONE;
-    for r in R_OOD + P38_END..R_FINAL_OOD {
+    cols[PP_OOD_DUMMY_COPY][r_ood + P38_END] = Val::ONE;
+    for r in r_ood + P38_END..r_final_ood {
         cols[PP_OOD_HOLD_STASH][r] = Val::ONE;
     }
-    for r in R_PER..=R_FINAL_OOD {
+    for r in r_per..=r_final_ood {
         cols[PP_OOD_COPY_COEFFS][r] = Val::ONE;
     }
 }
@@ -530,7 +555,6 @@ pub(crate) fn eval_ood_and_p38<AB: AirBuilder<F = Val>>(
     next: &[AB::Var],
     pv: &[E<AB>],
     network: LedgerNetwork,
-    stmt: &PrivateTransferStatement,
 ) {
     let v = |col: usize| -> E<AB> { local[col].dup().into() };
     let per = |col: usize| -> E<AB> { pv[col].clone() };
@@ -932,8 +956,8 @@ pub(crate) fn eval_ood_and_p38<AB: AirBuilder<F = Val>>(
     let net = Val::new(u32::from(network.tag_byte()));
     let chi = Val::new((chain >> 16) & 0xFFFF);
     let clo = Val::new(chain & 0xFFFF);
-    let ahi = ext5_scale_base(&w_active, &E::<AB>::from(Val::new((stmt.asset >> 16) & 0xFFFF)));
-    let alo = ext5_scale_base(&w_active, &E::<AB>::from(Val::new(stmt.asset & 0xFFFF)));
+    let ahi = ext5_scale_base(&w_active, &per(PP_PIN_VAL));
+    let alo = ext5_scale_base(&w_active, &per(PP_PIN_VAL + 1));
     let make_hdr = |op_tag: u32, meta: [E<AB>; 5]| -> [[E<AB>; 5]; 8] {
         [
             ef_const::<AB>(Val::new(PROTO_0)),
@@ -1137,19 +1161,21 @@ pub(crate) fn eval_ood_and_p38<AB: AirBuilder<F = Val>>(
     assert_ef_eq_trans(builder, br_sel.clone(), &stash_n(B_CR), &ext5_add(&stash(B_CR), &t_cr));
     assert_ef_eq_trans(builder, br_sel, &ef_slice::<AB>(next, C_OOD_ALPHA_POW), &ext5_mul(&a3, &a_inv));
 
-    // SEED (m=428..432).
-    let dcs = delta_words(stmt);
-    let mut sd0 = zero_ef.clone();
-    let mut sd1 = zero_ef.clone();
+    // SEED (m=428..432): `PP_PIN_VAL[0..2]` carries `(dcs[2*k], dcs[2*k+1])` per row `k in 0..2`,
+    // keeping `sd0`/`sd1` strictly degree 2 (`pk * loc_acc - w_active * dc_per`) so `step2` stays degree 4!
+    let mut acc0 = zero_ef.clone();
+    let mut acc1 = zero_ef.clone();
     for k in 0..2 {
         let pk = per(PP_P38_PAIR_IDX + k);
-        let r0 = ext5_sub(&loc_acc(2 * k), &ext5_scale_base(&w_active, &E::<AB>::from(dcs[2 * k])));
-        let r1 = ext5_sub(&loc_acc(2 * k + 1), &ext5_scale_base(&w_active, &E::<AB>::from(dcs[2 * k + 1])));
+        let a0 = loc_acc(2 * k);
+        let a1 = loc_acc(2 * k + 1);
         for c in 0..5 {
-            sd0[c] = sd0[c].clone() + pk.clone() * r0[c].clone();
-            sd1[c] = sd1[c].clone() + pk.clone() * r1[c].clone();
+            acc0[c] = acc0[c].clone() + pk.clone() * a0[c].clone();
+            acc1[c] = acc1[c].clone() + pk.clone() * a1[c].clone();
         }
     }
+    let sd0 = ext5_sub(&acc0, &ext5_scale_base(&w_active, &per(PP_PIN_VAL)));
+    let sd1 = ext5_sub(&acc1, &ext5_scale_base(&w_active, &per(PP_PIN_VAL + 1)));
     step2(builder, per(PP_P38_SEED), sd0, sd1, B_EV_SEED, B_EV_SEED, false);
 
     // CONS carry bits (stage selected x0, x1 in C_OOD_EXT[0..10] to stay strictly degree <= 4!).
