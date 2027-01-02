@@ -152,6 +152,11 @@ fn handle_evm_rpc(body: &str, state: &Arc<Mutex<MockEvmState>>) -> String {
         let next_nonce_sel = hex::encode(&abi_selector("nextNonce()"));
         let swaps_sel = hex::encode(&abi_selector("swaps(bytes32)"));
         let revealed_sel = hex::encode(&abi_selector("revealedSecret(bytes32)"));
+        let paused_sel = hex::encode(&abi_selector("paused()"));
+        let bl_usdt_sel = hex::encode(&abi_selector("isBlackListed(address)"));
+        let bl_usdc_sel = hex::encode(&abi_selector("isBlacklisted(address)"));
+        let bal_sel = hex::encode(&abi_selector("balanceOf(address)"));
+        let dec_sel = hex::encode(&abi_selector("decimals()"));
         if body.contains(&next_nonce_sel) {
             return format!(
                 r#"{{"jsonrpc":"2.0","id":1,"result":"0x{:064x}"}}"#,
@@ -169,6 +174,18 @@ fn handle_evm_rpc(body: &str, state: &Arc<Mutex<MockEvmState>>) -> String {
                 r#"{{"jsonrpc":"2.0","id":1,"result":"0x{}"}}"#,
                 hex::encode(&st.revealed_secret)
             );
+        }
+        if body.contains(&paused_sel) || body.contains(&bl_usdt_sel) || body.contains(&bl_usdc_sel) {
+            return format!(r#"{{"jsonrpc":"2.0","id":1,"result":"0x{:064x}"}}"#, 0u64);
+        }
+        if body.contains(&bal_sel) {
+            return format!(
+                r#"{{"jsonrpc":"2.0","id":1,"result":"0x{:064x}"}}"#,
+                10_000_000_000u64
+            );
+        }
+        if body.contains(&dec_sel) {
+            return format!(r#"{{"jsonrpc":"2.0","id":1,"result":"0x{:064x}"}}"#, 6u64);
         }
     }
     r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"unknown"}}"#.to_string()

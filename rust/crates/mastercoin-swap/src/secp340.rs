@@ -944,6 +944,14 @@ impl std::fmt::Debug for Bip340AdaptorPreSig {
     }
 }
 
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` points to an initialized writable element of `buf`.
+        unsafe { std::ptr::write_volatile(b as *mut u8, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Produce a BIP-340 adaptor pre-signature for `msg` under even-y secret key `sk` locked to `t_pt`.
 pub fn bip340_adaptor_presign(
     sk: Scalar,
@@ -955,31 +963,40 @@ pub fn bip340_adaptor_presign(
         return Err("invalid sk or adaptor point".to_string());
     }
     let p = mul_g_ct(sk);
-    let d = if p.is_odd_y() { sk.neg() } else { sk };
+    let mut d = if p.is_odd_y() { sk.neg() } else { sk };
     let pk_x = p.x_only_bytes();
 
     // Deterministic nonce k = H_BIP0340/nonce(nonce_seed || d || pk_x || msg || T)
-    let k_hash = tagged_hash(
+    let mut d_be = d.to_be_bytes();
+    let mut k_hash = tagged_hash(
         b"BIP0340/nonce",
-        &[nonce_seed, &d.to_be_bytes(), &pk_x, msg, &t_pt.to_compressed_bytes()],
+        &[nonce_seed, &d_be, &pk_x, msg, &t_pt.to_compressed_bytes()],
     );
-    let k = Scalar::from_be_bytes_mod_n(&k_hash);
+    zeroize_bytes(&mut d_be);
+    let mut k = Scalar::from_be_bytes_mod_n(&k_hash);
+    zeroize_bytes(&mut k_hash);
     if k.is_zero() {
+        d.zeroize();
         return Err("zero nonce".to_string());
     }
     let r_pt = mul_g_ct(k);
     let r_eff = point_add(r_pt, t_pt);
     if r_eff.infinity {
+        d.zeroize();
+        k.zeroize();
         return Err("R + T is infinity".to_string());
     }
     let negated_t = r_eff.is_odd_y();
-    let k_adj = if negated_t { k.neg() } else { k };
+    let mut k_adj = if negated_t { k.neg() } else { k };
+    k.zeroize();
     let r_eff_x = r_eff.x_only_bytes();
     let e_hash = tagged_hash(b"BIP0340/challenge", &[&r_eff_x, &pk_x, msg]);
     let e = Scalar::from_be_bytes_mod_n(&e_hash);
 
     // s_hat = k_adj + e * d (mod n)
     let s_hat = k_adj.add(e.mul(d));
+    k_adj.zeroize();
+    d.zeroize();
     Ok(Bip340AdaptorPreSig {
         r_compressed: r_pt.to_compressed_bytes(),
         s_hat: s_hat.to_be_bytes(),
@@ -1165,40 +1182,53 @@ pub fn bip340_adaptor_presign_agg_internal(
         return Err("zero internal key".to_string());
     }
     // Even-y maker secret matching lift_x(p_maker.x).
-    let d_even = if p_maker.is_odd_y() {
+    let mut d_even = if p_maker.is_odd_y() {
         internal_sk.neg()
     } else {
         internal_sk
     };
     let maker_xonly = p_maker.x_only_bytes();
-    let internal_xonly = agg_internal_xonly(&maker_xonly, t_pt)
-        .ok_or("aggregated internal key is degenerate")?;
+    let Some(internal_xonly) = agg_internal_xonly(&maker_xonly, t_pt) else {
+        d_even.zeroize();
+        return Err("aggregated internal key is degenerate".to_string());
+    };
     let p_agg = point_add(AffinePoint::lift_x(&maker_xonly).unwrap(), t_pt);
     // sign_p = -1 iff P_agg had odd y (lift_x(internal_xonly) = -P_agg).
     let neg_p = p_agg.is_odd_y();
-    let (q_pt, tweak, odd_q) = taproot_tweak_pubkey(&internal_xonly, merkle_root)?;
+    let (q_pt, tweak, odd_q) = match taproot_tweak_pubkey(&internal_xonly, merkle_root) {
+        Ok(v) => v,
+        Err(e) => {
+            d_even.zeroize();
+            return Err(e);
+        }
+    };
     let output_xonly = q_pt.x_only_bytes();
 
     // d_partial = sign_q * (sign_p * d_even + tweak); sigma = sign_q * sign_p.
     let mut d_partial = if neg_p { d_even.neg() } else { d_even };
+    d_even.zeroize();
     d_partial = d_partial.add(tweak);
     if odd_q {
         d_partial = d_partial.neg();
     }
     let negated_t = neg_p != odd_q;
 
-    let k_hash = tagged_hash(
+    let mut d_be = d_partial.to_be_bytes();
+    let mut k_hash = tagged_hash(
         b"BIP0340/nonce",
         &[
             nonce_seed,
-            &d_partial.to_be_bytes(),
+            &d_be,
             &output_xonly,
             msg,
             &t_pt.to_compressed_bytes(),
         ],
     );
+    zeroize_bytes(&mut d_be);
     let mut k = Scalar::from_be_bytes_mod_n(&k_hash);
+    zeroize_bytes(&mut k_hash);
     if k.is_zero() {
+        d_partial.zeroize();
         return Err("zero nonce".to_string());
     }
     let r_pt = mul_g_ct(k);
@@ -1211,9 +1241,13 @@ pub fn bip340_adaptor_presign_agg_internal(
     let r_x = r_pt.x_only_bytes();
     let e = agg_challenge(&r_x, &output_xonly, msg);
     if e.is_zero() {
+        k.zeroize();
+        d_partial.zeroize();
         return Err("zero challenge".to_string());
     }
     let s_partial = k.add(e.mul(d_partial));
+    k.zeroize();
+    d_partial.zeroize();
     Ok(Bip340AdaptorPreSig {
         r_compressed: r_even.to_compressed_bytes(),
         s_hat: s_partial.to_be_bytes(),

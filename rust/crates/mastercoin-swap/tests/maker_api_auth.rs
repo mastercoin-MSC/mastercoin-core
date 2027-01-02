@@ -102,11 +102,15 @@ fn bearer(token: &str) -> Vec<String> {
     vec![format!("Authorization: Bearer {token}")]
 }
 
-fn propose(client: &TakerSwapClient, context: &[u8], sighash_tag: &[u8]) -> SwapProposalResponse {
+fn propose(client: &TakerSwapClient, context: &[u8], _sighash_tag: &[u8]) -> SwapProposalResponse {
     let (secret, t_secp, t_ed) = generate_adaptor_secret();
     let (_, _, proof) =
         prove_cross_curve_dleq(&secret, context, DEFAULT_DLEQ_ROUNDS).expect("prove dleq");
-    let sighash = sha256(sighash_tag);
+    let mut pre = Vec::with_capacity(91);
+    pre.extend_from_slice(b"Mastercoin:LivePropose:v1");
+    pre.extend_from_slice(&t_secp);
+    pre.extend_from_slice(&t_ed);
+    let sighash = sha256(&pre);
     let commitment = compute_swap_id(&t_secp, &t_ed, &sighash);
     let refund_xonly =
         mul_g_ct(Scalar::from_be_bytes_mod_n(&sha256(b"auth-test-taker-refund"))).x_only_bytes();
