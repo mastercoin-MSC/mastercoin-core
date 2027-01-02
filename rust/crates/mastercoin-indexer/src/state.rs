@@ -2421,19 +2421,30 @@ impl OmniState {
                 break;
             }
 
-            // Fill at maker's resting price
-            // max_maker_receive = floor(maker.remaining_for_sale * maker.amount_desired / maker.amount_for_sale)
-            let maker_wants_for_rem =
-                ((maker.remaining_for_sale as u128) * (maker.amount_desired as u128))
-                    / (maker.amount_for_sale as u128);
-            let (taker_gives, maker_gives) = if (taker_remaining as u128) >= maker_wants_for_rem {
-                (maker_wants_for_rem as u64, maker.remaining_for_sale)
-            } else {
-                let m_gives = ((taker_remaining as u128) * (maker.amount_for_sale as u128))
-                    / (maker.amount_desired as u128);
-                (taker_remaining, m_gives as u64)
-            };
-            if taker_gives == 0 || maker_gives == 0 {
+            // Match src/omnicore/mdex.cpp:204-240:
+            // 1. Determine how many indivisible units the taker can buy at the maker's
+            //    resting price (floor division, capped by maker.remaining_for_sale).
+            let i_could_buy = ((taker_remaining as u128) * (maker.amount_for_sale as u128))
+                / (maker.amount_desired as u128);
+            let maker_gives = i_could_buy.min(maker.remaining_for_sale as u128) as u64;
+            if maker_gives == 0 {
+                continue;
+            }
+
+            // 2. Round UP the amount the taker pays so the maker's unit price is never
+            //    undercut (DivideAndRoundUp in mdex.cpp:228).
+            let taker_gives = ((maker_gives as u128) * (maker.amount_desired as u128))
+                .div_ceil(maker.amount_for_sale as u128) as u64;
+            if taker_gives == 0 {
+                continue;
+            }
+
+            // 3. Reject the fill if rounding up pushes xEffectivePrice
+            //    (taker_gives / maker_gives) above the taker's inversePrice
+            //    (amt_sale / amt_desired), matching mdex.cpp:233-240.
+            let eff_lhs = (taker_gives as u128) * (amt_desired as u128);
+            let eff_rhs = (amt_sale as u128) * (maker_gives as u128);
+            if eff_lhs > eff_rhs {
                 continue;
             }
 
@@ -4370,5 +4381,136 @@ mod describe_payload_tests {
             assert_eq!(pkt[..2], described.0.to_be_bytes(), "{:?}", payload);
             assert_eq!(pkt[2..4], described.1.to_be_bytes(), "{:?}", payload);
         }
+    }
+}
+
+#[cfg(test)]
+mod metadex_rounding_tests {
+    use super::*;
+
+    fn mk_mdex_tx(
+        txid: &str,
+        sender: &str,
+        prop_sale: u32,
+        amt_sale: u64,
+        prop_desired: u32,
+        amt_desired: u64,
+    ) -> ParsedOmniTx {
+        let payload = OmniPayload::MetaDexTrade {
+            property_for_sale: prop_sale,
+            amount_for_sale: amt_sale,
+            property_desired: prop_desired,
+            amount_desired: amt_desired,
+        };
+        ParsedOmniTx {
+            txid: txid.to_string(),
+            sender: sender.to_string(),
+            reference: None,
+            stm_outputs: BTreeMap::new(),
+            raw_payload: payload.encode(),
+            payload,
+            fee_paid: 0,
+        }
+    }
+
+    fn setup_state() -> OmniState {
+        let mut state = OmniState::new(Network::Regtest);
+        let create_payload = OmniPayload::IssuanceFixed {
+            ecosystem: 1,
+            property_type: 1, // indivisible
+            previous_property_id: 0,
+            category: "Test".to_string(),
+            subcategory: "Test".to_string(),
+            name: "P3".to_string(),
+            url: "".to_string(),
+            data: "".to_string(),
+            amount: 1000,
+        };
+        let create_tx = ParsedOmniTx {
+            txid: "create_p3".to_string(),
+            sender: "maker".to_string(),
+            reference: None,
+            stm_outputs: BTreeMap::new(),
+            raw_payload: create_payload.encode(),
+            payload: create_payload,
+            fee_paid: 0,
+        };
+        let res = state.apply_tx(&create_tx, 100);
+        assert!(res.valid, "create_p3 failed: {:?}", res.reason);
+        // Seed OMNI (property 1, ecosystem 1) for takers
+        state.credit("taker1", 1, 1000).unwrap();
+        state.credit("taker2", 1, 1000).unwrap();
+        state
+    }
+
+    #[test]
+    fn metadex_ceiling_rounding_and_partial_fill_dust_parity() {
+        let mut state = setup_state();
+        // Maker sells 3 units of prop 3 for 10 units of prop 1 (unitPrice = 10/3).
+        let maker_tx = mk_mdex_tx("m1", "maker", 3, 3, 1, 10);
+        assert!(state.apply_tx(&maker_tx, 101).valid);
+
+        // Taker1 offers 5 prop 1 for 1 prop 3 (inversePrice = 5 >= 10/3).
+        // mdex.cpp: iCouldBuy = floor(5 * 3 / 10) = 1; iWouldPay = ceil(1 * 10 / 3) = 4.
+        // Effective price = 4/1 <= 5/1 -> accepted; Taker1 keeps 1 prop 1 remaining on book.
+        let t1_tx = mk_mdex_tx("t1", "taker1", 1, 5, 3, 1);
+        assert!(state.apply_tx(&t1_tx, 102).valid);
+
+        assert_eq!(state.balance_of("maker", 1), 4, "maker must receive ceil(1*10/3)=4");
+        assert_eq!(state.balance_of("taker1", 3), 1, "taker1 must receive 1 unit of prop 3");
+        assert_eq!(
+            state.reserved_of("taker1", 1),
+            1,
+            "taker1 must retain 1 unspent prop 1 in MetaDEx reserve (not overpaid to maker)"
+        );
+        assert_eq!(state.reserved_of("maker", 3), 2, "maker has 2 units remaining");
+
+        // Taker2 offers 7 prop 1 for 2 prop 3 (inversePrice = 7/2 = 3.5 >= 10/3).
+        // mdex.cpp: iCouldBuy = floor(7 * 3 / 10) = 2 (== maker remaining);
+        // iWouldPay = ceil(2 * 10 / 3) = 7 (NOT floor = 6!).
+        // Effective price = 7/2 <= 7/2 -> accepted; Maker is fully filled.
+        let t2_tx = mk_mdex_tx("t2", "taker2", 1, 7, 3, 2);
+        assert!(state.apply_tx(&t2_tx, 103).valid);
+
+        assert_eq!(
+            state.balance_of("maker", 1),
+            11,
+            "maker must receive 4 + ceil(2*10/3)=7 = 11 total (exact 1-willet parity with mdex.cpp)"
+        );
+        assert_eq!(state.balance_of("taker2", 3), 2);
+        assert_eq!(state.reserved_of("taker2", 1), 0);
+        assert_eq!(state.reserved_of("maker", 3), 0);
+    }
+
+    #[test]
+    fn metadex_rejects_fill_violating_effective_price_limit() {
+        let mut state = setup_state();
+        // Maker sells 3 units of prop 3 for 10 units of prop 1 (unitPrice = 10/3).
+        let maker_tx = mk_mdex_tx("m1", "maker", 3, 3, 1, 10);
+        assert!(state.apply_tx(&maker_tx, 101).valid);
+
+        // Taker1 buys 1 unit of prop 3 for 4 prop 1 -> Maker now has 2 remaining.
+        let t1_tx = mk_mdex_tx("t1", "taker1", 1, 4, 3, 1);
+        assert!(state.apply_tx(&t1_tx, 102).valid);
+        assert_eq!(state.balance_of("maker", 1), 4);
+        assert_eq!(state.reserved_of("maker", 3), 2);
+
+        // Taker2 offers 10 prop 1 for 3 prop 3 (inversePrice = 10/3 == maker.unitPrice).
+        // Outer price check passes (10/3 <= 10/3), but:
+        //   maker_gives = min(floor(10 * 3 / 10), 2) = 2
+        //   taker_gives = ceil(2 * 10 / 3) = 7
+        //   xEffectivePrice = 7/2 = 3.5 > 10/3 = inversePrice -> MUST BE REJECTED!
+        let t2_tx = mk_mdex_tx("t2", "taker2", 1, 10, 3, 3);
+        assert!(state.apply_tx(&t2_tx, 103).valid);
+
+        // No trade should have occurred between Maker and Taker2.
+        assert_eq!(state.balance_of("maker", 1), 4, "maker balance must not change");
+        assert_eq!(state.reserved_of("maker", 3), 2, "maker remaining must not change");
+        assert_eq!(state.balance_of("taker2", 3), 0, "taker2 must receive 0");
+        assert_eq!(
+            state.reserved_of("taker2", 1),
+            10,
+            "taker2's full 10 prop 1 must rest on the book"
+        );
     }
 }
