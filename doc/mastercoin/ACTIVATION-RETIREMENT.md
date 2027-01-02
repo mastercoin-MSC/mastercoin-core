@@ -87,7 +87,7 @@ The first candidate is removing the Send-To-Owners fee (#1100), in a separate ch
 
 Omni Core and Mastercoin Core must implement the same rule: same types, same inclusive boundary (`height >= H_retire`), same recorded result, same treatment of earlier messages and alerts, and same future feature IDs and heights. dexx is asked to review the Omni Core side.
 
-**Existing difference.** Mastercoin Core already refuses mainnet activation of features 3 and 9, and Omni Core does not (section 1). This proposal leaves that as is below `H_retire`. Both teams should record it before signing off, and it does not affect the shared vectors unless one of those messages occurs.
+**Existing difference.** Mastercoin Core refuses mainnet activation of features 3 and 9, and Omni Core does not (section 1). That refusal is being removed in #1230, so that once #1230 merges, both codebases handle these messages the same way below `H_retire`.
 
 **Shared test vector.** Commit a byte-identical JSON file to both repositories. Each entry gives the message type and payload, sender role, confirming height, and expected result: recorded validity, resulting feature state, alert state and shutdown. Include every message type at `H_retire - 1`, `H_retire` and `H_retire + 1`, every sender class, unauthorized senders, overrides, alert clearing, and a future height-defined feature. Use unit tests to feed the exact legacy addresses, which regtest cannot spend from. Have CI check the file's SHA-256 against the agreed value.
 
