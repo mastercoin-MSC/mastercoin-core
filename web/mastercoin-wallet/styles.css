@@ -147,6 +147,12 @@ html, body {
   flex-shrink: 0;
 }
 
+.brand-link,
+.brand-sub {
+  color: inherit;
+  text-decoration: none;
+}
+
 .brand-link:hover h1 {
   color: var(--accent);
 }

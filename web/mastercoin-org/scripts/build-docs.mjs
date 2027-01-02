@@ -424,6 +424,7 @@ ${body}
   </main>
 ${footerHtml()}
   <script src="/updates/theme.js?v=${ASSET_VER}"></script>
+  <script src="/ux.js?v=${ASSET_VER}"></script>
   <script src="/docs/docs.js?v=${ASSET_VER}"></script>
 </body>
 </html>

@@ -60,6 +60,52 @@
       }
 
       const INSPECT = {
+        live: {
+          label: "LIVE PUBLIC SIGNET PROOFS · CLICK TO VERIFY ON-CHAIN",
+          segments: [
+            "aac37878…d8d9",
+            "  ",
+            "bd16d3aa…1dd3",
+            "  ",
+            "3fa35519…399b",
+            "  ",
+            "e982190e…d606f"
+          ],
+          slices: [
+            {
+              segIdx: 0,
+              tag: "Shield 0.10 MSC",
+              title: "Shield 0.10 MSC (Plonky3 STARK Reveal)",
+              desc: "Verified by Mastercoin Core #767 consensus log on public Bitcoin Signet at block 336,583. Zero trusted setup.",
+              meta: ["Block 336,583", "Mode: MCPT Shield"],
+              txid: "aac3787846d44b3000e371b4f4dd5490893eae98edaf72227e24f0db9db5d8d9"
+            },
+            {
+              segIdx: 2,
+              tag: "Private Transfer",
+              title: "Private Transfer 0.06 MSC (Shielded Spend)",
+              desc: "Hash-only Plonky3 STARK spend hiding sender, receiver, and note linkage inside the Signet shielded pool.",
+              meta: ["Block 336,585", "Mode: MCPT Private Transfer"],
+              txid: "bd16d3aa3e99ecbf8533e8dd16e48349bbb892502e040d758cd8a407bb2e1dd3"
+            },
+            {
+              segIdx: 4,
+              tag: "PQSB-SegWit",
+              title: "PQSB-SegWit Rehearsal Spend (2,526 B Witness)",
+              desc: "Post-quantum hash-based P2SH-P2WSH spend verified on unmodified public Bitcoin Signet consensus rules.",
+              meta: ["Block 336,575", "Script: P2SH-P2WSH"],
+              txid: "3fa3551944847a8d66f3fc7f1e9c07cfa67d5b5bfa01bfd47b431892e921399b"
+            },
+            {
+              segIdx: 6,
+              tag: "MCPR1 PoR",
+              title: "MCPR1 Proof-of-Reserve Anchor ($100,500 / $100,000 mUSD)",
+              desc: "Anchored Proof-of-Reserve commitment backing Mastercoin USD (mUSD) managed property on public Signet.",
+              meta: ["Block 337,472", "Protocol: MCPR1"],
+              txid: "e982190ed40546744a0d12de3dd8932fff6423d800f8817dbd71a188797d606f"
+            }
+          ]
+        },
         msc1: {
           label: "UNIFIED BECH32M ADDRESS (ZIP-316 STYLE TLV RECEIVERS)",
           segments: [
@@ -202,21 +248,33 @@
         }
       };
 
-      let activeMode = "msc1";
+      let activeMode = "live";
       let activeSlice = 0;
 
       function renderInspector() {
         const cfg = INSPECT[activeMode];
-        const wireHtml = cfg.segments.map(function (seg, i) {
-          const esc = seg.replace(/</g, "&lt;").replace(/>/g, "&gt;");
-          return i === activeSlice ? '<span class="wire-hl">' + esc + "</span>" : esc;
-        }).join("");
+        const cur = cfg.slices[activeSlice] || cfg.slices[0];
+        const hlSeg = typeof cur.segIdx === "number" ? cur.segIdx : activeSlice;
 
-        document.getElementById("insp-wire").innerHTML =
-          '<span class="wire-label">' + cfg.label + "</span>" + wireHtml;
+        const wireEl = document.getElementById("insp-wire");
+        wireEl.textContent = "";
+        const labelEl = document.createElement("span");
+        labelEl.className = "wire-label";
+        labelEl.textContent = cfg.label;
+        wireEl.appendChild(labelEl);
+        cfg.segments.forEach(function (seg, i) {
+          if (i === hlSeg) {
+            const hl = document.createElement("span");
+            hl.className = "wire-hl";
+            hl.textContent = seg;
+            wireEl.appendChild(hl);
+          } else {
+            wireEl.appendChild(document.createTextNode(seg));
+          }
+        });
 
         const sliceWrap = document.getElementById("insp-slices");
-        sliceWrap.innerHTML = "";
+        sliceWrap.textContent = "";
         cfg.slices.forEach(function (s, idx) {
           const b = document.createElement("button");
           b.type = "button";
@@ -225,17 +283,34 @@
           b.setAttribute("aria-pressed", idx === activeSlice ? "true" : "false");
           b.addEventListener("click", function () {
             activeSlice = idx;
-
-      renderInspector();
+            renderInspector();
           });
           sliceWrap.appendChild(b);
         });
 
-        const cur = cfg.slices[activeSlice];
-        document.getElementById("insp-detail").innerHTML =
-          "<strong>" + cur.title + "</strong>" +
-          "<span>" + cur.desc + "</span>" +
-          '<div class="slice-meta">' + cur.meta.map(function (m) { return "<span>" + m + "</span>"; }).join("") + "</div>";
+        const detailEl = document.getElementById("insp-detail");
+        detailEl.textContent = "";
+        const titleEl = document.createElement("strong");
+        titleEl.textContent = cur.title;
+        detailEl.appendChild(titleEl);
+        const descEl = document.createElement("span");
+        descEl.textContent = cur.desc;
+        detailEl.appendChild(descEl);
+        const metaRow = document.createElement("div");
+        metaRow.className = "slice-meta";
+        cur.meta.forEach(function (m) {
+          const tag = document.createElement("span");
+          tag.textContent = m;
+          metaRow.appendChild(tag);
+        });
+        detailEl.appendChild(metaRow);
+        if (cur.txid) {
+          const link = document.createElement("a");
+          link.className = "insp-verify-link";
+          link.href = "https://signet.mastercoin.org/?q=" + encodeURIComponent(cur.txid);
+          link.textContent = "Inspect live proof on Signet →";
+          detailEl.appendChild(link);
+        }
       }
 
       document.querySelectorAll(".inspector-head [role='tab']").forEach(function (tab) {
@@ -476,7 +551,7 @@
       const hbTip = document.getElementById("hb-tip");
       const hbMcpt = document.getElementById("hb-mcpt");
       const hbSupply = document.getElementById("hb-supply");
-      if (hbLabel && hbTip && hbMcpt && hbSupply) {
+      if (hbLabel && hbTip && hbMcpt) {
         fetch("https://signet-api.mastercoin.org/summary", { cache: "no-store" })
           .then(function (r) {
             if (!r.ok) throw new Error("HTTP " + r.status);
@@ -490,7 +565,39 @@
             hbLabel.textContent = synced ? "Public Signet live" : "Public Signet syncing";
             hbTip.textContent = typeof d.tip_height === "number" ? d.tip_height.toLocaleString("en-US") : "—";
             hbMcpt.textContent = typeof sp.applied_total === "number" ? sp.applied_total.toLocaleString("en-US") : "—";
-            hbSupply.textContent = ((sp.shielded_supply_by_property || {})["1"] || "0") + " MSC";
+            if (hbSupply) {
+              hbSupply.textContent = ((sp.shielded_supply_by_property || {})["1"] || "0") + " MSC";
+            }
+
+            const f = d.featured || {};
+            const sh = Array.isArray(f.shielded) ? f.shielded : [];
+            const qsb = Array.isArray(f.qsb) ? f.qsb : [];
+            const musd = Array.isArray(f.musd) ? f.musd : [];
+            const picked = [];
+            if (sh[0] && sh[0].txid) picked.push({ tag: "Shield 0.10 MSC", title: sh[0].label || "MCPT Shield", desc: "Verified by Mastercoin Core #767 consensus log on public Bitcoin Signet. Zero trusted setup.", meta: ["Block " + (sh[0].block ? sh[0].block.toLocaleString("en-US") : "—"), "Mode: MCPT Shield"], txid: sh[0].txid });
+            if (sh[1] && sh[1].txid) picked.push({ tag: "Private Transfer", title: sh[1].label || "MCPT Private Transfer", desc: "Hash-only Plonky3 STARK spend hiding sender, receiver, and note linkage inside the Signet shielded pool.", meta: ["Block " + (sh[1].block ? sh[1].block.toLocaleString("en-US") : "—"), "Mode: MCPT Private Transfer"], txid: sh[1].txid });
+            if (qsb[0] && qsb[0].txid) picked.push({ tag: "PQSB-SegWit", title: qsb[0].label || "PQSB-SegWit Spend", desc: "Post-quantum hash-based P2SH-P2WSH spend verified on unmodified public Bitcoin Signet consensus rules.", meta: ["Block " + (qsb[0].block ? qsb[0].block.toLocaleString("en-US") : "—"), "Script: P2SH-P2WSH"], txid: qsb[0].txid });
+            const por = musd.find(function (x) { return x && /MCPR1|Reserve/i.test(x.label || ""); }) || musd[0];
+            if (por && por.txid) picked.push({ tag: "MCPR1 PoR", title: por.label || "MCPR1 Proof-of-Reserve", desc: "Anchored Proof-of-Reserve commitment backing Mastercoin USD (mUSD) managed property on public Signet.", meta: ["Block " + (por.block ? por.block.toLocaleString("en-US") : "—"), "Protocol: MCPR1"], txid: por.txid });
+            if (picked.length > 0) {
+              const segs = [];
+              const slices = [];
+              picked.forEach(function (item, idx) {
+                if (idx > 0) segs.push("  ");
+                const segIdx = segs.length;
+                segs.push(item.txid.slice(0, 8) + "…" + item.txid.slice(-4));
+                slices.push({ segIdx: segIdx, tag: item.tag, title: item.title, desc: item.desc, meta: item.meta, txid: item.txid });
+              });
+              INSPECT.live = {
+                label: "LIVE PUBLIC SIGNET · TIP #" + (typeof d.tip_height === "number" ? d.tip_height.toLocaleString("en-US") : "—"),
+                segments: segs,
+                slices: slices
+              };
+              if (activeMode === "live") {
+                if (activeSlice >= slices.length) activeSlice = 0;
+                renderInspector();
+              }
+            }
           })
           .catch(function () {
             if (hbDot) hbDot.classList.add("hb-dot-warn");

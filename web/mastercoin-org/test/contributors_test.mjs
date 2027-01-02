@@ -344,3 +344,32 @@ test("recorded award links to the original signed record and pending timestamp",
   assert.match(awards, /Promised/);
   assert.match(awards, /timestamped, Bitcoin confirmation pending/);
 });
+
+test("wow-upgrade assets, telemetry, local SHA verifier, same-tab doors, and drift baseline are wired", () => {
+  const uxJs = fs.readFileSync(path.join(PUBLIC_DIR, "ux.js"), "utf8");
+  const verifyJs = fs.readFileSync(path.join(PUBLIC_DIR, "verify-download.js"), "utf8");
+  const downloadHtml = fs.readFileSync(path.join(PUBLIC_DIR, "download.html"), "utf8");
+  const driftScript = fs.readFileSync(path.join(SITE_DIR, "scripts", "check-deploy-drift.mjs"), "utf8");
+
+  assert.doesNotMatch(uxJs, /\.innerHTML\s*=/);
+  assert.doesNotMatch(verifyJs, /\.innerHTML\s*=|fetch\(/);
+  assert.ok(downloadHtml.includes('id="sha-dropzone"'), "download.html missing #sha-dropzone");
+  assert.ok(downloadHtml.includes('src="/verify-download.js'), "download.html missing /verify-download.js");
+  assert.ok(indexHtml.includes('id="hero-telemetry"'), "index.html missing #hero-telemetry");
+  assert.ok(indexHtml.includes("LIVE TODAY · 2027"), "index.html #status must reflect 2027");
+  assert.doesNotMatch(indexHtml, /LIVE TODAY · 2026/, "stale 2026 status badge on index.html");
+  assert.ok(indexHtml.includes('data-mode="live"'), "index.html inspector missing Live on Signet tab");
+
+  const doors = indexHtml.match(/<section class="doors"[\s\S]*?<\/section>/)?.[0] || "";
+  assert.ok(doors, "index.html missing .doors section");
+  for (const [, attrs] of doors.matchAll(/<a\b([^>]*href="https:\/\/[^"]*\.mastercoin\.org[^"]*"[^>]*)>/gi)) {
+    assert.doesNotMatch(attrs, /target="_blank"/i, "same-origin *.mastercoin.org door must open same tab: " + attrs);
+  }
+
+  assert.ok(
+    driftScript.includes('APPROVED_BASELINE = "af0d3293eaef5b9b61925df3fa895cc5b44ea8d8"'),
+    "check-deploy-drift.mjs APPROVED_BASELINE must be bumped to af0d3293"
+  );
+  const walletCss = fs.readFileSync(path.join(SITE_DIR, "..", "mastercoin-wallet", "styles.css"), "utf8");
+  assert.match(walletCss, /\.brand-link[\s\S]*?text-decoration:\s*none/i, "wallet .brand-link must remove underline");
+});

@@ -173,6 +173,20 @@
           <h2>Check SHA-256 &amp; OpenPGP signature</h2>
           <p class="section-lede">Release signing key fingerprint: <code>5E2B CEFB ED00 B4FE 2F58  0628 11C9 6EA5 94D5 694D</code>. See <a href="/security.html">Security &amp; Verification</a> for full details.</p>
         </div>
+        <div class="card sha-verifier">
+          <h3>Verify locally in your browser</h3>
+          <p class="footer-copy">Drop your downloaded <code>v24.1.0rc1</code> binary below or paste a SHA-256 digest. Computed 100% locally via Web Crypto — your file never leaves your device.</p>
+          <div class="sha-dropzone" id="sha-dropzone" role="button" tabindex="0" aria-label="Drop a release binary or click to verify its SHA-256 digest locally">
+            <input type="file" id="sha-file" class="sha-file-input" />
+            <strong>Drop a v24.1.0rc1 binary here or click to verify SHA-256 locally</strong>
+            <span>Matches macOS (.dmg / .tar.gz), Linux (.tar.gz), and Windows (-setup.exe / .zip)</span>
+          </div>
+          <div class="sha-paste-row">
+            <input type="text" id="sha-paste" class="sha-paste-input" placeholder="Or paste a 64-character SHA-256 digest…" autocomplete="off" spellcheck="false" aria-label="Paste SHA-256 digest" />
+            <button type="button" class="btn btn-primary" id="sha-check-btn">Check hash</button>
+          </div>
+          <div class="sha-result" id="sha-result" aria-live="polite" hidden></div>
+        </div>
         <div class="card">
           <div class="dl-actions">
             <a class="btn btn-ghost" href="https://github.com/mastercoin-MSC/mastercoin-core/releases/download/v24.1.0rc1/SHA256SUMS" target="_blank" rel="noopener">Download SHA256SUMS</a>
@@ -272,5 +286,7 @@ cargo build --release --manifest-path rust/Cargo.toml \
     </div>
   </footer>
   <script src="/updates/theme.js?v=20270102c"></script>
+  <script src="/verify-download.js?v=20270102c"></script>
+  <script src="/ux.js?v=20270102c"></script>
 </body>
 </html>

@@ -86,18 +86,28 @@
     <section class="hero">
       <div class="container hero-grid">
         <div>
-          <a class="hero-eyebrow" href="https://mempool.space/tx/4164f23ff822136509cba0c4b0dd5d541c2c3d2040d6a549eb1d19ccff3db27a" target="_blank" rel="noopener">MAINNET POST-QUANTUM SPEND CONFIRMED · BLOCK 981,797 →</a>
+          <a class="hero-telemetry" id="hero-telemetry" href="/status.html" aria-live="polite">
+            <span class="hb-dot" id="hb-dot" aria-hidden="true"></span>
+            <span class="ht-label" id="hb-label">Public Signet live</span>
+            <span class="ht-sep" aria-hidden="true">·</span>
+            <span>Block <strong id="hb-tip">—</strong></span>
+            <span class="ht-sep" aria-hidden="true">·</span>
+            <span><strong id="hb-mcpt">—</strong> MCPT</span>
+            <span class="ht-sep" aria-hidden="true">·</span>
+            <span class="ht-cta">Status →</span>
+          </a>
           <h1 class="hero-h1">Private, Post-Quantum Bitcoin.<br /><span class="hero-accent">Zero Softfork. Zero Gas Token.</span></h1>
           <p class="hero-lede">
             Bitcoin's original 2013 token protocol—rebuilt for 2027. 100% Omni Core <code>v0.12.0.1</code> mainnet consensus parity underneath, paired with Signet-verified Plonky3 STARK shielded transfers, PQSB-SegWit vaults, and zero-dependency Rust tooling.
           </p>
           <div class="hero-cta">
-            <a class="btn btn-primary btn-lg" href="https://wallet.mastercoin.org/" target="_blank" rel="noopener">Launch Web Wallet →</a>
-            <a class="btn btn-secondary btn-lg" href="https://signet.mastercoin.org/" target="_blank" rel="noopener">Verify Live on Signet</a>
+            <a class="btn btn-primary btn-lg" href="https://wallet.mastercoin.org/">Launch Web Wallet →</a>
+            <a class="btn btn-secondary btn-lg" href="https://signet.mastercoin.org/">Verify Live on Signet</a>
           </div>
           <div class="hero-links">
-            <span>MIT Licensed · Zero Custodians · 0 crates.io Deps</span>
-            <a href="integrate.html">Integrate (5 min)</a>
+            <span>MIT · 0 deps</span>
+            <a href="https://mempool.space/tx/4164f23ff822136509cba0c4b0dd5d541c2c3d2040d6a549eb1d19ccff3db27a" target="_blank" rel="noopener">Mainnet QSB #981,797 ↗</a>
+            <a href="integrate.html">Integrate</a>
             <a href="https://github.com/mastercoin-MSC/mastercoin-core" target="_blank" rel="noopener">GitHub</a>
           </div>
         </div>
@@ -106,7 +116,8 @@
           <div class="inspector-head">
             <span class="inspector-title">Protocol Wire Inspector</span>
             <div class="seg" role="tablist" aria-label="Inspectable artifacts">
-              <button type="button" role="tab" aria-selected="true" data-mode="msc1">msc1</button>
+              <button type="button" role="tab" aria-selected="true" data-mode="live">Live on Signet</button>
+              <button type="button" role="tab" aria-selected="false" data-mode="msc1">msc1</button>
               <button type="button" role="tab" aria-selected="false" data-mode="opret">Class C</button>
               <button type="button" role="tab" aria-selected="false" data-mode="pq">PQ</button>
               <button type="button" role="tab" aria-selected="false" data-mode="safety">Vaults</button>
@@ -123,17 +134,17 @@
 
     <section class="doors" aria-label="Try Mastercoin live in 60 seconds">
       <div class="container door-grid">
-        <a class="door" href="https://wallet.mastercoin.org/" target="_blank" rel="noopener">
+        <a class="door" href="https://wallet.mastercoin.org/">
           <span class="door-tag">01 · Create Wallet</span>
           <strong>Web Wallet PWA</strong>
           <span>Self-custodial 24-word wallet with canonical <code>smsc1</code> Signet addresses &amp; address lookup.</span>
         </a>
-        <a class="door" href="https://faucet.mastercoin.org/" target="_blank" rel="noopener">
+        <a class="door" href="https://faucet.mastercoin.org/">
           <span class="door-tag">02 · Get Test Coins</span>
           <strong>Signet Faucet</strong>
           <span>Fund your browser wallet with free Signet test coins — zero CLI required.</span>
         </a>
-        <a class="door" href="https://signet.mastercoin.org/" target="_blank" rel="noopener">
+        <a class="door" href="https://signet.mastercoin.org/">
           <span class="door-tag">03 · Verify Live</span>
           <strong>Signet Verifier</strong>
           <span>Inspect live #767 Plonky3 STARK shielded transfers and PQSB-SegWit spends.</span>
@@ -479,22 +490,22 @@
           </article>
 
           <article class="card">
-            <span class="tag ok">LIVE TODAY · 2026</span>
-            <h3>Rebuilt Stack &amp; Public Testnets</h3>
+            <span class="tag ok">LIVE TODAY · 2027</span>
+            <h3>Verified L1 Parity, v24.1.0rc1 &amp; Signet</h3>
             <ul>
-              <li><a href="https://github.com/mastercoin-MSC/mastercoin-core">Mastercoin Core</a> on Bitcoin Core 24.1 + 27-crate <a href="https://github.com/mastercoin-MSC/mastercoin-core/tree/main/rust">Rust workspace</a> on <code>main</code>.</li>
-              <li><a href="https://wallet.mastercoin.org"><code>wallet.mastercoin.org</code></a> PQ PWA &amp; <a href="https://signet.mastercoin.org"><code>signet.mastercoin.org</code></a> verifier live.</li>
+              <li>Full mainnet replay matched Omni <code>v0.12.0.1</code> at every checkpoint (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1061">#1061</a>/<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1062">#1062</a>) → GPG-signed <a href="/download.html"><code>v24.1.0rc1</code></a> published (<a href="https://github.com/mastercoin-MSC/mastercoin-core/issues/448">#448</a>).</li>
+              <li><a href="https://wallet.mastercoin.org/"><code>wallet.mastercoin.org</code></a> PQ PWA &amp; <a href="https://signet.mastercoin.org/"><code>signet.mastercoin.org</code></a> verifier live on public Signet.</li>
               <li>Unified <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/UNIFIED-MSC1-ADDRESS-SPEC.md"><code>msc1</code> addresses</a>, <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/STARK-PRIVATE-TRANSFER-SPEC.md">Plonky3 STARKs</a>, and <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/VERIFY-MILESTONES.md">mainnet QSB proof</a> (block <code>981,797</code>).</li>
             </ul>
           </article>
 
           <article class="card">
-            <span class="tag brand">IN VERIFICATION NOW</span>
-            <h3>Consensus Release &amp; Phase 3</h3>
+            <span class="tag brand">NEXT UP · PHASE 3</span>
+            <h3>Core 32.1 Port &amp; Phase 3 Engines</h3>
             <ul>
-              <li>Full mainnet replay against Omni <code>v0.12.0.1</code> (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1061">#1061</a>/<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1062">#1062</a>) → <a href="https://github.com/mastercoin-MSC/mastercoin-core/issues/448">GPG-signed <code>v24.1.0</code></a>.</li>
               <li>Bitcoin Core <code>32.1</code> CMake port (<a href="https://github.com/mastercoin-MSC/mastercoin-core/tree/port/core-v32.1"><code>port/core-v32.1</code></a>) CI &amp; reorg verification.</li>
               <li>Phase 3 Rust engines: <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/PEG-DESIGN.md"><code>mastercoin-peg-oracle</code></a>, <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/design/REVERSIBLE-SENDS.md">Savings</a>/<a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/design/RATE-LIMITED-ADDRESSES.md">Rate Limits</a>, and Bonsai signers.</li>
+              <li>Proposal to retire legacy activation multisigs (<a href="https://github.com/OmniLayer/omnicore/issues/1348"><code>OmniLayer/omnicore#1348</code></a>).</li>
             </ul>
           </article>
         </div>
@@ -505,38 +516,10 @@
       <div class="container">
         <div class="section-head">
           <p class="kicker">Don't Trust. Verify.</p>
-          <h2>Live public infrastructure and open audits.</h2>
+          <h2>Public demos, live telemetry, and open audits.</h2>
         </div>
 
-        <div class="heartbeat" id="signet-heartbeat" aria-live="polite">
-          <div class="heartbeat-left">
-            <span class="heartbeat-status"><span class="hb-dot" id="hb-dot" aria-hidden="true"></span><span id="hb-label">Public Signet live</span></span>
-            <div class="heartbeat-metrics">
-              <span>Tip: <strong id="hb-tip">—</strong></span>
-              <span>MCPT transfers: <strong id="hb-mcpt">—</strong></span>
-              <span>Shielded MSC: <strong id="hb-supply">—</strong></span>
-            </div>
-          </div>
-          <div class="heartbeat-links">
-            <a href="/status.html">Full status →</a>
-            <a href="https://signet.mastercoin.org/">Verifier →</a>
-            <a href="https://faucet.mastercoin.org/">Faucet →</a>
-          </div>
-        </div>
-
-        <div class="grid-3 grid-verify">
-          <a class="card live-card" href="https://wallet.mastercoin.org/">
-            <span class="live-host">wallet.mastercoin.org</span>
-            <h3>Mastercoin Web Wallet</h3>
-            <p>Self-custodial browser PWA with pinned WASM SHA-256 verification, strict CSP, and unified <code>smsc1</code> PQ support.</p>
-          </a>
-
-          <a class="card live-card" href="https://signet.mastercoin.org/">
-            <span class="live-host">signet.mastercoin.org</span>
-            <h3>Public Signet Verifier</h3>
-            <p>Verify live Signet shielded transfers, QSB spends, and batched STARK checkpoints directly in your browser.</p>
-          </a>
-
+        <div class="grid-3">
           <a class="card live-card" href="https://records-demo.mastercoin.org/">
             <div class="live-card-head">
               <span class="live-host">records-demo.mastercoin.org</span>
@@ -544,6 +527,12 @@
             </div>
             <h3>Record Vault</h3>
             <p>A working demonstration of records anchoring on Mastercoin: home records, warranties and escrow documents, encrypted client-side and anchored to Bitcoin. A demo of the use case — not a live service, and nothing you enter is kept.</p>
+          </a>
+
+          <a class="card live-card" href="/status.html">
+            <span class="live-host">mastercoin.org/status</span>
+            <h3>Live Node Status &amp; API</h3>
+            <p>Real-time Signet tip height, sync state, shielded MCPT pool counts, and public <code>signet-api.mastercoin.org</code> JSON endpoints.</p>
           </a>
 
           <a class="card live-card" href="https://github.com/mastercoin-MSC/mastercoin-core/issues/299" target="_blank" rel="noopener">
@@ -658,6 +647,7 @@
     </div>
   </footer>
 
+  <script src="/ux.js?v=20270102c"></script>
     <script src="/app.js?v=20270102c" defer></script>
 </body>
 </html>

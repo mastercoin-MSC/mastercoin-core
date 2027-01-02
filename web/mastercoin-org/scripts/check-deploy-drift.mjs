@@ -11,7 +11,7 @@
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-export const APPROVED_BASELINE = "367202074c60931fc6f2b65151006cdc831cf102";
+export const APPROVED_BASELINE = "af0d3293eaef5b9b61925df3fa895cc5b44ea8d8";
 export const BOT_NAME = "github-actions[bot]";
 export const BOT_EMAIL = "41898282+github-actions[bot]@users.noreply.github.com";
 export const DEPLOY_TRAILER = "Mastercoin-Org-Deploy: 1";
