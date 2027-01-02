@@ -405,6 +405,21 @@ BASE_SCRIPTS = [
     'p2p_seednode.py',
     'rpc_openrpc.py',
     'wallet_ancient_migration.py',
+    # Omni (Mastercoin) layer functional tests
+    'omni_calculate_fee.py',
+    'omni_clientexpiry.py',
+    'omni_deactivation.py',
+    'omni_delegation.py',
+    'omni_dexversionsspec.py',
+    'omni_feecache.py',
+    'omni_freedexspec.py',
+    'omni_freeze.py',
+    'omni_metadexphase3.py',
+    'omni_metadexprices.py',
+    'omni_nonfungibletokens.py',
+    'omni_reorg.py',
+    'omni_safeaddress.py',
+    'omni_stov1.py',
     # Don't append tests at the end to avoid merge conflicts
     # Put them in a random line within the section that fits their approximate run-time
 ]
@@ -875,7 +890,7 @@ class TestResult():
 def check_script_prefixes():
     """Check that test scripts start with one of the allowed name prefixes."""
 
-    good_prefixes_re = re.compile("^(example|feature|interface|mempool|mining|p2p|rpc|wallet|tool)_")
+    good_prefixes_re = re.compile("^(example|feature|interface|mempool|mining|omni|p2p|rpc|wallet|tool)_")
     bad_script_names = [script for script in ALL_SCRIPTS if good_prefixes_re.match(script) is None]
 
     if bad_script_names:

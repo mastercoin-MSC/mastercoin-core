@@ -13,6 +13,9 @@ class OmniSafeAddressesTest(BitcoinTestFramework):
         self.setup_clean_chain = True
         self.extra_args = [['-omnisafeaddresses=1']]
 
+    def skip_test_if_missing_module(self):
+        self.skip_if_no_wallet()
+
     def run_test(self):
         self.log.info("check omni address functionality")
 
@@ -78,5 +81,5 @@ class OmniSafeAddressesTest(BitcoinTestFramework):
                      node.omni_getbalance(old_omni_address2, 1))
 
 if __name__ == '__main__':
-    OmniSafeAddressesTest().main()
+    OmniSafeAddressesTest(__file__).main()
 
