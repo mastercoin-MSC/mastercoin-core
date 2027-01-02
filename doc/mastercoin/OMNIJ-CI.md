@@ -6,7 +6,8 @@ Rust stable toolchain, ccache), starts the node on regtest, and runs
 [OmniLayer/OmniJ](https://github.com/OmniLayer/OmniJ)'s integration test
 suite (Gradle, Spock, ConsensusJ) against it. OmniJ is an independent,
 human-written check of our RPC and consensus behaviour. The workflow runs
-on pull requests to `main`, pushes to `main`, and `workflow_dispatch`.
+on pull requests and pushes to `main` touching C++ node, consensus FFI,
+build, pull-tester, or workflow paths, and on `workflow_dispatch`.
 
 The job's exit status is the suite's exit status. There are no test
 filters, exclusions, or `continue-on-error`: if the suite fails, the job

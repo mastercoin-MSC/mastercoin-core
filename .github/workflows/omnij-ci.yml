@@ -11,9 +11,41 @@ on:
   pull_request:
     branches:
       - main
+    paths:
+      - 'src/**'
+      - 'test/pull-tester/**'
+      - 'rust/Cargo.toml'
+      - 'rust/Cargo.lock'
+      - 'rust/crates/mastercoin-consensus-ffi/**'
+      - 'rust/crates/mastercoin-ledger-core/**'
+      - 'rust/crates/mastercoin-wire/**'
+      - 'rust/crates/mastercoin-stark/**'
+      - 'rust/crates/mastercoin-tx/**'
+      - 'rust/crates/mastercoin-private-sender/**'
+      - 'autogen.sh'
+      - 'configure.ac'
+      - 'Makefile.am'
+      - 'build-aux/**'
+      - '.github/workflows/omnij-ci.yml'
   push:
     branches:
       - main
+    paths:
+      - 'src/**'
+      - 'test/pull-tester/**'
+      - 'rust/Cargo.toml'
+      - 'rust/Cargo.lock'
+      - 'rust/crates/mastercoin-consensus-ffi/**'
+      - 'rust/crates/mastercoin-ledger-core/**'
+      - 'rust/crates/mastercoin-wire/**'
+      - 'rust/crates/mastercoin-stark/**'
+      - 'rust/crates/mastercoin-tx/**'
+      - 'rust/crates/mastercoin-private-sender/**'
+      - 'autogen.sh'
+      - 'configure.ac'
+      - 'Makefile.am'
+      - 'build-aux/**'
+      - '.github/workflows/omnij-ci.yml'
   workflow_dispatch:
 
 permissions:
