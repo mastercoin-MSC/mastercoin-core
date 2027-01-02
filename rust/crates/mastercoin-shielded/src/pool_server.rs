@@ -1194,6 +1194,10 @@ impl ShieldedPoolState {
                 }
                 None => {}
             }
+        } else if write_wal {
+            return Err(
+                "live vault peg-in requires a canonical nullifier pin (refused)".to_string(),
+            );
         }
 
         if write_wal {
