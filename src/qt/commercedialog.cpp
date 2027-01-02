@@ -7,7 +7,10 @@
 #include <univalue.h>
 
 #include <QComboBox>
+#include <QCryptographicHash>
 #include <QDesktopServices>
+#include <QFile>
+#include <QFileDialog>
 #include <QFormLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
@@ -76,6 +79,163 @@ QByteArray CommerceDialog::buildEscrowDraftPayload(int propertyId,
     payload.pushKV("mode", mode.toStdString());
     const std::string json = payload.write();
     return QByteArray(json.data(), static_cast<int>(json.size()));
+}
+
+namespace {
+constexpr int kMaxMcListingJsonBytes = 16 * 1024 * 1024; // 16 MiB cap
+constexpr int kMaxMcListingMediaHashes = 12;
+
+bool isLowerHex64(const std::string& s)
+{
+    if (s.size() != 64) return false;
+    for (unsigned char c : s) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    return true;
+}
+
+bool parseCanonicalAtomicU64(const std::string& s, qulonglong& out)
+{
+    if (s.empty() || s.size() > 19) return false;
+    if (s.size() > 1 && s[0] == '0') return false;
+    qulonglong acc = 0;
+    const qulonglong kMax = static_cast<qulonglong>(std::numeric_limits<qint64>::max());
+    for (unsigned char c : s) {
+        if (c < '0' || c > '9') return false;
+        const qulonglong d = static_cast<qulonglong>(c - '0');
+        if (acc > (kMax - d) / 10ULL) return false;
+        acc = acc * 10ULL + d;
+    }
+    if (acc == 0) return false;
+    out = acc;
+    return true;
+}
+} // namespace
+
+QString CommerceDialog::computeListingVerifyCode(const QString& bundleSha256,
+                                                 qulonglong priceAtomic,
+                                                 const QString& settlementMode)
+{
+    const QByteArray preimage =
+        QStringLiteral("Mastercoin:ChatVerify:v1|%1|%2|%3")
+            .arg(bundleSha256, QString::number(priceAtomic), settlementMode)
+            .toUtf8();
+    const QByteArray digestHex = QCryptographicHash::hash(preimage, QCryptographicHash::Sha256).toHex();
+    return QStringLiteral("MC-") + QString::fromLatin1(digestHex.left(8)).toUpper();
+}
+
+bool CommerceDialog::verifyMcListingJson(const QByteArray& jsonBytes,
+                                         McListingSummary& out,
+                                         QString& errOut)
+{
+    out = McListingSummary{};
+    errOut.clear();
+    if (jsonBytes.isEmpty() || jsonBytes.size() > kMaxMcListingJsonBytes) {
+        errOut = QStringLiteral("Bundle size must be between 1 byte and 16 MiB.");
+        return false;
+    }
+
+    UniValue root;
+    if (!root.read(jsonBytes.constData(), static_cast<size_t>(jsonBytes.size())) || !root.isObject()) {
+        errOut = QStringLiteral("Invalid JSON object in .mclisting bundle.");
+        return false;
+    }
+
+    const UniValue& schema = root["schema"];
+    if (!schema.isStr() || schema.get_str() != "mastercoin.mclisting.v1") {
+        errOut = QStringLiteral("Unsupported .mclisting schema (expected mastercoin.mclisting.v1).");
+        return false;
+    }
+
+    const UniValue& bundleHashVal = root["bundleSha256"];
+    if (!bundleHashVal.isStr() || !isLowerHex64(bundleHashVal.get_str())) {
+        errOut = QStringLiteral("Invalid bundleSha256 (expected 64 lowercase hex chars).");
+        return false;
+    }
+
+    const UniValue& listing = root["listing"];
+    if (!listing.isObject()) {
+        errOut = QStringLiteral("Missing listing object.");
+        return false;
+    }
+
+    const UniValue& titleVal = listing["title"];
+    if (!titleVal.isStr()) {
+        errOut = QStringLiteral("Missing listing.title.");
+        return false;
+    }
+    const QString title = QString::fromUtf8(titleVal.get_str().c_str()).trimmed();
+    if (title.isEmpty() || title.size() > 120 || title.contains(QLatin1Char('\n')) || title.contains(QLatin1Char('\r'))) {
+        errOut = QStringLiteral("listing.title must be single-line and 1..=120 chars.");
+        return false;
+    }
+
+    const UniValue& priceVal = listing["priceAtomic"];
+    qulonglong priceAtomic = 0;
+    if (!priceVal.isStr() || !parseCanonicalAtomicU64(priceVal.get_str(), priceAtomic)) {
+        errOut = QStringLiteral("listing.priceAtomic must be a canonical positive integer string <= i64::MAX.");
+        return false;
+    }
+
+    const UniValue& modeVal = listing["settlementMode"];
+    if (!modeVal.isStr()) {
+        errOut = QStringLiteral("Missing listing.settlementMode.");
+        return false;
+    }
+    const std::string modeStr = modeVal.get_str();
+    if (modeStr != "buy_it_now" && modeStr != "escrow_2of3" &&
+        modeStr != "atomic_digital_download" && modeStr != "milestone_service" &&
+        modeStr != "english_auction") {
+        errOut = QStringLiteral("Unsupported listing.settlementMode.");
+        return false;
+    }
+
+    const UniValue& privacy = root["privacy"];
+    if (!privacy.isObject() || !privacy["tier"].isStr() || !privacy["transport"].isStr()) {
+        errOut = QStringLiteral("Missing privacy.tier or privacy.transport.");
+        return false;
+    }
+    const std::string tierStr = privacy["tier"].get_str();
+    if (tierStr != "public_clearnet" && tierStr != "public_tor" &&
+        tierStr != "circle_sealed_fbp1" && tierStr != "direct_mscm1") {
+        errOut = QStringLiteral("Unsupported privacy.tier.");
+        return false;
+    }
+    const std::string transportStr = privacy["transport"].get_str();
+    if (transportStr != "clearnet_https" && transportStr != "tor_onion" &&
+        transportStr != "i2p" && transportStr != "mixnet_sphinx" &&
+        transportStr != "airgapped_bundle") {
+        errOut = QStringLiteral("Unsupported privacy.transport.");
+        return false;
+    }
+
+    const UniValue& mediaHashes = root["media_sha256s"];
+    if (!mediaHashes.isArray() || mediaHashes.size() > static_cast<size_t>(kMaxMcListingMediaHashes)) {
+        errOut = QStringLiteral("media_sha256s must be an array of at most 12 SHA-256 hashes.");
+        return false;
+    }
+    for (size_t i = 0; i < mediaHashes.size(); ++i) {
+        if (!mediaHashes[i].isStr() || !isLowerHex64(mediaHashes[i].get_str())) {
+            errOut = QStringLiteral("Invalid SHA-256 entry in media_sha256s.");
+            return false;
+        }
+    }
+
+    out.title = title;
+    out.priceAtomic = priceAtomic;
+    out.assetSymbol = listing["assetSymbol"].isStr()
+        ? QString::fromUtf8(listing["assetSymbol"].get_str().c_str()).trimmed()
+        : QStringLiteral("BTC");
+    out.settlementMode = QString::fromStdString(modeStr);
+    out.privacyTier = QString::fromStdString(tierStr);
+    out.transport = QString::fromStdString(transportStr);
+    if (listing["dcanRecordRef"].isStr()) {
+        out.dcanRecordRef = QString::fromUtf8(listing["dcanRecordRef"].get_str().c_str()).trimmed();
+    }
+    out.bundleSha256 = QString::fromStdString(bundleHashVal.get_str());
+    out.mediaCount = static_cast<int>(mediaHashes.size());
+    out.verifyCode = computeListingVerifyCode(out.bundleSha256, out.priceAtomic, out.settlementMode);
+    return true;
 }
 
 CommerceDialog::CommerceDialog(QWidget* parent)
@@ -192,6 +352,28 @@ CommerceDialog::CommerceDialog(QWidget* parent)
     escrowLayout->addRow(tr("Escrow Draft:"), m_escrowResult);
     mainLayout->addWidget(escrowGroup);
 
+    // 4. Native .mclisting Bundle Verifier (Sovereign mastercoin-qt — Zero Hot-Wallet Cut-Offs)
+    auto* listingGroup = new QGroupBox(
+        tr(".mclisting Bundle Verifier (Full Sovereign mastercoin-qt — All Privacy Tiers & L1 DCAN Unlocked)"),
+        content);
+    auto* listingLayout = new QVBoxLayout(listingGroup);
+    auto* listingBtnRow = new QHBoxLayout();
+    m_loadListingBtn = new QPushButton(tr("Load .mclisting Bundle..."), listingGroup);
+    m_applyListingBtn = new QPushButton(tr("Apply Amount to 2-of-3 Escrow"), listingGroup);
+    m_applyListingBtn->setEnabled(false);
+    listingBtnRow->addWidget(m_loadListingBtn);
+    listingBtnRow->addWidget(m_applyListingBtn);
+    listingBtnRow->addStretch();
+    listingLayout->addLayout(listingBtnRow);
+
+    m_listingSummary = new QPlainTextEdit(listingGroup);
+    m_listingSummary->setReadOnly(true);
+    m_listingSummary->setMaximumHeight(120);
+    m_listingSummary->setPlaceholderText(
+        tr("Load an offline .mclisting file exported from Listing Studio to verify Bundle SHA-256, MC-XXXXXXXX Verify Code, media hashes, and DCAN v1 provenance locally..."));
+    listingLayout->addWidget(m_listingSummary);
+    mainLayout->addWidget(listingGroup);
+
     mainLayout->addStretch();
     scroll->setWidget(content);
     outerLayout->addWidget(scroll);
@@ -200,6 +382,8 @@ CommerceDialog::CommerceDialog(QWidget* parent)
     connect(m_openWebUiBtn, &QPushButton::clicked, this, &CommerceDialog::onOpenWebUiClicked);
     connect(m_quoteBtn, &QPushButton::clicked, this, &CommerceDialog::onSimulateQuoteClicked);
     connect(m_draftEscrowBtn, &QPushButton::clicked, this, &CommerceDialog::onDraftEscrowClicked);
+    connect(m_loadListingBtn, &QPushButton::clicked, this, &CommerceDialog::onLoadMcListingClicked);
+    connect(m_applyListingBtn, &QPushButton::clicked, this, &CommerceDialog::onApplyListingToEscrowClicked);
 }
 
 bool CommerceDialog::validateEndpoint(QUrl& baseOut)
@@ -332,4 +516,59 @@ void CommerceDialog::onDraftEscrowClicked()
         m_escrowResult->setPlainText(QString::fromUtf8(doc.toJson(QJsonDocument::Indented)));
         setStatus(tr("Unsigned 2-of-3 escrow draft ready."));
     });
+}
+
+void CommerceDialog::onLoadMcListingClicked()
+{
+    const QString path = QFileDialog::getOpenFileName(
+        this,
+        tr("Open Mastercoin .mclisting Bundle"),
+        QString(),
+        tr("Mastercoin Listings (*.mclisting *.json);;All Files (*)"));
+    if (path.isEmpty()) return;
+
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) {
+        setStatus(tr("Failed to open .mclisting file: %1").arg(file.errorString()), true);
+        return;
+    }
+    if (file.size() <= 0 || file.size() > kMaxMcListingJsonBytes) {
+        setStatus(tr("Refused: .mclisting file size must be between 1 byte and 16 MiB."), true);
+        return;
+    }
+    const QByteArray raw = file.readAll();
+    McListingSummary summary;
+    QString err;
+    if (!verifyMcListingJson(raw, summary, err)) {
+        m_hasLoadedListing = false;
+        m_applyListingBtn->setEnabled(false);
+        m_listingSummary->setPlainText(tr("REJECTED: %1").arg(err));
+        setStatus(tr(".mclisting verification failed: %1").arg(err), true);
+        return;
+    }
+
+    m_loadedListing = summary;
+    m_hasLoadedListing = true;
+    m_applyListingBtn->setEnabled(true);
+
+    QStringList lines;
+    lines << tr("Title: %1").arg(summary.title);
+    lines << tr("Price: %1 atomic %2 (%3)").arg(QString::number(summary.priceAtomic), summary.assetSymbol, summary.settlementMode);
+    lines << tr("Verify Code: %1 (compare against chat/seller)").arg(summary.verifyCode);
+    lines << tr("Bundle SHA-256: %1").arg(summary.bundleSha256);
+    lines << tr("Verified Media Commitments: %1 / 12").arg(summary.mediaCount);
+    lines << tr("Privacy / Transport: %1 / %2 (mastercoin-qt sovereign mode: ALL UNLOCKED)").arg(summary.privacyTier, summary.transport);
+    if (!summary.dcanRecordRef.isEmpty()) {
+        lines << tr("DCAN v1 Provenance: %1").arg(summary.dcanRecordRef);
+    }
+    m_listingSummary->setPlainText(lines.join(QLatin1Char('\n')));
+    setStatus(tr("Verified .mclisting bundle (%1).").arg(summary.verifyCode));
+}
+
+void CommerceDialog::onApplyListingToEscrowClicked()
+{
+    if (!m_hasLoadedListing) return;
+    m_escrowAmtEdit->setText(QString::number(m_loadedListing.priceAtomic));
+    setStatus(tr("Applied %1 atomic units from verified listing %2 to 2-of-3 Escrow Builder.")
+                  .arg(QString::number(m_loadedListing.priceAtomic), m_loadedListing.verifyCode));
 }

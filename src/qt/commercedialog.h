@@ -45,11 +45,37 @@ public:
                                               const QString& agentPk,
                                               const QString& mode);
 
+    /** Verified summary of a portable `.mclisting` (`mastercoin.mclisting.v1`) bundle. */
+    struct McListingSummary {
+        QString title;
+        qulonglong priceAtomic{0};
+        QString assetSymbol;
+        QString settlementMode;
+        QString privacyTier;
+        QString transport;
+        QString dcanRecordRef;
+        QString bundleSha256;
+        int mediaCount{0};
+        QString verifyCode;
+    };
+
+    /** Computes the cross-language `MC-XXXXXXXX` anti-impersonation verification code. */
+    static QString computeListingVerifyCode(const QString& bundleSha256,
+                                            qulonglong priceAtomic,
+                                            const QString& settlementMode);
+
+    /** Fail-closed parser and validator for `.mclisting` JSON bundles. */
+    static bool verifyMcListingJson(const QByteArray& jsonBytes,
+                                    McListingSummary& out,
+                                    QString& errOut);
+
 private Q_SLOTS:
     void onRefreshStatusClicked();
     void onOpenWebUiClicked();
     void onSimulateQuoteClicked();
     void onDraftEscrowClicked();
+    void onLoadMcListingClicked();
+    void onApplyListingToEscrowClicked();
 
 private:
     bool validateEndpoint(QUrl& baseOut);
@@ -77,6 +103,12 @@ private:
     QComboBox* m_escrowModeCombo{nullptr};
     QPushButton* m_draftEscrowBtn{nullptr};
     QPlainTextEdit* m_escrowResult{nullptr};
+
+    QPushButton* m_loadListingBtn{nullptr};
+    QPushButton* m_applyListingBtn{nullptr};
+    QPlainTextEdit* m_listingSummary{nullptr};
+    bool m_hasLoadedListing{false};
+    McListingSummary m_loadedListing;
 };
 
 #endif // BITCOIN_QT_COMMERCEDIALOG_H
