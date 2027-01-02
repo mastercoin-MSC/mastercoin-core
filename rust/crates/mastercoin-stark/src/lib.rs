@@ -62,6 +62,8 @@ pub mod sha256;
 #[cfg(feature = "prover")]
 pub mod verifier;
 #[cfg(feature = "prover")]
+pub mod verifier_mmcs;
+#[cfg(feature = "prover")]
 pub mod verifier_ood_eval;
 pub mod witness;
 
@@ -139,6 +141,16 @@ pub use recursive_sponge_air::{
 };
 #[cfg(feature = "prover")]
 pub use verifier::{verify_stark_proof, Plonky3PrivateVerifier};
+#[cfg(feature = "prover")]
+pub use verifier_mmcs::{
+    build_mmcs_verification_trace, padding_free_sponge_hash, verify_all_p3i3_mmcs_openings,
+    verify_mmcs_verification_witness, verify_p3i3_mmcs_with_query_indices,
+    verify_single_mmcs_opening, MmcsOpeningWitness, MmcsStepKind, MmcsTraceStep,
+    MmcsVerificationTrace, P3i3MmcsVerification, MMCS_LEAF_HASH_PERMS_PER_OPENING,
+    MMCS_LEAF_PREIMAGE_LENS, MMCS_MODE_LEAF_HASH, MMCS_MODE_MERKLE, MMCS_MODE_PAD,
+    MMCS_NUM_COMMIT_TREES, MMCS_NUM_INPUT_TREES, MMCS_NUM_TREES, MMCS_TOTAL_OPENINGS,
+    MMCS_TRACE_WIDTH, MMCS_TREE_DEPTHS, MMCS_TREE_INDEX_SHIFTS,
+};
 #[cfg(feature = "prover")]
 pub use verifier_ood_eval::{
     eval_batch_transfer_ood, eval_batch_transfer_ood_at_selectors, BATCH_TRANSFER_NUM_CONSTRAINTS,
