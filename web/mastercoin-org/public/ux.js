@@ -8,7 +8,7 @@
 
   var ITEMS = [
     { group: "Live Apps & Actions", title: "Open Web Wallet", sub: "Self-custodial PQ browser PWA (Signet)", href: "https://wallet.mastercoin.org/", keys: "wallet pwa smsc1 send receive balance" },
-    { group: "Live Apps & Actions", title: "Get Signet Test Coins", sub: "Free public Signet faucet for testing", href: "https://faucet.mastercoin.org/", keys: "faucet coins signet btc tb1" },
+    { group: "Live Apps & Actions", title: "Get Signet Test Coins", sub: "Free public Signet faucet for testing", href: "https://signet.mastercoin.org/faucet", keys: "faucet coins signet btc tb1" },
     { group: "Live Apps & Actions", title: "Signet Verifier", sub: "Inspect MCPT shielded proofs & PQSB spends", href: "https://signet.mastercoin.org/", keys: "verifier explorer proof stark qsb mcpt" },
     { group: "Live Apps & Actions", title: "Record Vault Demo", sub: "Client-side encrypted Bitcoin L1 anchoring", href: "https://records-demo.mastercoin.org/", keys: "records demo anchor vault ots" },
     { group: "Live Apps & Actions", title: "Download Mastercoin Core v24.1.0rc1", sub: "Signed binaries, SHA-256 sums & local verifier", href: "/download.html", keys: "download binary dmg exe linux mac windows sha256 release" },

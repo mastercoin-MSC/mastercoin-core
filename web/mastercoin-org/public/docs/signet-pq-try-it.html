@@ -76,7 +76,7 @@
       <a href="/status.html">Live Status</a>
       <span class="mobile-drawer-sep">Apps &amp; Live Networks</span>
       <a href="https://wallet.mastercoin.org/">Web Wallet →</a>
-      <a href="https://faucet.mastercoin.org/">Signet Faucet →</a>
+      <a href="https://signet.mastercoin.org/faucet">Signet Faucet →</a>
       <a href="https://signet.mastercoin.org/">Signet Verifier →</a>
       <a href="https://records-demo.mastercoin.org/">Record Vault Demo →</a>
     </div>
@@ -185,7 +185,7 @@ python3 contrib/mastercoin/tools/signet_pq_try_it.py --verify-txid &lt;64_HEX_SI
 <hr />
 <h2 id="step-by-step-manual-walkthrough">Step-by-Step Manual Walkthrough <a class="doc-h-anchor" href="#step-by-step-manual-walkthrough" aria-label="Permalink to Step-by-Step Manual Walkthrough">#</a></h2>
 <h3 id="step-1-get-free-public-signet-coins">Step 1 — Get Free Public Signet Coins <a class="doc-h-anchor" href="#step-1-get-free-public-signet-coins" aria-label="Permalink to Step 1 — Get Free Public Signet Coins">#</a></h3>
-<ol><li>Open the <strong>Mastercoin Public Signet Faucet</strong>: <strong>https://faucet.mastercoin.org/</strong></li><li>Paste any Signet <code>tb1...</code> address (for example, your <code>carrier_address</code> from Step 3 below) and claim <strong>50,000 Signet sats</strong> (drip limit: 50,000 sats per address/IP per 24h; zero real value). - <em>Tip for live Taproot STARK carriers:</em> A single ~239 KB Plonky3 Taproot commit/reveal pair needs ~160k–230k Signet sats (including 100k sats recycled back to your wallet as reveal change). If you are broadcasting multiple live Taproot pairs in one day, you can supplement with a public Signet faucet such as <code>https://signetfaucet.com/</code> or <code>https://alt.signetfaucet.com/</code>. - <em>Getting Test MSC (Property <code>#1</code>) on Signet:</em> Send a small amount of Signet sBTC (e.g. <code>0.002 sBTC</code>) from your P2PKH <code>shield_address</code> to the Signet/Testnet Exodus address <code>mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv</code> (100 Test MSC per 1 sBTC).</li></ol>
+<ol><li>Open the <strong>Mastercoin Public Signet Faucet</strong>: <strong>https://signet.mastercoin.org/faucet</strong></li><li>Paste any Signet <code>tb1...</code> address (for example, your <code>carrier_address</code> from Step 3 below) and claim <strong>50,000 Signet sats</strong> (drip limit: 50,000 sats per address/IP per 24h; zero real value). - <em>Tip for live Taproot STARK carriers:</em> A single ~239 KB Plonky3 Taproot commit/reveal pair needs ~160k–230k Signet sats (including 100k sats recycled back to your wallet as reveal change). If you are broadcasting multiple live Taproot pairs in one day, you can supplement with a public Signet faucet such as <code>https://signetfaucet.com/</code> or <code>https://alt.signetfaucet.com/</code>. - <em>Getting Test MSC (Property <code>#1</code>) on Signet:</em> Send a small amount of Signet sBTC (e.g. <code>0.002 sBTC</code>) from your P2PKH <code>shield_address</code> to the Signet/Testnet Exodus address <code>mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv</code> (100 Test MSC per 1 sBTC).</li></ol>
 <h3 id="step-2-generate-verify-two-tmsc1-quantum-shielded-addresses">Step 2 — Generate &amp; Verify Two <code>tmsc1...</code> Quantum-Shielded Addresses <a class="doc-h-anchor" href="#step-2-generate-verify-two-tmsc1-quantum-shielded-addresses" aria-label="Permalink to Step 2 — Generate &amp; Verify Two tmsc1... Quantum-Shielded Addresses">#</a></h3>
 <p>Build <code>mastercoin-shielded-wallet</code> (zero external <code>crates.io</code> dependencies):</p>
 <div class="doc-code-wrap"><div class="doc-code-lang">sh</div><pre><code>cargo build --manifest-path rust/Cargo.toml -p mastercoin-shielded --bin mastercoin-shielded-wallet</code></pre></div>
@@ -277,7 +277,7 @@ SENDER=./rust/target/debug/mastercoin-private-sender</code></pre></div>
             <h4>Live Apps</h4>
             <a href="https://wallet.mastercoin.org/">Web Wallet</a>
             <a href="https://signet.mastercoin.org/">Signet Verifier</a>
-            <a href="https://faucet.mastercoin.org/">Signet Faucet</a>
+            <a href="https://signet.mastercoin.org/faucet">Signet Faucet</a>
             <a href="https://records-demo.mastercoin.org/">Records Demo</a>
             <a href="/updates/feed.xml">Atom Feed</a>
           </div>

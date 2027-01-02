@@ -72,4 +72,11 @@ for (const doc of [
 assert.ok(html.includes("VERIFY-MILESTONES.md"), "Missing VERIFY-MILESTONES.md link in index.html");
 assert.ok(html.includes("SIGNET-MUSD-DEMO.md"), "Missing SIGNET-MUSD-DEMO.md link in index.html");
 
+// 5. Faucet lives under the signet host (moved from faucet.mastercoin.org)
+assert.ok(
+  html.includes("https://signet.mastercoin.org/faucet"),
+  "Faucet links must use https://signet.mastercoin.org/faucet"
+);
+assert.doesNotMatch(html, /faucet\.mastercoin\.org/, "Old faucet host must not be linked");
+
 console.log("mastercoin-signet smoke test: PASS");

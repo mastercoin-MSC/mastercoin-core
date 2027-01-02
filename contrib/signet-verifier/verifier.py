@@ -36,6 +36,7 @@ FAUCET_STATE = STATE_DIR + "/faucet-state.json"
 FAUCET_WALLET = os.environ.get("SIGNET_FAUCET_WALLET", "signet-faucet")
 FAUCET_REFILL_ADDRESS = os.environ.get("SIGNET_FAUCET_REFILL_ADDRESS", "").strip()
 FAUCET_REFILL_LABEL = "faucet-refill"
+FAUCET_PUBLIC_URL = "https://signet.mastercoin.org/faucet"
 DRIP_SATS = 50000
 WINDOW_S = 24 * 3600
 DAILY_CAP_SATS = 2000000
@@ -1478,6 +1479,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         try:
             if self.role == "faucet":
                 return self.faucet_post()
+            if self.role == "ui" and (urlparse(self.path).path.rstrip("/") or "/") in ("/faucet", "/faucet/claim"):
+                return self.faucet_post()
             self._send(405, {"error": "read-only API"})
         except Exception:
             self._send(500, {"ok": False, "error": "internal error"})
@@ -1549,6 +1552,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         return self._send(404, {"error": "not found"})
 
     def ui_get(self, p, u):
+        if p == "/faucet" or p.startswith("/faucet/"):
+            return self.faucet_get(p)
         if p == "/favicon.svg":
             return self._send(200, FAVICON_SVG, "image/svg+xml; charset=utf-8")
         if p == "/favicon.ico":
@@ -1570,6 +1575,11 @@ class ApiHandler(BaseHTTPRequestHandler):
         return self.headers.get("CF-Connecting-IP") or self.client_address[0]
 
     def faucet_get(self, p):
+        base_path = ""
+        if p == "/faucet":
+            base_path, p = "/faucet", "/"
+        elif p.startswith("/faucet/"):
+            base_path, p = "/faucet", p[len("/faucet"):] or "/"
         if p == "/favicon.svg":
             return self._send(200, FAVICON_SVG, "image/svg+xml; charset=utf-8")
         if p == "/favicon.ico":
@@ -1579,15 +1589,17 @@ class ApiHandler(BaseHTTPRequestHandler):
         if p == "/":
             qs = parse_qs(urlparse(self.path).query)
             prefill = (qs.get("address") or [""])[0].strip()
-            return self._send(200, faucet_html(prefill_address=prefill), "text/html; charset=utf-8")
+            return self._send(200, faucet_html(prefill_address=prefill, base_path=base_path), "text/html; charset=utf-8")
         if p == "/status":
             return self._send(200, faucet_status())
         return self._send(404, {"error": "not found"})
 
     def faucet_post(self):
         u = urlparse(self.path)
-        if u.path.rstrip("/") not in ("/claim", ""):
+        req_path = u.path.rstrip("/")
+        if req_path not in ("/claim", "", "/faucet", "/faucet/claim"):
             return self._send(404, {"error": "not found"})
+        base_path = "/faucet" if req_path.startswith("/faucet") else ""
         try:
             n = int(self.headers.get("Content-Length") or 0)
         except ValueError:
@@ -1609,7 +1621,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         code, res = faucet_claim(addr, self.client_ip())
         if "json" in ctype or "application/json" in self.headers.get("Accept", ""):
             return self._send(code, res)
-        return self._send(code, faucet_html(res), "text/html; charset=utf-8")
+        return self._send(code, faucet_html(res, base_path=base_path), "text/html; charset=utf-8")
 
 FAVICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Mastercoin Core Logo">
   <defs>
@@ -1704,7 +1716,9 @@ def _header_html(badge_label):
 <a href="https://records-demo.mastercoin.org/">Record Vault Demo →</a>
 </div></header>""" % html.escape(badge_label)
 
-def faucet_html(result=None, prefill_address=""):
+def faucet_html(result=None, prefill_address="", base_path=""):
+    if base_path not in ("", "/faucet"):
+        base_path = ""
     st = faucet_status()
     bal = st.get("wallet_balance_sats")
     bal_label = "{:,} sats".format(bal) if bal is not None else "Unavailable"
@@ -1737,14 +1751,14 @@ def faucet_html(result=None, prefill_address=""):
             msg = '<div class="result-banner result-err" role="alert"><strong>Request refused:</strong> %s</div>' % html.escape(result.get("error", "error"))
     if st["available"]:
         val_attr = (' value="%s"' % safe_prefill) if safe_prefill else ""
-        form = """<form class="faucet-form" method="post" action="/claim">
+        form = """<form class="faucet-form" method="post" action="%s/claim">
 <label class="field-label" for="faucet-addr">Public Bitcoin Signet address</label>
 <div class="claim-row">
 <input id="faucet-addr" name="address" placeholder="tb1q… or tb1p… Signet address"%s autocomplete="off" spellcheck="false" required>
 <button type="submit" class="btn btn-primary claim-btn">Claim %s Signet sats</button>
 </div>
 <p class="field-help">Signet coins go to public Bitcoin Signet <code>tb1…</code> addresses (such as the SegWit address in the Send tab of <a href="https://wallet.mastercoin.org/">wallet.mastercoin.org</a>). Private <code>smsc1…</code> addresses are wallet-side only and cannot receive faucet drips directly.</p>
-</form>""" % (val_attr, "{:,}".format(DRIP_SATS))
+</form>""" % (base_path, val_attr, "{:,}".format(DRIP_SATS))
     else:
         form = """<div class="result-banner result-warn" role="status">
 <strong>Faucet temporarily paused</strong>
@@ -1805,11 +1819,11 @@ def faucet_html(result=None, prefill_address=""):
     return """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="color-scheme" content="light dark"><meta name="theme-color" content="#005b99">
 <meta name="description" content="Free public Bitcoin Signet test sats for trying Mastercoin, Post-Quantum QSB spends, and Plonky3 STARK shielded transfers.">
-<link rel="canonical" href="https://faucet.mastercoin.org/">
+<link rel="canonical" href="https://signet.mastercoin.org/faucet">
 <meta property="og:type" content="website"><meta property="og:site_name" content="Mastercoin">
 <meta property="og:title" content="Mastercoin Public Signet Faucet">
 <meta property="og:description" content="Free Signet test sats for trying Mastercoin, Post-Quantum QSB spends, and shielded transfers on public Bitcoin Signet.">
-<meta property="og:url" content="https://faucet.mastercoin.org/">
+<meta property="og:url" content="https://signet.mastercoin.org/faucet">
 <meta property="og:image" content="https://mastercoin.org/og/faucet.png">
 <meta property="og:image:width" content="1200"><meta property="og:image:height" content="630">
 <meta name="twitter:card" content="summary_large_image">
@@ -2027,7 +2041,7 @@ UI_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta na
 </main>
 <footer class="footer"><div class="container footer-row">
 <span>Mastercoin Public Signet Verifier · Read-only verification</span>
-<div class="footer-links"><a href="https://mastercoin.org/">mastercoin.org</a><a href="https://signet-api.mastercoin.org/">API</a><a href="https://faucet.mastercoin.org/">Faucet</a><a href="https://mempool.space/signet">mempool.space/signet</a></div>
+<div class="footer-links"><a href="https://mastercoin.org/">mastercoin.org</a><a href="https://signet-api.mastercoin.org/">API</a><a href="https://signet.mastercoin.org/faucet">Faucet</a><a href="https://mempool.space/signet">mempool.space/signet</a></div>
 </div></footer>
 <script>
 const API="https://signet-api.mastercoin.org";

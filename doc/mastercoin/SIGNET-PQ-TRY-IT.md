@@ -51,7 +51,7 @@ python3 contrib/mastercoin/tools/signet_pq_try_it.py --verify-txid <64_HEX_SIGNE
 
 ### Step 1 — Get Free Public Signet Coins
 
-1. Open the **Mastercoin Public Signet Faucet**: **https://faucet.mastercoin.org/**
+1. Open the **Mastercoin Public Signet Faucet**: **https://signet.mastercoin.org/faucet**
 2. Paste any Signet `tb1...` address (for example, your `carrier_address` from Step 3 below) and claim **50,000 Signet sats** (drip limit: 50,000 sats per address/IP per 24h; zero real value).
    - *Tip for live Taproot STARK carriers:* A single ~239 KB Plonky3 Taproot commit/reveal pair needs ~160k–230k Signet sats (including 100k sats recycled back to your wallet as reveal change). If you are broadcasting multiple live Taproot pairs in one day, you can supplement with a public Signet faucet such as `https://signetfaucet.com/` or `https://alt.signetfaucet.com/`.
    - *Getting Test MSC (Property `#1`) on Signet:* Send a small amount of Signet sBTC (e.g. `0.002 sBTC`) from your P2PKH `shield_address` to the Signet/Testnet Exodus address `mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv` (100 Test MSC per 1 sBTC).

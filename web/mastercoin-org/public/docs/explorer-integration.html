@@ -76,7 +76,7 @@
       <a href="/status.html">Live Status</a>
       <span class="mobile-drawer-sep">Apps &amp; Live Networks</span>
       <a href="https://wallet.mastercoin.org/">Web Wallet →</a>
-      <a href="https://faucet.mastercoin.org/">Signet Faucet →</a>
+      <a href="https://signet.mastercoin.org/faucet">Signet Faucet →</a>
       <a href="https://signet.mastercoin.org/">Signet Verifier →</a>
       <a href="https://records-demo.mastercoin.org/">Record Vault Demo →</a>
     </div>
@@ -287,7 +287,7 @@ make -j&quot;$(nproc)&quot;</code></pre></div>
 <tr><td><code>V1_REGTEST</code></td><td><code>0x01</code></td><td>117</td><td><code>rmsc1qyqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9sqgszyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jctfw9uxyc8mq</code></td></tr></tbody></table></div>
 <p>(Lengths re-checked against these strings: mainnet is one character shorter because its HRP is 3 bytes, not 4.)</p>
 <h2 id="10-public-signet-verifier">10. Public Signet verifier <a class="doc-h-anchor" href="#10-public-signet-verifier" aria-label="Permalink to 10. Public Signet verifier">#</a></h2>
-<ul><li>Viewer: &lt;https://signet.mastercoin.org/&gt;</li><li>Read-only JSON API: &lt;https://signet-api.mastercoin.org/&gt; (endpoints include <code>/</code>, <code>/blocks/tip/height</code>, <code>/blocks/tip/hash</code>, <code>/tx/&lt;txid&gt;</code>, <code>/address/&lt;addr&gt;</code>, <code>/verify/&lt;txid&gt;</code>, <code>/summary</code>, <code>/health</code>)</li><li>Faucet: &lt;https://faucet.mastercoin.org/&gt;</li></ul>
+<ul><li>Viewer: &lt;https://signet.mastercoin.org/&gt;</li><li>Read-only JSON API: &lt;https://signet-api.mastercoin.org/&gt; (endpoints include <code>/</code>, <code>/blocks/tip/height</code>, <code>/blocks/tip/hash</code>, <code>/tx/&lt;txid&gt;</code>, <code>/address/&lt;addr&gt;</code>, <code>/verify/&lt;txid&gt;</code>, <code>/summary</code>, <code>/health</code>)</li><li>Faucet: &lt;https://signet.mastercoin.org/faucet&gt;</li></ul>
 <p>The verifier is a <strong>convenience viewer, not a consensus source</strong>. Treat its display of a verdict as what its node decided, not as the network rule.</p>
 <p>Dated observations (<strong>30 Dec 2026</strong>): the verifier's Mastercoin node was at block <strong>336596</strong> while the Signet tip was <strong>337435</strong>, so it can miss newer Mastercoin transactions. <code>/address</code> returns <strong>HTTP 500 for <code>smsc1</code> strings</strong>. These are point-in-time observations, not guarantees about later behaviour.</p>
 <h2 id="11-live-examples">11. Live examples <a class="doc-h-anchor" href="#11-live-examples" aria-label="Permalink to 11. Live examples">#</a></h2>
@@ -370,7 +370,7 @@ make -j&quot;$(nproc)&quot;</code></pre></div>
             <h4>Live Apps</h4>
             <a href="https://wallet.mastercoin.org/">Web Wallet</a>
             <a href="https://signet.mastercoin.org/">Signet Verifier</a>
-            <a href="https://faucet.mastercoin.org/">Signet Faucet</a>
+            <a href="https://signet.mastercoin.org/faucet">Signet Faucet</a>
             <a href="https://records-demo.mastercoin.org/">Records Demo</a>
             <a href="/updates/feed.xml">Atom Feed</a>
           </div>

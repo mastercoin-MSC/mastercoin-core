@@ -400,7 +400,7 @@ because its HRP is 3 bytes, not 4.)
 - Read-only JSON API: <https://signet-api.mastercoin.org/>
   (endpoints include `/`, `/blocks/tip/height`, `/blocks/tip/hash`,
   `/tx/<txid>`, `/address/<addr>`, `/verify/<txid>`, `/summary`, `/health`)
-- Faucet: <https://faucet.mastercoin.org/>
+- Faucet: <https://signet.mastercoin.org/faucet>
 
 The verifier is a **convenience viewer, not a consensus source**. Treat its
 display of a verdict as what its node decided, not as the network rule.
