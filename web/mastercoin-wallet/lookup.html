@@ -13,17 +13,22 @@
 <body>
   <div class="app" id="app-lookup">
     <header class="topbar">
-      <div class="brand">
+      <a class="brand brand-link" href="https://mastercoin.org/" aria-label="Mastercoin home">
         <span class="logo-mark" aria-hidden="true">
-          <img src="./favicon.svg" alt="" width="32" height="32" />
+          <img src="./favicon.svg" alt="" width="30" height="30" />
         </span>
         <div>
           <h1>Mastercoin</h1>
           <p class="brand-sub">Read-only balance lookup</p>
         </div>
-      </div>
+      </a>
+      <nav class="topbar-nav" aria-label="Ecosystem">
+        <a href="https://mastercoin.org/">mastercoin.org</a>
+        <a href="https://faucet.mastercoin.org/" target="_blank" rel="noopener">Faucet</a>
+        <a href="https://signet.mastercoin.org/" target="_blank" rel="noopener">Signet</a>
+      </nav>
       <div class="topbar-actions">
-        <a class="text-btn" href="./index.html">Back to wallet</a>
+        <a class="btn secondary" href="./index.html">Back to wallet</a>
       </div>
     </header>
 
@@ -44,6 +49,18 @@
         <div id="lookup-results" class="lookup-results hidden"></div>
       </section>
     </main>
+    <footer class="wallet-footer">
+      <div class="wallet-footer-inner">
+        <span>Mastercoin · Read-only balance lookup</span>
+        <nav aria-label="Mastercoin network">
+          <a href="https://mastercoin.org/">mastercoin.org</a>
+          <a href="./index.html">Web Wallet</a>
+          <a href="https://faucet.mastercoin.org/" target="_blank" rel="noopener">Signet Faucet</a>
+          <a href="https://signet.mastercoin.org/" target="_blank" rel="noopener">Signet Verifier</a>
+          <a href="https://records-demo.mastercoin.org/" target="_blank" rel="noopener">Records Demo</a>
+        </nav>
+      </div>
+    </footer>
   </div>
   <script type="module" src="./lookup.js"></script>
 </body>

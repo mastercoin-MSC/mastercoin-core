@@ -1519,6 +1519,10 @@ class ApiHandler(BaseHTTPRequestHandler):
         return self._send(404, {"error": "not found"})
 
     def ui_get(self, p, u):
+        if p == "/favicon.svg":
+            return self._send(200, FAVICON_SVG, "image/svg+xml; charset=utf-8")
+        if p == "/favicon.ico":
+            return self._send(204, b"", "image/x-icon")
         if p == "/" or p.startswith("/tx/") or p.startswith("/address/") or p in ("/index.html",):
             try:
                 with open(STATE_DIR + "/index.html", encoding="utf-8") as f:
@@ -1536,6 +1540,10 @@ class ApiHandler(BaseHTTPRequestHandler):
         return self.headers.get("CF-Connecting-IP") or self.client_address[0]
 
     def faucet_get(self, p):
+        if p == "/favicon.svg":
+            return self._send(200, FAVICON_SVG, "image/svg+xml; charset=utf-8")
+        if p == "/favicon.ico":
+            return self._send(204, b"", "image/x-icon")
         if p == "/health":
             return self._send(200, faucet_status())
         if p == "/":
@@ -1571,58 +1579,319 @@ class ApiHandler(BaseHTTPRequestHandler):
             return self._send(code, res)
         return self._send(code, faucet_html(res), "text/html; charset=utf-8")
 
+FAVICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Mastercoin Core Logo">
+  <defs>
+    <radialGradient id="coin-bg" cx="34%" cy="24%" r="82%" fx="30%" fy="20%">
+      <stop offset="0%" stop-color="#0A9FE3"/>
+      <stop offset="48%" stop-color="#0066AC"/>
+      <stop offset="100%" stop-color="#002D69"/>
+    </radialGradient>
+    <linearGradient id="rim-bevel" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#6DD5FA" stop-opacity="0.55"/>
+      <stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#001233" stop-opacity="0.55"/>
+    </linearGradient>
+    <linearGradient id="emblem-white" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#EAF4FC"/>
+    </linearGradient>
+    <filter id="emblem-shadow" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#00183D" flood-opacity="0.32"/>
+    </filter>
+  </defs>
+  <circle cx="256" cy="256" r="244" fill="url(#coin-bg)"/>
+  <circle cx="256" cy="256" r="242" fill="none" stroke="url(#rim-bevel)" stroke-width="4"/>
+  <circle cx="256" cy="256" r="212" fill="none" stroke="url(#emblem-white)" stroke-width="10" filter="url(#emblem-shadow)"/>
+  <g fill="url(#emblem-white)" filter="url(#emblem-shadow)">
+    <path d="M 206 134 L 104 336 L 178.68 318.82 A 84 84 0 0 1 238.54 203.84 Z"/>
+    <path d="M 306 134 L 273.46 203.84 A 84 84 0 0 1 333.32 318.82 L 408 336 Z"/>
+    <circle cx="256" cy="286" r="61"/>
+  </g>
+</svg>"""
+
+CHROME_JS = """(function(){
+  var r=document.documentElement;
+  var m=window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)');
+  function read(){try{var v=localStorage.getItem('mastercoin-org-theme');if(v==='light'||v==='dark')return v;}catch(e){}return null;}
+  function isDark(){var cur=r.getAttribute('data-theme');if(cur==='dark')return true;if(cur==='light')return false;return m&&m.matches;}
+  var s=read();if(s)r.setAttribute('data-theme',s);
+  document.addEventListener('DOMContentLoaded',function(){
+    var bt=document.getElementById('btn-theme');
+    if(bt)bt.addEventListener('click',function(){
+      var next=isDark()?'light':'dark';
+      r.setAttribute('data-theme',next);
+      try{localStorage.setItem('mastercoin-org-theme',next);}catch(e){}
+    });
+    var bm=document.getElementById('btn-menu');
+    var dr=document.getElementById('mobile-drawer');
+    if(bm&&dr){
+      bm.addEventListener('click',function(){var open=dr.classList.toggle('open');bm.setAttribute('aria-expanded',String(open));});
+      dr.querySelectorAll('a').forEach(function(a){a.addEventListener('click',function(){dr.classList.remove('open');bm.setAttribute('aria-expanded','false');});});
+      document.addEventListener('keydown',function(e){if(e.key==='Escape'&&dr.classList.contains('open')){dr.classList.remove('open');bm.setAttribute('aria-expanded','false');bm.focus();}});
+    }
+  });
+})();"""
+
+def _header_html(badge_label):
+    return """<header class="nav-wrap"><div class="container"><nav class="nav" aria-label="Primary navigation">
+<a class="brand" href="https://mastercoin.org/"><img class="brand-mark" src="/favicon.svg" alt="Mastercoin emblem" width="32" height="32"><span>Mastercoin</span><span class="brand-env">%s</span></a>
+<div class="nav-links">
+<a href="https://mastercoin.org/">Overview</a>
+<a href="https://wallet.mastercoin.org/" target="_blank" rel="noopener">Web Wallet</a>
+<a href="https://signet.mastercoin.org/" target="_blank" rel="noopener">Signet Verifier</a>
+<a href="https://records-demo.mastercoin.org/" target="_blank" rel="noopener">Records</a>
+</div>
+<div class="nav-actions">
+<button type="button" class="icon-btn" id="btn-theme" aria-label="Switch color theme" title="Switch color theme">
+<svg class="icon-sun" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2.5v2M12 19.5v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2.5 12h2M19.5 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path></svg>
+<svg class="icon-moon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M15.2 3.2A8.8 8.8 0 1 0 20.8 15 7 7 0 0 1 15.2 3.2z"></path></svg>
+</button>
+<a class="btn btn-secondary nav-cta" href="https://signet.mastercoin.org/" target="_blank" rel="noopener">Open Verifier</a>
+<button type="button" class="icon-btn menu-toggle" id="btn-menu" aria-label="Toggle menu" aria-expanded="false" aria-controls="mobile-drawer">
+<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"></path></svg>
+</button>
+</div>
+</nav></div>
+<div class="mobile-drawer" id="mobile-drawer">
+<a href="https://mastercoin.org/">mastercoin.org</a>
+<a href="https://wallet.mastercoin.org/" target="_blank" rel="noopener">Web Wallet →</a>
+<a href="https://signet.mastercoin.org/" target="_blank" rel="noopener">Signet Verifier →</a>
+<a href="https://records-demo.mastercoin.org/" target="_blank" rel="noopener">Record Vault Demo →</a>
+</div></header>""" % html.escape(badge_label)
+
 def faucet_html(result=None):
     st = faucet_status()
     bal = st.get("wallet_balance_sats")
+    bal_label = "{:,} sats".format(bal) if bal is not None else "Unavailable"
     msg = ""
     if result is not None:
         if result.get("ok"):
-            msg = '<div class="ok">Sent %s Signet sats to %s.<br>txid: <a href="%s">%s</a></div>' % (
-                result["amount_sats"], html.escape(result["address"]), html.escape(result["explorer"]), html.escape(result["txid"]))
+            txid = str(result.get("txid", ""))
+            mempool_url = "https://mempool.space/signet/tx/" + html.escape(txid)
+            msg = (
+                '<div class="result-banner result-ok" role="status">'
+                '<strong>Sent %s Signet sats</strong>'
+                '<div>Recipient: <code>%s</code></div>'
+                '<div>Transaction: <a href="%s" target="_blank" rel="noopener"><code>%s</code></a></div>'
+                '<div class="result-links">'
+                '<a href="%s" target="_blank" rel="noopener">Verify on Signet Explorer →</a>'
+                '<a href="%s" target="_blank" rel="noopener">Cross-check on mempool.space →</a>'
+                '</div></div>'
+            ) % (
+                "{:,}".format(int(result["amount_sats"])),
+                html.escape(result["address"]),
+                html.escape(result["explorer"]),
+                html.escape(txid),
+                html.escape(result["explorer"]),
+                mempool_url,
+            )
         else:
-            msg = '<div class="err">%s</div>' % html.escape(result.get("error", "error"))
+            msg = '<div class="result-banner result-err" role="alert"><strong>Request refused:</strong> %s</div>' % html.escape(result.get("error", "error"))
     if st["available"]:
-        form = """<form method="post" action="/claim"><input name="address" placeholder="tb1... Signet address" required><button>Claim %d Signet sats</button></form>""" % DRIP_SATS
+        form = """<form class="faucet-form" method="post" action="/claim">
+<label class="field-label" for="faucet-addr">Public Bitcoin Signet address</label>
+<div class="claim-row">
+<input id="faucet-addr" name="address" placeholder="tb1q… or tb1p… Signet address" autocomplete="off" spellcheck="false" required>
+<button type="submit" class="btn btn-primary claim-btn">Claim %s Signet sats</button>
+</div>
+<p class="field-help">Signet coins go to public Bitcoin Signet <code>tb1…</code> addresses (such as the SegWit address in the Send tab of <a href="https://wallet.mastercoin.org/" target="_blank" rel="noopener">wallet.mastercoin.org</a>). Private <code>smsc1…</code> addresses are wallet-side only and cannot receive faucet drips directly.</p>
+</form>""" % "{:,}".format(DRIP_SATS)
     else:
-        form = """<p class="err">The faucet is paused right now (low balance or daily cap reached).</p>
-        <p>You can get free public Signet coins from public faucets instead:</p>
-        <ul><li><a href="https://signetfaucet.com/">signetfaucet.com</a></li><li><a href="https://alt.signetfaucet.com/">alt.signetfaucet.com</a></li></ul>"""
-    return """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Mastercoin Public Signet Faucet</title><style>%s</style></head><body><main>
-<h1>Mastercoin Public Signet Faucet</h1>
-<p class="muted">Free <b>public Bitcoin Signet</b> coins for testing Mastercoin, QSB and shielded transactions. Signet coins have no value. Mainnet is never used.</p>
+        form = """<div class="result-banner result-warn" role="status">
+<strong>Faucet temporarily paused</strong>
+<p>The faucet is paused right now (low balance or daily cap reached). You can get free public Signet coins from these public faucets instead:</p>
+<div class="result-links">
+<a href="https://signetfaucet.com/" target="_blank" rel="noopener">signetfaucet.com →</a>
+<a href="https://alt.signetfaucet.com/" target="_blank" rel="noopener">alt.signetfaucet.com →</a>
+</div></div>"""
+    return """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="light dark"><meta name="theme-color" content="#005b99">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<title>Mastercoin Public Signet Faucet</title><style>%s</style><script>%s</script></head><body>
+%s
+<main class="container faucet-main">
+<section class="hero">
+<p class="kicker">Public Bitcoin Signet · Zero Real Value</p>
+<h1>Mastercoin Signet Faucet</h1>
+<p class="hero-lede">Free test coins for trying Mastercoin, Post-Quantum QSB spends, and Plonky3 STARK shielded transfers on public Bitcoin Signet. Mainnet is never used.</p>
+</section>
+<section class="stats-grid stats-3" aria-label="Faucet limits and balance">
+<div class="stat-card"><div class="stat-label">Drip per 24h</div><div class="stat-value">%s sats</div><div class="stat-sub">Per address or IP</div></div>
+<div class="stat-card"><div class="stat-label">Daily Cap</div><div class="stat-value">%s sats</div><div class="stat-sub">Network-wide limit</div></div>
+<div class="stat-card"><div class="stat-label">Wallet Balance</div><div class="stat-value">%s</div><div class="stat-sub">%s</div></div>
+</section>
+<section class="card claim-card" aria-label="Claim Signet sats">
 %s
 %s
-<p class="muted">Drip: %s sats per address/IP per 24h. Daily cap: %s sats. Wallet balance: %s sats.</p>
-<p><a href="https://signet.mastercoin.org/">Open the Mastercoin Public Signet Verifier</a></p>
-</main></body></html>""" % (CSS, msg, form, "{:,}".format(DRIP_SATS), "{:,}".format(DAILY_CAP_SATS), "{:,}".format(bal) if bal is not None else "?")
+</section>
+<section class="steps-grid" aria-label="Three-step Signet workflow">
+<a class="step-card" href="https://wallet.mastercoin.org/" target="_blank" rel="noopener"><span class="kicker">01 · Create Wallet</span><strong>Open Web Wallet</strong><span>Generate a self-custodial browser wallet and copy your Signet <code>tb1…</code> receive address.</span></a>
+<div class="step-card step-card-active"><span class="kicker">02 · Fund Wallet</span><strong>Claim Test Sats</strong><span>Request %s free Signet sats above to test transactions without CLI setup.</span></div>
+<a class="step-card" href="https://signet.mastercoin.org/" target="_blank" rel="noopener"><span class="kicker">03 · Verify Live</span><strong>Inspect on Signet</strong><span>Look up your transaction, Class C payloads, QSB spends, and shielded proofs.</span></a>
+</section>
+</main>
+<footer class="footer"><div class="container footer-row">
+<span>Mastercoin Public Signet Faucet · Testnet coins have no value</span>
+<div class="footer-links">
+<a href="https://mastercoin.org/">mastercoin.org</a>
+<a href="https://wallet.mastercoin.org/" target="_blank" rel="noopener">Web Wallet</a>
+<a href="https://signet.mastercoin.org/" target="_blank" rel="noopener">Signet Verifier</a>
+<a href="https://records-demo.mastercoin.org/" target="_blank" rel="noopener">Records Demo</a>
+<a href="https://mempool.space/signet" target="_blank" rel="noopener">mempool.space/signet</a>
+</div></div></footer>
+</body></html>""" % (
+        CSS,
+        CHROME_JS,
+        _header_html("Faucet"),
+        "{:,}".format(DRIP_SATS),
+        "{:,}".format(DAILY_CAP_SATS),
+        html.escape(bal_label),
+        "Available now" if st["available"] else "Paused",
+        msg,
+        form,
+        "{:,}".format(DRIP_SATS),
+    )
 
 CSS = """
-body{font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;background:#0f1419;color:#e6e6e6;margin:0}
-main{max-width:1040px;margin:0 auto;padding:24px}
-h1{font-size:26px;margin:0 0 4px}h2{font-size:18px;margin:22px 0 8px;color:#f5a623}
-a{color:#6cb6ff;text-decoration:none}a:hover{text-decoration:underline}
-.muted{color:#9aa4ad}.card{background:#1a2129;border:1px solid #2b353f;border-radius:10px;padding:14px 16px;margin:10px 0}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px}
-.stat{font-size:22px;font-weight:600}
-input{width:70%;padding:10px;border-radius:8px;border:1px solid #3a4652;background:#0f1419;color:#e6e6e6;font-size:15px}
-button{padding:10px 16px;border-radius:8px;border:0;background:#f5a623;color:#111;font-weight:600;cursor:pointer;font-size:15px}
-table{width:100%;border-collapse:collapse;font-size:13px}td,th{border-bottom:1px solid #2b353f;padding:5px 6px;text-align:left;vertical-align:top;word-break:break-all}
-pre{white-space:pre-wrap;word-break:break-all;background:#0b0f13;padding:10px;border-radius:8px;font-size:12px}
-.ok{color:#5dd39e}.err{color:#ff6b6b}.tag{display:inline-block;padding:2px 8px;border-radius:10px;background:#2b353f;font-size:12px;margin-right:6px}
-code{font-family:ui-monospace,Menlo,Consolas,monospace}
+:root,[data-theme="light"]{
+  color-scheme:light;
+  --bg:#f4f7fa;--bg-glow:rgba(0,91,153,0.08);--sheet:#ffffff;--sheet-2:#f7fafc;
+  --ink:#0b1926;--muted:#4b6174;--line:#d6e1ea;--line-strong:#b6c8d7;
+  --brand:#005b99;--brand-2:#0a78c4;--brand-ink:#ffffff;--brand-soft:rgba(0,91,153,0.08);
+  --accent:#0066ac;--ok:#127051;--ok-soft:rgba(18,112,81,0.11);
+  --warn:#a14b07;--warn-soft:rgba(180,83,9,0.1);--err:#b91c1c;--err-soft:rgba(185,28,28,0.09);
+  --code-bg:#08131d;--code-ink:#eaf2f8;
+  --shadow-sm:0 1px 2px rgba(8,22,36,0.05);--shadow-md:0 10px 28px rgba(8,22,36,0.08),0 1px 2px rgba(8,22,36,0.04);
+  --radius-sm:6px;--radius-md:10px;--radius-lg:14px;
+  --font-sans:"Inter",-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",sans-serif;
+  --font-mono:ui-monospace,"SFMono-Regular",Menlo,Monaco,Consolas,monospace;
+}
+[data-theme="dark"]{
+  color-scheme:dark;
+  --bg:#070c12;--bg-glow:rgba(10,120,196,0.16);--sheet:#0e1620;--sheet-2:#131f2d;
+  --ink:#eef4f9;--muted:#93a8ba;--line:#1d2c3c;--line-strong:#2b4156;
+  --brand:#0a78c4;--brand-2:#1f95e3;--brand-ink:#f8fbff;--brand-soft:rgba(10,120,196,0.16);
+  --accent:#38bdf8;--ok:#34d399;--ok-soft:rgba(52,211,153,0.13);
+  --warn:#f5b942;--warn-soft:rgba(245,158,11,0.13);--err:#f87171;--err-soft:rgba(248,113,113,0.13);
+  --code-bg:#050a0f;--code-ink:#eef4f9;
+  --shadow-sm:0 1px 3px rgba(0,0,0,0.36);--shadow-md:0 14px 34px rgba(0,0,0,0.46),inset 0 1px 0 rgba(255,255,255,0.045);
+}
+@media (prefers-color-scheme:dark){
+  :root:not([data-theme="light"]){
+    color-scheme:dark;
+    --bg:#070c12;--bg-glow:rgba(10,120,196,0.16);--sheet:#0e1620;--sheet-2:#131f2d;
+    --ink:#eef4f9;--muted:#93a8ba;--line:#1d2c3c;--line-strong:#2b4156;
+    --brand:#0a78c4;--brand-2:#1f95e3;--brand-ink:#f8fbff;--brand-soft:rgba(10,120,196,0.16);
+    --accent:#38bdf8;--ok:#34d399;--ok-soft:rgba(52,211,153,0.13);
+    --warn:#f5b942;--warn-soft:rgba(245,158,11,0.13);--err:#f87171;--err-soft:rgba(248,113,113,0.13);
+    --code-bg:#050a0f;--code-ink:#eef4f9;
+    --shadow-sm:0 1px 3px rgba(0,0,0,0.36);--shadow-md:0 14px 34px rgba(0,0,0,0.46),inset 0 1px 0 rgba(255,255,255,0.045);
+  }
+}
+*,*::before,*::after{box-sizing:border-box}
+html{background:var(--bg);color:var(--ink);font-family:var(--font-sans);font-size:15px;line-height:1.55;-webkit-font-smoothing:antialiased}
+body{margin:0;min-height:100vh;display:flex;flex-direction:column;background:radial-gradient(ellipse 75% 42% at 50% -10%,var(--bg-glow),transparent 70%),var(--bg);color:var(--ink)}
+a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline;text-underline-offset:3px}
+code{font-family:var(--font-mono);font-size:0.86em}
+.container{width:min(1120px,calc(100% - 2.5rem));margin:0 auto}
+.faucet-main{width:min(820px,calc(100% - 2.5rem));flex:1;padding-bottom:48px}
+.ui-main{flex:1;padding-bottom:44px}
+.nav-wrap{position:sticky;top:0;z-index:40;background:color-mix(in srgb,var(--bg) 86%,transparent);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);border-bottom:1px solid var(--line)}
+.nav{display:flex;align-items:center;justify-content:space-between;gap:16px;height:64px}
+.brand{display:inline-flex;align-items:center;gap:10px;color:var(--ink);font-weight:700;font-size:1.06rem;letter-spacing:-.035em;text-decoration:none;white-space:nowrap}
+.brand:hover{text-decoration:none;color:var(--accent)}
+.brand-mark{width:32px;height:32px;border-radius:50%;display:block}
+.brand-env{font-family:var(--font-mono);font-size:.68rem;font-weight:700;letter-spacing:.08em;text-transform:uppercase;padding:3px 8px;border-radius:var(--radius-sm);background:var(--brand-soft);color:var(--accent)}
+.nav-links{display:flex;align-items:center;gap:6px}
+.nav-links a{color:var(--muted);font-size:.9rem;font-weight:500;padding:6px 10px;border-radius:var(--radius-sm);white-space:nowrap}
+.nav-links a:hover{color:var(--ink);background:var(--brand-soft);text-decoration:none}
+.nav-actions{display:flex;align-items:center;gap:8px}
+.icon-btn{width:40px;height:40px;border-radius:var(--radius-sm);border:1px solid var(--line);background:var(--sheet);color:var(--ink);display:inline-grid;place-items:center;cursor:pointer}
+.icon-btn:hover{border-color:var(--line-strong);background:var(--sheet-2)}
+.icon-moon{display:none}[data-theme="dark"] .icon-sun{display:none}[data-theme="dark"] .icon-moon{display:block}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]) .icon-sun{display:none}:root:not([data-theme="light"]) .icon-moon{display:block}}
+.menu-toggle{display:none}
+.mobile-drawer{display:none;border-top:1px solid var(--line);background:var(--sheet);padding:10px 20px 18px;box-shadow:var(--shadow-md)}
+.mobile-drawer.open{display:block}
+.mobile-drawer a{display:flex;align-items:center;min-height:44px;padding:8px 6px;font-weight:600;color:var(--ink);border-bottom:1px solid var(--line)}
+.mobile-drawer a:last-child{border-bottom:0}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:42px;padding:9px 18px;border-radius:var(--radius-sm);font:600 .92rem/1 var(--font-sans);border:1px solid transparent;cursor:pointer;white-space:nowrap;text-decoration:none}
+.btn:hover{text-decoration:none}
+.btn-primary{background:var(--brand);color:var(--brand-ink);box-shadow:var(--shadow-sm)}.btn-primary:hover{background:var(--brand-2)}
+.btn-secondary{background:var(--sheet);color:var(--ink);border-color:var(--line-strong)}.btn-secondary:hover{border-color:var(--brand);background:var(--sheet-2)}
+.hero{padding:44px 0 24px}
+.kicker{font-family:var(--font-mono);font-size:.72rem;font-weight:700;letter-spacing:.09em;text-transform:uppercase;color:var(--accent);margin:0 0 10px}
+h1{font-size:clamp(2rem,4vw,2.75rem);line-height:1.08;letter-spacing:-.04em;margin:0 0 12px}
+h2{font-size:1.2rem;margin:24px 0 10px;letter-spacing:-.02em}
+.hero-lede{margin:0;color:var(--muted);font-size:1.02rem;line-height:1.6;max-width:62ch}
+.stats-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:14px;margin-bottom:20px}
+.stat-card,.card{background:var(--sheet);border:1px solid var(--line);border-radius:var(--radius-md);padding:18px 20px;box-shadow:var(--shadow-sm)}
+.card{border-radius:var(--radius-lg);padding:24px;box-shadow:var(--shadow-md);margin-bottom:20px}
+.stat-label{font-family:var(--font-mono);font-size:.7rem;font-weight:600;text-transform:uppercase;letter-spacing:.07em;color:var(--muted);margin-bottom:6px}
+.stat-value{font-size:1.38rem;font-weight:700;letter-spacing:-.03em;font-variant-numeric:tabular-nums}
+.stat-sub{font-size:.82rem;color:var(--muted);margin-top:4px}
+.field-label{display:block;font-size:.88rem;font-weight:600;margin-bottom:8px;color:var(--ink)}
+.claim-row{display:flex;gap:10px;align-items:stretch}
+input{flex:1;min-width:0;min-height:46px;padding:10px 14px;border-radius:var(--radius-sm);border:1px solid var(--line-strong);background:var(--sheet-2);color:var(--ink);font-family:var(--font-mono);font-size:.92rem}
+input::placeholder{font-family:var(--font-sans);color:var(--muted)}
+input:focus{outline:2px solid var(--brand-2);outline-offset:1px;border-color:var(--brand-2);background:var(--sheet)}
+.claim-btn{min-height:46px;padding:0 22px}
+.field-help{margin:12px 0 0;font-size:.84rem;color:var(--muted);line-height:1.55}
+.result-banner{padding:14px 16px;border-radius:var(--radius-sm);margin-bottom:16px;border:1px solid transparent;font-size:.9rem;line-height:1.55;word-break:break-word}
+.result-banner p{margin:6px 0 8px}
+.result-ok{background:var(--ok-soft);border-color:color-mix(in srgb,var(--ok) 35%,transparent);color:var(--ink)}
+.result-ok strong{color:var(--ok)}
+.result-err{background:var(--err-soft);border-color:color-mix(in srgb,var(--err) 35%,transparent);color:var(--err)}
+.result-warn{background:var(--warn-soft);border-color:color-mix(in srgb,var(--warn) 35%,transparent);color:var(--ink)}
+.result-warn strong{color:var(--warn)}
+.result-links{display:flex;flex-wrap:wrap;gap:8px 18px;margin-top:8px;font-weight:600;font-size:.86rem}
+.steps-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;margin-top:4px}
+.step-card{display:flex;flex-direction:column;gap:5px;padding:18px;border-radius:var(--radius-md);background:var(--sheet);border:1px solid var(--line);box-shadow:var(--shadow-sm);color:var(--ink);text-decoration:none;transition:border-color .15s ease,transform .14s ease}
+.step-card:hover{text-decoration:none;border-color:var(--brand-2);transform:translateY(-1px)}
+.step-card-active{border-color:var(--brand-2);background:var(--brand-soft)}
+.step-card-active:hover{transform:none}
+.step-card strong{font-size:.98rem;letter-spacing:-.02em}
+.step-card span:last-child{font-size:.84rem;color:var(--muted);line-height:1.48}
+.muted{color:var(--muted)}.ok{color:var(--ok)}.err{color:var(--err)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin-bottom:18px}
+.stat{font-size:1.35rem;font-weight:700;font-variant-numeric:tabular-nums}
+table{width:100%;border-collapse:collapse;font-size:.84rem}td,th{border-bottom:1px solid var(--line);padding:7px 8px;text-align:left;vertical-align:top;word-break:break-all}
+pre{white-space:pre-wrap;word-break:break-all;background:var(--code-bg);color:var(--code-ink);padding:12px;border-radius:var(--radius-sm);font-size:.78rem;overflow-x:auto}
+.footer{border-top:1px solid var(--line);background:var(--sheet);padding:22px 0 32px;color:var(--muted);font-size:.84rem;margin-top:auto}
+.footer-row{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px 20px}
+.footer-links{display:flex;flex-wrap:wrap;gap:8px 18px}
+.footer-links a{color:var(--muted);font-weight:500}.footer-links a:hover{color:var(--accent)}
+@media (max-width:860px){.nav-links,.nav-cta{display:none}.menu-toggle{display:inline-grid}}
+@media (max-width:680px){
+  .container,.faucet-main{width:calc(100% - 1.5rem)}
+  .hero{padding:32px 0 20px}
+  .claim-row{flex-direction:column}
+  .claim-btn{width:100%}
+  .steps-grid{grid-template-columns:1fr}
+  .card{padding:18px}
+}
 """
 
-UI_HTML = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Mastercoin Public Signet Verifier</title><style>%s</style></head><body><main>
+UI_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="light dark"><meta name="theme-color" content="#005b99">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<title>Mastercoin Public Signet Verifier</title><style>%s</style><script>%s</script></head><body>
+%s
+<main class="container ui-main">
+<section class="hero">
+<p class="kicker">Public Bitcoin Signet · Mastercoin Core #767</p>
 <h1>Mastercoin Public Signet Verifier</h1>
-<p class="muted">Verify transactions on <b>public Bitcoin Signet</b>: David &amp; Bernardo Johnston's QSB spends, Mastercoin #767 shielded MSC transactions, and your own Signet transactions and addresses. Data is read from a local public Signet node; Mastercoin-layer decoding comes from Mastercoin Core (#767).</p>
+<p class="hero-lede">Verify transactions on <b>public Bitcoin Signet</b>: David &amp; Bernardo Johnston's QSB spends, Mastercoin #767 shielded MSC transactions, and your own Signet transactions and addresses. Data is read from a local public Signet node; Mastercoin-layer decoding comes from Mastercoin Core (#767).</p>
+</section>
 <div class="grid" id="stats"></div>
-<form id="f" class="card" onsubmit="return go(event)"><input id="q" placeholder="Paste any public Signet txid or address" autocomplete="off"> <button>Verify</button></form>
+<form id="f" class="card" onsubmit="return go(event)"><div class="claim-row"><input id="q" placeholder="Paste any public Signet txid or address" autocomplete="off"><button type="submit" class="btn btn-primary claim-btn">Verify</button></div></form>
 <div id="featured"></div>
 <div id="out"></div>
-<p class="muted">API: <a href="https://signet-api.mastercoin.org/">signet-api.mastercoin.org</a> &middot; Faucet: <a href="https://faucet.mastercoin.org/">faucet.mastercoin.org</a> &middot; Independent cross-check: <a href="https://mempool.space/signet">mempool.space/signet</a></p>
 </main>
+<footer class="footer"><div class="container footer-row">
+<span>Mastercoin Public Signet Verifier · Read-only verification</span>
+<div class="footer-links"><a href="https://mastercoin.org/">mastercoin.org</a><a href="https://signet-api.mastercoin.org/">API</a><a href="https://faucet.mastercoin.org/">Faucet</a><a href="https://mempool.space/signet">mempool.space/signet</a></div>
+</div></footer>
 <script>
 const API="https://signet-api.mastercoin.org";
 const E=s=>String(s==null?"":s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -1633,10 +1902,10 @@ async function loadSummary(){
   const {d}=await j("/summary");
   const mc=d.mastercoin_core||{}, sp=d.shielded_pool||{};
   document.getElementById("stats").innerHTML=
-   '<div class="card"><div class="muted">Public Signet tip</div><div class="stat">'+(d.tip_height??"?")+'</div></div>'+
-   '<div class="card"><div class="muted">Mastercoin Core #767 node</div><div class="stat">'+(mc.available?(mc.synced?"synced":"syncing")+" @ "+mc.blocks:"offline")+'</div><div class="muted">'+(mc.available&&mc.blocks_behind_tip!=null?(mc.blocks_behind_tip<=0?"at the Signet tip":mc.blocks_behind_tip+" block"+(mc.blocks_behind_tip==1?"":"s")+" behind the Signet tip"):"")+'</div></div>'+
-   '<div class="card"><div class="muted">Shielded pool: applied transfers</div><div class="stat">'+(sp.applied_total??"?")+'</div><div class="muted">'+E(JSON.stringify(sp.applied_by_mode||{}))+'</div></div>'+
-   '<div class="card"><div class="muted">Shielded supply (MSC, property 1)</div><div class="stat">'+E((sp.shielded_supply_by_property||{})["1"]||"0")+'</div></div>';
+   '<div class="stat-card"><div class="stat-label">Public Signet tip</div><div class="stat">'+(d.tip_height??"?")+'</div></div>'+
+   '<div class="stat-card"><div class="stat-label">Mastercoin Core #767 node</div><div class="stat">'+(mc.available?(mc.synced?"synced":"syncing")+" @ "+mc.blocks:"offline")+'</div><div class="stat-sub">'+(mc.available&&mc.blocks_behind_tip!=null?(mc.blocks_behind_tip<=0?"at the Signet tip":mc.blocks_behind_tip+" block"+(mc.blocks_behind_tip==1?"":"s")+" behind the Signet tip"):"")+'</div></div>'+
+   '<div class="stat-card"><div class="stat-label">Shielded pool: applied transfers</div><div class="stat">'+(sp.applied_total??"?")+'</div><div class="stat-sub">'+E(JSON.stringify(sp.applied_by_mode||{}))+'</div></div>'+
+   '<div class="stat-card"><div class="stat-label">Shielded supply (MSC, property 1)</div><div class="stat">'+E((sp.shielded_supply_by_property||{})["1"]||"0")+'</div></div>';
   const f=d.featured||{};let h='<h2>Featured</h2><div class="card"><b>#767 Plonky3 STARK shielded MSC on public Signet</b><ul>';
   (f.shielded||[]).forEach(x=>h+='<li>'+E(x.label)+' (block '+x.block+'): '+txl(x.txid)+'</li>');
   h+='</ul><b>QSB (PQSB-SegWit) on public Signet</b><ul>';
@@ -1686,7 +1955,7 @@ function route(){const h=location.hash||"";let m;
   else document.getElementById("out").innerHTML="";}
 window.addEventListener("hashchange",route);
 loadSummary();route();setInterval(loadSummary,60000);
-</script></body></html>""" % CSS
+</script></body></html>""" % (CSS, CHROME_JS, _header_html("Signet"))
 
 def serve(role, port):
     h = type("H_" + role, (ApiHandler,), {"role": role})

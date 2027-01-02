@@ -1,27 +1,241 @@
-/* Updates reading layout; colors and typography come from /styles.css. */
-.updates-wrap { padding: 56px 0; }
-.updates { max-width: 76ch; margin: 0 auto; overflow-wrap: anywhere; font-size: 1.02rem; line-height: 1.7; }
+/* Updates reading layout, mobile drawer/scroll ergonomics, and Giscus styling.
+ * Colors and typography come from /styles.css.
+ */
+
+.updates-wrap { padding: 48px 0 64px; }
+.updates {
+  max-width: 76ch;
+  margin: 0 auto;
+  overflow-wrap: anywhere;
+  font-size: 1.02rem;
+  line-height: 1.72;
+}
 .updates p { margin: 0 0 18px; }
-.updates ul { margin: 0 0 20px; padding-left: 1.4rem; }
-.updates li + li { margin-top: 12px; }
+.updates ul { margin: 0 0 22px; padding-left: 1.4rem; }
+.updates li + li { margin-top: 10px; }
 .updates section { margin-top: 40px; }
-.updates h2 { font-size: clamp(1.5rem, 3vw, 2rem); margin-bottom: 18px; }
+.updates h1 {
+  font-size: clamp(1.75rem, 4.4vw, 2.55rem);
+  line-height: 1.15;
+  letter-spacing: -0.035em;
+  margin: 0 0 14px;
+}
+.updates h2 { font-size: clamp(1.38rem, 2.8vw, 1.85rem); margin-bottom: 16px; line-height: 1.2; }
 .updates h2 a, .updates h3 a { color: inherit; text-decoration: none; }
-.updates a, .updates-footer a { color: var(--copper); text-decoration: underline; text-underline-offset: 3px; }
-.updates .updates-byline { color: var(--muted); font-size: .92rem; margin-bottom: 32px; }
-.video-embed { margin: 0 0 32px; }
+.updates h2 a:hover, .updates h3 a:hover { color: var(--copper); text-decoration: underline; text-underline-offset: 3px; }
+.updates a, .updates-footer a {
+  color: var(--copper);
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--copper) 45%, transparent);
+  text-underline-offset: 3px;
+}
+.updates a:hover, .updates-footer a:hover { text-decoration-color: currentColor; }
+.updates code {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--brand-soft);
+  font-size: 0.86em;
+  overflow-wrap: anywhere;
+}
+.updates-back {
+  margin: 0 0 18px;
+  font-size: 0.9rem;
+  font-weight: 500;
+}
+.updates-back a { text-decoration: none; color: var(--muted); }
+.updates-back a:hover { color: var(--copper); text-decoration: underline; }
+.updates .updates-byline {
+  color: var(--muted);
+  font-size: 0.92rem;
+  margin: 0 0 12px;
+}
+.video-embed {
+  margin: 24px 0 30px;
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  border: 1px solid var(--line);
+  background: var(--code-bg);
+  box-shadow: var(--shadow-sm);
+}
 .video-embed iframe { display: block; width: 100%; aspect-ratio: 16 / 9; height: auto; border: 0; }
-.video-embed figcaption { color: var(--muted); font-size: .9rem; margin-top: 10px; }
-.updates-meta { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: .9rem; }
-.updates-list { list-style: none; padding: 0; margin: 0; display: grid; gap: 18px; }
-.updates-list h2 { margin: 0; font-size: 1.5rem; }
+.video-embed figcaption { color: var(--muted); font-size: 0.9rem; margin-top: 10px; }
+
+.updates-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+  color: var(--muted);
+  font-size: 0.88rem;
+  margin: 0 0 24px;
+  overflow-wrap: anywhere;
+}
+.updates-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: grid;
+  gap: 18px;
+}
+.updates-list h2 { margin: 0; font-size: clamp(1.22rem, 2.4vw, 1.48rem); line-height: 1.28; }
+.updates .updates-list .card {
+  transition: border-color 0.16s ease, box-shadow 0.16s ease, transform 0.16s ease;
+}
+.updates .updates-list .card:hover {
+  border-color: var(--brand-2);
+  box-shadow: var(--shadow-md);
+  transform: translateY(-1px);
+}
 .updates .updates-list .card p { margin: 0; }
-.updates .updates-list .updates-summary { color: var(--muted); }
-.updates-footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px 24px; padding: 24px 0 32px; border-top: 1px solid var(--line); color: var(--muted); }
+.updates .updates-list .updates-meta { margin: 0; }
+.updates .updates-list .updates-summary { color: var(--muted); font-size: 0.95rem; line-height: 1.58; }
+
+.updates-sublinks {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  margin-top: 28px;
+}
+.updates-sublink-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 16px 18px;
+  background: var(--sheet);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-sm);
+  color: var(--ink) !important;
+  text-decoration: none !important;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease, transform 0.14s ease;
+}
+.updates-sublink-card:hover {
+  border-color: var(--brand-2);
+  box-shadow: var(--shadow-md);
+  transform: translateY(-1px);
+}
+.updates-sublink-card strong { font-size: 0.95rem; color: var(--ink); }
+.updates-sublink-card span { font-size: 0.84rem; color: var(--muted); line-height: 1.45; }
+
+/* Comments / Giscus — matches the 76ch reading column and overrides CSP-blocked giscus default.css */
+.comments {
+  max-width: 76ch;
+  margin: 48px auto 0;
+  padding: 28px 28px 24px;
+  background: var(--sheet);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-sm);
+}
+.comments h2 {
+  margin: 0 0 8px;
+  font-size: 1.32rem;
+  letter-spacing: -0.025em;
+}
+.comments > p {
+  margin: 0 0 20px;
+  color: var(--muted);
+  font-size: 0.92rem;
+  line-height: 1.55;
+}
+.comments a {
+  color: var(--copper);
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--copper) 45%, transparent);
+  text-underline-offset: 3px;
+}
+.comments a:hover { text-decoration-color: currentColor; }
+
+.giscus,
+.giscus-frame {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  min-height: 180px;
+}
+.giscus-frame {
+  border: 0;
+  background: transparent;
+  color-scheme: light dark;
+}
+
+/* Footer */
+.updates-footer {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 14px 24px;
+  padding: 24px 0 36px;
+  color: var(--muted);
+  font-size: 0.87rem;
+}
 .updates-footer p { margin: 0; }
-.updates-footer nav { display: flex; flex-wrap: wrap; gap: 8px 20px; }
+.updates-footer nav { display: flex; flex-wrap: wrap; gap: 8px 18px; }
+.updates-footer nav a {
+  color: var(--muted);
+  text-decoration: none;
+  font-weight: 500;
+}
+.updates-footer nav a:hover {
+  color: var(--copper);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+/* Scroll-direction navbar reveal + floating Back to top pill */
+.nav-wrap { transition: transform 0.22s ease; will-change: transform; }
+.nav-wrap.is-hidden { transform: translateY(-100%); }
+.back-to-top {
+  position: fixed;
+  right: 18px;
+  bottom: max(20px, env(safe-area-inset-bottom, 20px));
+  z-index: 40;
+  min-height: 40px;
+  padding: 9px 15px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: var(--sheet);
+  color: var(--ink);
+  font: 600 0.85rem/1 var(--font-sans);
+  box-shadow: var(--shadow-md);
+  cursor: pointer;
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(10px);
+  transition: opacity 0.2s ease, transform 0.2s ease, border-color 0.14s ease;
+}
+.back-to-top:hover { border-color: var(--brand-2); color: var(--copper); }
+.back-to-top.is-visible {
+  opacity: 1;
+  pointer-events: auto;
+  transform: translateY(0);
+}
+
+/* Mobile refinements */
 @media (max-width: 980px) {
-  .updates-wrap { padding: 32px 0; }
-  .nav .updates-nav { display: flex; order: 3; flex-basis: 100%; flex-wrap: wrap; gap: 8px 18px; width: 100%; }
-  .nav { flex-wrap: wrap; }
+  .updates-wrap { padding: 32px 0 48px; }
+}
+
+@media (max-width: 720px) {
+  .updates-sublinks { grid-template-columns: 1fr; }
+}
+
+@media (max-width: 640px) {
+  .updates-wrap { padding: 24px 0 44px; }
+  .updates { font-size: 1rem; line-height: 1.66; }
+  .updates .updates-list .card { padding: 20px; }
+  .comments {
+    margin-top: 32px;
+    padding: 20px 14px 16px;
+    border-radius: var(--radius-md);
+  }
+  .comments > p { font-size: 0.88rem; margin-bottom: 16px; }
+  .updates-footer {
+    flex-direction: column;
+    align-items: flex-start;
+    padding-bottom: max(40px, env(safe-area-inset-bottom));
+  }
+  .updates-footer nav { gap: 10px 16px; }
+  .updates-footer nav a { padding: 4px 0; }
 }

@@ -5,9 +5,11 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <title>Mastercoin — Bitcoin's Original Token Protocol, Rebuilt for the Post-Quantum Era</title>
   <meta name="description" content="Mastercoin (founded 2013, formerly Omni Layer) is Bitcoin's original token protocol — rebuilt with Omni v0.12.0.1 consensus parity, zero-dependency Rust tooling, unified msc1 addresses, and post-quantum security." />
-  <meta name="theme-color" content="#002D69" />
+  <meta name="theme-color" content="#005b99" />
+  <meta name="color-scheme" content="light dark" />
   <meta name="referrer" content="no-referrer" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'" />
+  <script src="/theme-init.js"></script>
     <meta property="og:type" content="website" />
   <meta property="og:site_name" content="Mastercoin" />
   <meta property="og:title" content="Mastercoin — Bitcoin's Original Token Protocol, Rebuilt for the Post-Quantum Era" />
@@ -16,31 +18,34 @@
   <meta name="twitter:card" content="summary" />
   <link rel="apple-touch-icon" href="/logo-256.png" />
   <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
-  <link rel="stylesheet" href="/styles.css?v=20261230g" />
+  <link rel="stylesheet" href="/styles.css?v=20270102b" />
 </head>
 <body>
   <header class="nav-wrap">
     <div class="container">
       <nav class="nav" aria-label="Primary navigation">
         <a class="brand" href="#top">
-          <span class="brand-mark"><img src="/logo.svg" alt="Mastercoin emblem" width="34" height="34" /></span>
+          <span class="brand-mark"><img src="/logo.svg" alt="Mastercoin emblem" width="32" height="32" /></span>
           <span>Mastercoin</span>
         </a>
 
         <div class="nav-links">
           <a href="#pillars">Protocol</a>
-          <a href="#economics">Fees &amp; MSC</a>
           <a href="#architecture">Architecture</a>
           <a href="#build">Build</a>
-          <a href="#status">Status</a>
+          <a href="/updates/">Updates</a>
+          <a href="/contributors.html">Contributors</a>
           <a href="#contribute">Contribute</a>
         </div>
 
         <div class="nav-actions">
           <button type="button" class="icon-btn" id="btn-theme" aria-label="Switch color theme" title="Switch color theme">
-            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <svg class="icon-sun" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <circle cx="12" cy="12" r="4"></circle>
               <path d="M12 2.5v2M12 19.5v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2.5 12h2M19.5 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+            </svg>
+            <svg class="icon-moon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true">
+              <path d="M15.2 3.2A8.8 8.8 0 1 0 20.8 15 7 7 0 0 1 15.2 3.2z"></path>
             </svg>
           </button>
           <a class="btn btn-primary btn-wallet-nav" href="https://wallet.mastercoin.org/" target="_blank" rel="noopener">Open Wallet</a>
@@ -58,9 +63,14 @@
       <a href="#architecture">Architecture</a>
       <a href="#build">Developer Quickstart</a>
       <a href="#status">Engineering Status</a>
+      <a href="/updates/">Updates</a>
+      <a href="/contributors.html">Hall of Contributors</a>
       <a href="#contribute">Contribute</a>
-      <a href="https://wallet.mastercoin.org/" target="_blank" rel="noopener">Open Web Wallet →</a>
-      <a href="https://signet.mastercoin.org/" target="_blank" rel="noopener">Live Signet Verifier →</a>
+      <span class="mobile-drawer-sep">Apps &amp; Live Networks</span>
+      <a href="https://wallet.mastercoin.org/" target="_blank" rel="noopener">Web Wallet →</a>
+      <a href="https://faucet.mastercoin.org/" target="_blank" rel="noopener">Signet Faucet →</a>
+      <a href="https://signet.mastercoin.org/" target="_blank" rel="noopener">Signet Verifier →</a>
+      <a href="https://records-demo.mastercoin.org/" target="_blank" rel="noopener">Record Vault Demo →</a>
     </div>
   </header>
 
@@ -68,10 +78,7 @@
     <section class="hero">
       <div class="container hero-grid">
         <div>
-          <a class="live-pill" href="https://mempool.space/tx/4164f23ff822136509cba0c4b0dd5d541c2c3d2040d6a549eb1d19ccff3db27a" target="_blank" rel="noopener">
-            <span class="live-dot" aria-hidden="true"></span>
-            <span>MAINNET POST-QUANTUM SPEND CONFIRMED · BLOCK 981,797 →</span>
-          </a>
+          <a class="hero-eyebrow" href="https://mempool.space/tx/4164f23ff822136509cba0c4b0dd5d541c2c3d2040d6a549eb1d19ccff3db27a" target="_blank" rel="noopener">MAINNET POST-QUANTUM SPEND CONFIRMED · BLOCK 981,797 →</a>
           <h1 class="hero-h1">Private, Post-Quantum Bitcoin.<br /><span class="hero-accent">Zero Softfork. Zero Gas Token.</span></h1>
           <p class="hero-lede">
             Bitcoin's original 2013 token protocol—rebuilt for 2027. 100% Omni Core <code>v0.12.0.1</code> mainnet consensus parity underneath, paired with Signet-verified Plonky3 STARK shielded transfers, PQSB-SegWit vaults, and zero-dependency Rust tooling.
@@ -137,7 +144,7 @@
           <p class="kicker">Updates</p>
           <h2>Recent posts</h2>
         </div>
-        <div class="grid-3">
+        <div class="updates-preview-grid">
           <article class="card">
             <p><span class="tag copper">Post</span> <time datetime="2027-01-01T00:00:00-05:00">1 January 2027</time></p>
             <h3><a href="/updates/002-phases-0-2-complete.html">002: Phases 0–2 Complete — the signed 24.1 release, the first recorded award, and a proposal to retire the activation multisigs</a></h3>
@@ -447,8 +454,10 @@
           </a>
 
           <a class="card live-card" href="https://records-demo.mastercoin.org/" target="_blank" rel="noopener">
-            <span class="live-host">records-demo.mastercoin.org</span>
-            <span class="demo-tag">Demo</span>
+            <div class="live-card-head">
+              <span class="live-host">records-demo.mastercoin.org</span>
+              <span class="demo-tag">Demo</span>
+            </div>
             <h3>Record Vault</h3>
             <p>A working demonstration of records anchoring on Mastercoin: home records, warranties and escrow documents, encrypted client-side and anchored to Bitcoin. A demo of the use case — not a live service, and nothing you enter is kept.</p>
           </a>
@@ -526,7 +535,7 @@
   <footer>
     <div class="container footer-grid">
       <div>
-        <div class="brand" class="footer-brand">
+        <div class="brand footer-brand">
           <span class="brand-mark"><img src="/logo.svg" alt="Mastercoin emblem" width="30" height="30" /></span>
           <span>Mastercoin</span>
         </div>
@@ -548,11 +557,14 @@
           <h4>Products</h4>
           <a href="https://wallet.mastercoin.org/" target="_blank" rel="noopener">Web Wallet PWA</a>
           <a href="https://signet.mastercoin.org/" target="_blank" rel="noopener">Signet Verifier</a>
+          <a href="https://faucet.mastercoin.org/" target="_blank" rel="noopener">Signet Faucet</a>
+          <a href="https://records-demo.mastercoin.org/" target="_blank" rel="noopener">Record Vault Demo</a>
           <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/DESKTOP-AND-QUANTUM-GUIDE.md" target="_blank" rel="noopener">Mastercoin-Qt Desktop</a>
           <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/ISSUER-QUICKSTART.md" target="_blank" rel="noopener">Issuer Quickstart</a>
         </div>
         <div class="footer-col">
           <h4>Developers &amp; Heritage</h4>
+          <a href="/updates/">Updates</a>
           <a href="contributors.html">Hall of Contributors</a>
           <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/FIRST-PR.md" target="_blank" rel="noopener">First PR in 30 Min</a>
           <a href="https://github.com/mastercoin-MSC/mastercoin-core/issues/299" target="_blank" rel="noopener">Security Audit (#299)</a>
@@ -562,6 +574,6 @@
     </div>
   </footer>
 
-    <script src="/app.js?v=20261230f" defer></script>
+    <script src="/app.js?v=20270102b" defer></script>
 </body>
 </html>

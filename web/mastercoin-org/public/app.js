@@ -1,28 +1,63 @@
 (function () {
       const root = document.documentElement;
-      const savedTheme = localStorage.getItem("mc-theme");
-      if (savedTheme === "dark" || (!savedTheme && window.matchMedia("(prefers-color-scheme: dark)").matches)) {
-        root.setAttribute("data-theme", "dark");
+      const mediaDark = window.matchMedia("(prefers-color-scheme: dark)");
+      function isDarkEffective() {
+        const cur = root.getAttribute("data-theme");
+        if (cur === "dark") return true;
+        if (cur === "light") return false;
+        return mediaDark.matches;
       }
+      function updateThemeMeta() {
+        const meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute("content", isDarkEffective() ? "#070c12" : "#f4f7fa");
+      }
+      try {
+        const savedTheme = localStorage.getItem("mastercoin-org-theme") || localStorage.getItem("mc-theme");
+        if (savedTheme === "dark" || savedTheme === "light" || savedTheme === "auto") {
+          root.setAttribute("data-theme", savedTheme);
+        } else {
+          root.setAttribute("data-theme", "auto");
+        }
+      } catch (e) {}
+      updateThemeMeta();
 
-      document.getElementById("btn-theme").addEventListener("click", function () {
-        const next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
-        root.setAttribute("data-theme", next);
-        localStorage.setItem("mc-theme", next);
-      });
+      const themeBtn = document.getElementById("btn-theme");
+      if (themeBtn) {
+        themeBtn.addEventListener("click", function () {
+          const next = isDarkEffective() ? "light" : "dark";
+          root.setAttribute("data-theme", next);
+          try {
+            localStorage.setItem("mastercoin-org-theme", next);
+            localStorage.setItem("mc-theme", next);
+          } catch (e) {}
+          updateThemeMeta();
+        });
+      }
+      if (mediaDark.addEventListener) {
+        mediaDark.addEventListener("change", updateThemeMeta);
+      }
 
       const menuBtn = document.getElementById("btn-menu");
       const drawer = document.getElementById("mobile-drawer");
-      menuBtn.addEventListener("click", function () {
-        const open = drawer.classList.toggle("open");
-        menuBtn.setAttribute("aria-expanded", String(open));
-      });
-      drawer.querySelectorAll("a").forEach(function (link) {
-        link.addEventListener("click", function () {
-          drawer.classList.remove("open");
-          menuBtn.setAttribute("aria-expanded", "false");
+      if (menuBtn && drawer) {
+        menuBtn.addEventListener("click", function () {
+          const open = drawer.classList.toggle("open");
+          menuBtn.setAttribute("aria-expanded", String(open));
         });
-      });
+        drawer.querySelectorAll("a").forEach(function (link) {
+          link.addEventListener("click", function () {
+            drawer.classList.remove("open");
+            menuBtn.setAttribute("aria-expanded", "false");
+          });
+        });
+        document.addEventListener("keydown", function (ev) {
+          if (ev.key === "Escape" && drawer.classList.contains("open")) {
+            drawer.classList.remove("open");
+            menuBtn.setAttribute("aria-expanded", "false");
+            menuBtn.focus();
+          }
+        });
+      }
 
       const INSPECT = {
         msc1: {
@@ -345,9 +380,9 @@
             "<p>" + d.desc + "</p>" +
             '<ul class="arch-list">' + d.bullets.map(function (b) { return "<li>" + b + "</li>"; }).join("") + "</ul>" +
           "</div>" +
-          '<table class="spec-table"><thead><tr><th>Component</th><th>Implementation / Spec</th></tr></thead><tbody>' +
+          '<div class="table-scroll"><table class="spec-table"><thead><tr><th>Component</th><th>Implementation / Spec</th></tr></thead><tbody>' +
             rowsHtml +
-          "</tbody></table>";
+          "</tbody></table></div>";
       }
 
       document.querySelectorAll(".arch-tabs [role='tab']").forEach(function (tab) {

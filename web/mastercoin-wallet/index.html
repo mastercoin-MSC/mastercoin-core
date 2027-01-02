@@ -15,15 +15,21 @@
 <body>
   <div class="app" id="app-wallet">
     <header class="topbar">
-      <div class="brand">
+      <a class="brand brand-link" href="https://mastercoin.org/" aria-label="Mastercoin home">
         <span class="logo-mark" aria-hidden="true">
-          <img src="./favicon.svg" alt="" width="32" height="32" />
+          <img src="./favicon.svg" alt="" width="30" height="30" />
         </span>
         <div>
           <h1>Mastercoin</h1>
           <p class="brand-sub">Browser wallet</p>
         </div>
-      </div>
+      </a>
+      <nav class="topbar-nav" aria-label="Ecosystem">
+        <a href="https://mastercoin.org/">mastercoin.org</a>
+        <a href="https://faucet.mastercoin.org/" target="_blank" rel="noopener">Faucet</a>
+        <a href="https://signet.mastercoin.org/" target="_blank" rel="noopener">Signet</a>
+        <a href="./lookup.html">Lookup</a>
+      </nav>
       <div class="topbar-actions">
         <span class="status-pill" id="wasm-status">Starting…</span>
         <button type="button" class="icon-btn" id="btn-theme" aria-label="Switch color theme">
@@ -36,7 +42,7 @@
       </div>
     </header>
 
-    <div class="banner" role="status">Experimental — Signet only, not audited, no real funds. Mastercoin home-services demo.</div>
+    <div class="banner banner-notice" role="status">Experimental — Signet only, not audited, no real funds.</div>
     <div id="banner" class="banner hidden" role="status"></div>
 
     <main class="shell">
@@ -314,6 +320,18 @@
         </div>
       </section>
     </main>
+    <footer class="wallet-footer">
+      <div class="wallet-footer-inner">
+        <span>Mastercoin Browser Wallet · Self-custodial, zero external trackers</span>
+        <nav aria-label="Mastercoin network">
+          <a href="https://mastercoin.org/">mastercoin.org</a>
+          <a href="https://faucet.mastercoin.org/" target="_blank" rel="noopener">Signet Faucet</a>
+          <a href="https://signet.mastercoin.org/" target="_blank" rel="noopener">Signet Verifier</a>
+          <a href="https://records-demo.mastercoin.org/" target="_blank" rel="noopener">Records Demo</a>
+          <a href="./lookup.html">Balance Lookup</a>
+        </nav>
+      </div>
+    </footer>
   </div>
 
   <div class="dev-shell hidden" id="view-about">
