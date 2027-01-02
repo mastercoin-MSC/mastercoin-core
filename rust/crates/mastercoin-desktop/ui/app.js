@@ -2900,17 +2900,18 @@ function renderReceiveQr(text) {
     const listEl = $("swap-active-list");
     if (!jBadge || !listEl) return;
 
-    const [hRes, lRes] = await Promise.all([
-      api("GET", "/api/v1/swap/recovery-health"),
-      api("GET", "/api/v1/swap/list"),
-    ]);
+    const hRes = await api("GET", "/api/v1/swap/recovery-health");
+    const h = (hRes && hRes.data && typeof hRes.data === "object") ? hRes.data : null;
 
-    if (hRes.ok && hRes.data && hRes.data.ok) {
-      const h = hRes.data;
+    if (h && typeof h.journal_perms_ok === "boolean") {
       jBadge.textContent = !h.journal_configured
         ? "Journal: Off"
-        : (h.journal_perms_ok ? "Journal: 0700/0600 OK" : "Journal: Perms Warning");
-      jBadge.className = (h.journal_configured && h.journal_perms_ok) ? "badge emerald" : "badge";
+        : (h.journal_refused
+          ? "Journal: Refused (Unsafe Perms)"
+          : (h.journal_perms_ok ? "Journal: 0700/0600 OK" : (h.journal_dir_exists ? "Journal: Perms Warning" : "Journal: Not Created")));
+      jBadge.className = (h.journal_configured && h.journal_perms_ok && !h.journal_refused)
+        ? "badge emerald"
+        : (h.journal_refused ? "badge amber" : "badge");
       if (tBadge) {
         tBadge.textContent = h.tor_socks5_configured ? "Tor SOCKS5: Ready" : "Tor SOCKS5: Off (Loopback Only)";
         tBadge.className = h.tor_socks5_configured ? "badge emerald" : "badge cyan";
@@ -2931,6 +2932,22 @@ function renderReceiveQr(text) {
     }
 
     listEl.textContent = "";
+    const allowList = Boolean(
+      hRes &&
+      hRes.ok &&
+      h &&
+      h.ok &&
+      !h.journal_refused &&
+      (!h.journal_configured || !h.journal_dir_exists || h.journal_perms_ok)
+    );
+    if (!allowList) {
+      listEl.textContent = (h && h.error)
+        ? h.error
+        : "Refused to load swap journal until recovery-health checks pass.";
+      return;
+    }
+
+    const lRes = await api("GET", "/api/v1/swap/list");
     if (!lRes.ok || !lRes.data || !lRes.data.ok) {
       listEl.textContent = (lRes.data && lRes.data.error) ? lRes.data.error : "Unable to load swap journal.";
       return;

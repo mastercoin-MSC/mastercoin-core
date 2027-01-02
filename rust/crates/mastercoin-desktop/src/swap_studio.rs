@@ -10,7 +10,9 @@
 //!   never silently masked), active vs terminal swap counts, Tor `--socks5` readiness, and
 //!   actionable watchtower/backup warnings without exposing any private key material.
 
+use std::collections::BTreeSet;
 use std::fs;
+use std::io;
 use std::path::Path;
 
 use mastercoin_swap::journal::SwapJournal;
@@ -21,7 +23,7 @@ use mastercoin_swap::secp340::AffinePoint;
 use mastercoin_swap::taproot_leg::TaprootNetwork;
 use mastercoin_wire::hex;
 
-use crate::DesktopConfig;
+use crate::{parse_top_level_json_object, DesktopConfig, JsonField, JsonValue};
 
 const MAX_PREFLIGHT_BODY_BYTES: usize = 16_384;
 const MIN_XMR_CONFS_TIMING_CHECK: u64 = 10;
@@ -118,156 +120,37 @@ fn parse_adaptor_point_t(raw: &str) -> Result<AffinePoint, String> {
     }
 }
 
-/// Top-level JSON field scanner rejecting duplicate keys and nested-key confusion.
-enum RawJsonValue<'a> {
-    Str(String),
-    Literal(&'a str),
-}
-
-fn parse_json_string_literal(s: &str, start: usize) -> Result<(String, usize), String> {
-    let bytes = s.as_bytes();
-    if bytes.get(start) != Some(&b'"') {
-        return Err("expected JSON string".to_string());
-    }
-    let mut out = String::new();
-    let mut i = start + 1;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'"' {
-            return Ok((out, i + 1));
-        }
-        if b == b'\\' {
-            i += 1;
-            let esc = *bytes
-                .get(i)
-                .ok_or_else(|| "unterminated JSON escape".to_string())?;
-            match esc {
-                b'"' => out.push('"'),
-                b'\\' => out.push('\\'),
-                b'/' => out.push('/'),
-                b'n' => out.push('\n'),
-                b'r' => out.push('\r'),
-                b't' => out.push('\t'),
-                _ => return Err("unsupported JSON escape sequence".to_string()),
-            }
-            i += 1;
-        } else {
-            let ch = s[i..]
-                .chars()
-                .next()
-                .ok_or_else(|| "invalid UTF-8 in JSON string".to_string())?;
-            if (ch as u32) < 0x20 {
-                return Err("unescaped control character in JSON string".to_string());
-            }
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-    }
-    Err("unterminated JSON string".to_string())
-}
-
-fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
-    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
-        i += 1;
-    }
-    i
-}
-
-fn parse_top_level_fields(body: &str) -> Result<Vec<(String, RawJsonValue<'_>)>, String> {
-    let bytes = body.as_bytes();
-    let mut i = skip_ws(bytes, 0);
-    if bytes.get(i) != Some(&b'{') {
-        return Err("request body must be a JSON object".to_string());
-    }
-    i = skip_ws(bytes, i + 1);
-    let mut out: Vec<(String, RawJsonValue<'_>)> = Vec::new();
-    if bytes.get(i) == Some(&b'}') {
-        i = skip_ws(bytes, i + 1);
-        if i != bytes.len() {
-            return Err("trailing data after JSON object".to_string());
-        }
-        return Ok(out);
-    }
-
-    loop {
-        let (key, next_i) = parse_json_string_literal(body, i)?;
-        if out.iter().any(|(k, _)| k == &key) {
-            return Err(format!("duplicate JSON key refused: {key}"));
-        }
-        i = skip_ws(bytes, next_i);
-        if bytes.get(i) != Some(&b':') {
-            return Err(format!("expected ':' after key {key}"));
-        }
-        i = skip_ws(bytes, i + 1);
-        let val = if bytes.get(i) == Some(&b'"') {
-            let (sv, end_i) = parse_json_string_literal(body, i)?;
-            i = end_i;
-            RawJsonValue::Str(sv)
-        } else {
-            let start = i;
-            let mut depth = 0usize;
-            while i < bytes.len() {
-                let b = bytes[i];
-                if b == b'"' {
-                    let (_, end_s) = parse_json_string_literal(body, i)?;
-                    i = end_s;
-                    continue;
-                }
-                if b == b'{' || b == b'[' {
-                    depth += 1;
-                } else if b == b'}' || b == b']' {
-                    if depth == 0 {
-                        break;
-                    }
-                    depth -= 1;
-                } else if b == b',' && depth == 0 {
-                    break;
-                }
-                i += 1;
-            }
-            if depth != 0 {
-                return Err("unbalanced JSON structure".to_string());
-            }
-            let lit = body[start..i].trim();
-            if lit.is_empty() {
-                return Err(format!("empty value for key {key}"));
-            }
-            RawJsonValue::Literal(lit)
-        };
-        out.push((key, val));
-        i = skip_ws(bytes, i);
-        match bytes.get(i) {
-            Some(b',') => i = skip_ws(bytes, i + 1),
-            Some(b'}') => {
-                i = skip_ws(bytes, i + 1);
-                if i != bytes.len() {
-                    return Err("trailing data after JSON object".to_string());
-                }
-                return Ok(out);
-            }
-            _ => return Err("expected ',' or '}' in JSON object".to_string()),
-        }
-    }
-}
-
-fn field_str<'a>(fields: &'a [(String, RawJsonValue<'a>)], key: &str) -> Result<Option<&'a str>, String> {
-    match fields.iter().find(|(k, _)| k == key) {
+fn field_str<'a>(fields: &'a [JsonField<'a>], key: &str) -> Result<Option<&'a str>, String> {
+    match fields.iter().find(|f| f.key == key) {
         None => Ok(None),
-        Some((_, RawJsonValue::Str(s))) => Ok(Some(s.as_str())),
-        Some((_, RawJsonValue::Literal("null"))) => Ok(None),
-        Some(_) => Err(format!("{key} must be a JSON string")),
+        Some(f) => match &f.value {
+            JsonValue::Str(s) => Ok(Some(s.as_str())),
+            JsonValue::Null => Ok(None),
+            _ => Err(format!("{key} must be a JSON string")),
+        },
     }
 }
 
-fn field_u64_strict(fields: &[(String, RawJsonValue<'_>)], key: &str) -> Result<Option<u64>, String> {
-    let raw = match fields.iter().find(|(k, _)| k == key) {
+fn field_u64_strict(fields: &[JsonField<'_>], key: &str) -> Result<Option<u64>, String> {
+    let raw = match fields.iter().find(|f| f.key == key) {
         None => return Ok(None),
-        Some((_, RawJsonValue::Literal("null"))) => return Ok(None),
-        Some((_, RawJsonValue::Str(s))) => s.as_str(),
-        Some((_, RawJsonValue::Literal(lit))) => *lit,
+        Some(f) => match &f.value {
+            JsonValue::Null => return Ok(None),
+            JsonValue::Num(s) | JsonValue::Str(s) => s.as_str(),
+            _ => {
+                return Err(format!(
+                    "{key} must be a strict non-negative integer (no floats, signs, exponents, or leading zeros)"
+                ));
+            }
+        },
     };
-    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!("{key} must be a strict non-negative integer (no floats, signs, or exponents)"));
+    if raw.is_empty()
+        || !raw.bytes().all(|b| b.is_ascii_digit())
+        || (raw.len() > 1 && raw.starts_with('0'))
+    {
+        return Err(format!(
+            "{key} must be a strict non-negative integer (no floats, signs, exponents, or leading zeros)"
+        ));
     }
     raw.parse::<u64>()
         .map(Some)
@@ -281,7 +164,27 @@ pub fn handle_swap_preflight_btc_xmr(body: &str, cfg: &DesktopConfig) -> Result<
             "preflight request body exceeds {MAX_PREFLIGHT_BODY_BYTES} byte cap"
         ));
     }
-    let fields = parse_top_level_fields(body)?;
+    let fields = parse_top_level_json_object(body)?;
+    let mut seen_keys: BTreeSet<&str> = BTreeSet::new();
+    for f in &fields {
+        let k = f.key.as_str();
+        if !seen_keys.insert(k) {
+            return Err(format!("duplicate preflight field '{k}'"));
+        }
+        if !matches!(
+            k,
+            "btc_network"
+                | "xmr_network"
+                | "btc_amount_sats"
+                | "btc_fee_sats"
+                | "csv_refund_blocks"
+                | "maker_internal_xonly"
+                | "maker_refund_xonly"
+                | "adaptor_point_t"
+        ) {
+            return Err(format!("unknown preflight field '{k}'"));
+        }
+    }
 
     let cfg_net = cfg.network.to_ascii_lowercase();
     let default_btc_net = match cfg_net.as_str() {
@@ -432,13 +335,27 @@ fn check_journal_permissions(dir: &Path, warnings: &mut Vec<String>) -> bool {
     use std::os::unix::fs::PermissionsExt;
 
     let mut ok = true;
-    match fs::metadata(dir) {
+    match fs::symlink_metadata(dir) {
         Ok(meta) => {
-            let mode = meta.permissions().mode() & 0o777;
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                warnings.push(
+                    "Swap journal directory path is a symlink; refusing to open symlinked secret journal directory"
+                        .to_string(),
+                );
+                return false;
+            }
+            if !ft.is_dir() {
+                warnings.push(
+                    "Swap journal directory path is not a directory; refusing to open".to_string(),
+                );
+                return false;
+            }
+            let mode = meta.permissions().mode() & 0o7777;
             if mode != 0o700 {
                 ok = false;
                 warnings.push(format!(
-                    "Swap journal directory permissions are {:04o}; tighten to 0700 (chmod 700)",
+                    "Swap journal directory permissions are {:04o}; tighten to 0700 (no setuid/setgid/sticky bits; chmod 00700)",
                     mode
                 ));
             }
@@ -452,25 +369,57 @@ fn check_journal_permissions(dir: &Path, warnings: &mut Vec<String>) -> bool {
     match fs::read_dir(dir) {
         Ok(entries) => {
             let mut bad_files = 0usize;
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|s| s.to_str()) != Some("json") {
-                    continue;
-                }
-                if let Ok(meta) = fs::metadata(&path) {
-                    if !meta.is_file() {
+            for entry_res in entries {
+                let entry = match entry_res {
+                    Ok(e) => e,
+                    Err(e) => {
+                        ok = false;
+                        warnings.push(format!("Unable to read swap journal directory entry: {e}"));
                         continue;
                     }
-                    let mode = meta.permissions().mode() & 0o777;
-                    if mode != 0o600 {
-                        bad_files += 1;
+                };
+                let path = entry.path();
+                let entry_name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "<entry>".to_string());
+                match fs::symlink_metadata(&path) {
+                    Ok(meta) => {
+                        let ft = meta.file_type();
+                        if ft.is_symlink() {
+                            ok = false;
+                            warnings.push(format!(
+                                "Swap journal directory contains symlink entry '{entry_name}'; refusing to open"
+                            ));
+                        } else if ft.is_dir() {
+                            ok = false;
+                            warnings.push(format!(
+                                "Swap journal directory contains nested directory '{entry_name}'; refusing to open"
+                            ));
+                        } else if ft.is_file() {
+                            let mode = meta.permissions().mode() & 0o7777;
+                            if mode != 0o600 {
+                                bad_files += 1;
+                            }
+                        } else {
+                            ok = false;
+                            warnings.push(format!(
+                                "Swap journal directory contains non-regular entry '{entry_name}'; refusing to open"
+                            ));
+                        }
+                    }
+                    Err(e) => {
+                        ok = false;
+                        warnings.push(format!(
+                            "Unable to inspect swap journal entry '{entry_name}': {e}"
+                        ));
                     }
                 }
             }
             if bad_files > 0 {
                 ok = false;
                 warnings.push(format!(
-                    "{bad_files} swap journal file(s) have permissions wider than 0600 (chmod 600 *.json)"
+                    "{bad_files} swap journal file(s) have permissions other than 0600 (chmod 0600 <file>; no setuid/setgid/sticky bits)"
                 ));
             }
         }
@@ -483,17 +432,39 @@ fn check_journal_permissions(dir: &Path, warnings: &mut Vec<String>) -> bool {
 }
 
 #[cfg(not(unix))]
-fn check_journal_permissions(dir: &Path, _warnings: &mut Vec<String>) -> bool {
-    dir.exists()
+fn check_journal_permissions(dir: &Path, warnings: &mut Vec<String>) -> bool {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            let ft = meta.file_type();
+            if ft.is_symlink() || !ft.is_dir() {
+                warnings.push(
+                    "Swap journal directory path must be a real directory (not a symlink or file)"
+                        .to_string(),
+                );
+                return false;
+            }
+            true
+        }
+        Err(e) => {
+            warnings.push(format!("Unable to inspect swap journal directory: {e}"));
+            false
+        }
+    }
 }
 
 /// Handle `GET /api/v1/swap/recovery-health`: secret-free journal, permission, and Tor health report.
-pub fn handle_swap_recovery_health(cfg: &DesktopConfig) -> Result<String, String> {
+///
+/// Returns `(http_status, json_body)`. Fails closed with HTTP `403` and refuses to call
+/// `SwapJournal::open` whenever the journal path is a symlink, non-directory, contains
+/// unexpected entries (symlinks/nested dirs/non-regular files), or has permissions other
+/// than `0700` (directory) / `0600` (every regular file).
+pub fn handle_swap_recovery_health(cfg: &DesktopConfig) -> Result<(u16, String), String> {
     let tor_socks5_configured = cfg.socks5_proxy.is_some();
     let mut warnings: Vec<String> = Vec::new();
     let mut journal_configured = false;
     let mut journal_dir_exists = false;
     let mut journal_perms_ok = false;
+    let mut journal_refused = false;
     let mut total_swaps = 0usize;
     let mut active_inflight_swaps = 0usize;
     let mut terminal_swaps = 0usize;
@@ -501,32 +472,57 @@ pub fn handle_swap_recovery_health(cfg: &DesktopConfig) -> Result<String, String
 
     if let Some(ref dir) = cfg.swap_journal_dir {
         journal_configured = true;
-        if dir.exists() {
-            journal_dir_exists = true;
-            // Inspect Unix mode bits BEFORE SwapJournal::open so insecure modes are reported honestly.
-            journal_perms_ok = check_journal_permissions(dir, &mut warnings);
-            let journal = SwapJournal::open(dir).map_err(|e| format!("open swap journal: {e}"))?;
-            let recs = journal
-                .list()
-                .map_err(|e| format!("list swap journal: {e}"))?;
-            total_swaps = recs.len();
-            active_inflight_swaps = recs.iter().filter(|r| !r.phase.is_terminal()).count();
-            terminal_swaps = total_swaps.saturating_sub(active_inflight_swaps);
-            if active_inflight_swaps > 0 {
-                needs_watchtower_attention = true;
+        // Use symlink_metadata so broken symlinks are caught instead of treated as NotFound.
+        match fs::symlink_metadata(dir) {
+            Ok(_) => {
+                journal_dir_exists = true;
+                // Inspect mode bits and entry types BEFORE SwapJournal::open so insecure modes
+                // or symlinks are refused without silently chmodding the directory.
+                journal_perms_ok = check_journal_permissions(dir, &mut warnings);
+                if !journal_perms_ok {
+                    journal_refused = true;
+                    needs_watchtower_attention = true;
+                    warnings.push(
+                        "Refused to open swap journal due to unsafe directory or file permissions (no permissions were modified)"
+                            .to_string(),
+                    );
+                } else {
+                    let journal =
+                        SwapJournal::open(dir).map_err(|e| format!("open swap journal: {e}"))?;
+                    let recs = journal
+                        .list()
+                        .map_err(|e| format!("list swap journal: {e}"))?;
+                    total_swaps = recs.len();
+                    active_inflight_swaps = recs.iter().filter(|r| !r.phase.is_terminal()).count();
+                    terminal_swaps = total_swaps.saturating_sub(active_inflight_swaps);
+                    if active_inflight_swaps > 0 {
+                        needs_watchtower_attention = true;
+                        warnings.push(
+                            "Active in-flight swap(s) detected: keep watchtower online and back up your 0600 journal directory until all confirmation floors settle"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 warnings.push(
-                    "Active in-flight swap(s) detected: keep watchtower online and back up your 0600 journal directory until all confirmation floors settle"
+                    "Configured --swap-journal-dir does not exist yet (it will be created with mode 0700 on first swap)"
                         .to_string(),
                 );
             }
-        } else {
-            warnings.push(
-                "Configured --swap-journal-dir does not exist yet (it will be created with mode 0700 on first swap)"
-                    .to_string(),
-            );
+            Err(e) => {
+                journal_perms_ok = false;
+                journal_refused = true;
+                needs_watchtower_attention = true;
+                warnings.push(format!(
+                    "Refused to open swap journal: unable to inspect directory ({e})"
+                ));
+            }
         }
     } else {
-        warnings.push("No --swap-journal-dir configured: crash-recovery journal is disabled".to_string());
+        warnings.push(
+            "No --swap-journal-dir configured: crash-recovery journal is disabled".to_string(),
+        );
     }
 
     if !tor_socks5_configured {
@@ -542,8 +538,21 @@ pub fn handle_swap_recovery_health(cfg: &DesktopConfig) -> Result<String, String
         .collect::<Vec<_>>()
         .join(",");
 
-    Ok(format!(
-        r#"{{"ok":true,"desktop_network":"{}","tor_socks5_configured":{tor_socks5_configured},"journal_configured":{journal_configured},"journal_dir_exists":{journal_dir_exists},"journal_perms_ok":{journal_perms_ok},"total_swaps":{total_swaps},"active_inflight_swaps":{active_inflight_swaps},"terminal_swaps":{terminal_swaps},"needs_watchtower_attention":{needs_watchtower_attention},"warnings":[{warnings_json}]}}"#,
-        json_escape(&cfg.network),
-    ))
+    if journal_refused {
+        Ok((
+            403,
+            format!(
+                r#"{{"ok":false,"error":"refused to open swap journal: unsafe directory or file permissions","desktop_network":"{}","tor_socks5_configured":{tor_socks5_configured},"journal_configured":{journal_configured},"journal_dir_exists":{journal_dir_exists},"journal_perms_ok":false,"journal_refused":true,"total_swaps":0,"active_inflight_swaps":0,"terminal_swaps":0,"needs_watchtower_attention":true,"warnings":[{warnings_json}]}}"#,
+                json_escape(&cfg.network),
+            ),
+        ))
+    } else {
+        Ok((
+            200,
+            format!(
+                r#"{{"ok":true,"desktop_network":"{}","tor_socks5_configured":{tor_socks5_configured},"journal_configured":{journal_configured},"journal_dir_exists":{journal_dir_exists},"journal_perms_ok":{journal_perms_ok},"journal_refused":false,"total_swaps":{total_swaps},"active_inflight_swaps":{active_inflight_swaps},"terminal_swaps":{terminal_swaps},"needs_watchtower_attention":{needs_watchtower_attention},"warnings":[{warnings_json}]}}"#,
+                json_escape(&cfg.network),
+            ),
+        ))
+    }
 }

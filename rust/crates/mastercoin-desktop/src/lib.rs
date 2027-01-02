@@ -934,7 +934,7 @@ fn handle_connection(
         }
         ("GET", "/api/v1/swap/recovery-health") => {
             match crate::swap_studio::handle_swap_recovery_health(cfg) {
-                Ok(j) => write_http(&mut stream, 200, "application/json", j.as_bytes()),
+                Ok((status, j)) => write_http(&mut stream, status, "application/json", j.as_bytes()),
                 Err(e) => write_json_error(&mut stream, 500, &e),
             }
         },
@@ -4238,7 +4238,7 @@ fn origin_matches_listen(origin: &str, listen: &SocketAddr) -> bool {
 const MAX_JSON_NESTING_DEPTH: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum JsonValue {
+pub(crate) enum JsonValue {
     Str(String),
     Bool(bool),
     Num(String),
@@ -4247,9 +4247,10 @@ enum JsonValue {
 }
 
 #[derive(Debug, Clone)]
-struct JsonField<'a> {
-    key: String,
-    value: JsonValue,
+pub(crate) struct JsonField<'a> {
+    pub(crate) key: String,
+    pub(crate) value: JsonValue,
+    #[allow(dead_code)]
     raw_entry: &'a str,
 }
 
@@ -4528,7 +4529,7 @@ impl<'a> StrictJsonCursor<'a> {
 
 /// Strictly parses a top-level RFC 8259 JSON object, rejecting trailing commas,
 /// mismatched brackets, invalid escapes, garbage primitives, and trailing characters.
-fn parse_top_level_json_object(json: &str) -> Result<Vec<JsonField<'_>>, String> {
+pub(crate) fn parse_top_level_json_object(json: &str) -> Result<Vec<JsonField<'_>>, String> {
     let mut cur = StrictJsonCursor::new(json);
     cur.skip_ws();
     if cur.pos >= cur.bytes.len() || cur.bytes[cur.pos] != b'{' {

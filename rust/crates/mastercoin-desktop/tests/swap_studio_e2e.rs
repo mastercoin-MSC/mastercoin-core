@@ -238,7 +238,7 @@ fn test_swap_studio_preflight_recovery_health_and_live_maker_flow() {
     assert!(!bh.contains(&"de".repeat(32)), "MUST NOT leak secrets");
     assert!(!bh.contains(&"ca".repeat(32)), "MUST NOT leak secrets");
 
-    // 4b. Widening a journal file to 0644 (Unix) MUST surface journal_perms_ok:false
+    // 4b. Widening a journal file to 0644 (Unix) MUST fail closed with HTTP 403 and NOT mutate perms
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -250,9 +250,17 @@ fn test_swap_studio_preflight_recovery_health_and_live_maker_flow() {
             .expect("journal json file");
         std::fs::set_permissions(&first_json, std::fs::Permissions::from_mode(0o644)).unwrap();
         let (ch2, bh2) = http_req(&addr, Some(tok), "GET", "/api/v1/swap/recovery-health", None);
-        assert_eq!(ch2, 200, "got: {bh2}");
+        assert_eq!(ch2, 403, "expected fail-closed 403, got: {bh2}");
+        assert!(bh2.contains(r#""ok":false"#), "expected ok:false: {bh2}");
         assert!(bh2.contains(r#""journal_perms_ok":false"#), "expected perms warning: {bh2}");
+        assert!(bh2.contains(r#""journal_refused":true"#), "expected journal_refused:true: {bh2}");
         assert!(bh2.contains("0600"), "expected 0600 remediation hint: {bh2}");
+        let mode_after = std::fs::symlink_metadata(&first_json)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(mode_after, 0o644, "recovery-health must NOT mutate file perms");
         std::fs::set_permissions(&first_json, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
 
@@ -309,4 +317,288 @@ fn test_swap_studio_preflight_recovery_health_and_live_maker_flow() {
     assert!(bp.contains(r#""verdict": "SAFE_TO_SIGN""#), "got: {bp}");
 
     let _ = std::fs::remove_dir_all(&journal_dir);
+}
+
+#[test]
+fn test_swap_preflight_rejects_malformed_duplicate_unknown_and_oversize_json() {
+    let srv = spawn_desktop_server(DesktopConfig {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        network: "signet".to_string(),
+        ..DesktopConfig::default()
+    })
+    .expect("spawn signet desktop");
+    let addr = srv.listen_addr.to_string();
+    let tok = srv.session_token();
+
+    let maker_int = xonly_hex(b"attack-maker-int");
+    let maker_ref = xonly_hex(b"attack-maker-ref");
+    let adaptor_t = xonly_hex(b"attack-adaptor-t");
+
+    let cases: Vec<(&str, String)> = vec![
+        (
+            "duplicate btc_network",
+            format!(
+                r#"{{"btc_network":"signet","btc_network":"signet","xmr_network":"stagenet","btc_amount_sats":100000,"btc_fee_sats":500,"csv_refund_blocks":144,"maker_internal_xonly":"{maker_int}","maker_refund_xonly":"{maker_ref}","adaptor_point_t":"{adaptor_t}"}}"#
+            ),
+        ),
+        (
+            "duplicate btc_amount_sats",
+            format!(
+                r#"{{"btc_network":"signet","xmr_network":"stagenet","btc_amount_sats":100000,"btc_amount_sats":200000,"btc_fee_sats":500,"csv_refund_blocks":144,"maker_internal_xonly":"{maker_int}","maker_refund_xonly":"{maker_ref}","adaptor_point_t":"{adaptor_t}"}}"#
+            ),
+        ),
+        (
+            "unknown field",
+            format!(
+                r#"{{"btc_network":"signet","xmr_network":"stagenet","btc_amount_sats":100000,"btc_fee_sats":500,"csv_refund_blocks":144,"maker_internal_xonly":"{maker_int}","maker_refund_xonly":"{maker_ref}","adaptor_point_t":"{adaptor_t}","extra":1}}"#
+            ),
+        ),
+        (
+            "bare non-JSON token",
+            format!(
+                r#"{{"btc_network":"signet","xmr_network":"stagenet","btc_amount_sats":100000,"csv_refund_blocks":144,"maker_internal_xonly":"{maker_int}","maker_refund_xonly":"{maker_ref}","adaptor_point_t":"{adaptor_t}","extra":not_valid_json}}"#
+            ),
+        ),
+        (
+            "mismatched brackets [}",
+            format!(
+                r#"{{"btc_network":"signet","xmr_network":"stagenet","btc_amount_sats":100000,"csv_refund_blocks":144,"maker_internal_xonly":"{maker_int}","maker_refund_xonly":"{maker_ref}","adaptor_point_t":"{adaptor_t}","extra":[}}"#
+            ),
+        ),
+        (
+            "mismatched brackets {]",
+            format!(
+                r#"{{"btc_network":"signet","xmr_network":"stagenet","btc_amount_sats":100000,"csv_refund_blocks":144,"maker_internal_xonly":"{maker_int}","maker_refund_xonly":"{maker_ref}","adaptor_point_t":"{adaptor_t}","extra":{{]}}"#
+            ),
+        ),
+        (
+            "multi-token garbage",
+            format!(
+                r#"{{"btc_network":"signet","xmr_network":"stagenet","btc_amount_sats":100000,"csv_refund_blocks":144,"maker_internal_xonly":"{maker_int}","maker_refund_xonly":"{maker_ref}","adaptor_point_t":"{adaptor_t}","extra":true "junk" 123}}"#
+            ),
+        ),
+        (
+            "truncated JSON",
+            format!(
+                r#"{{"btc_network":"signet","xmr_network":"stagenet","btc_amount_sats":100000"#
+            ),
+        ),
+        (
+            "trailing garbage after }",
+            format!(
+                r#"{{"btc_network":"signet","xmr_network":"stagenet","btc_amount_sats":100000,"csv_refund_blocks":144,"maker_internal_xonly":"{maker_int}","maker_refund_xonly":"{maker_ref}","adaptor_point_t":"{adaptor_t}"}} trailing"#
+            ),
+        ),
+        (
+            "trailing comma",
+            format!(
+                r#"{{"btc_network":"signet","xmr_network":"stagenet","btc_amount_sats":100000,"csv_refund_blocks":144,"maker_internal_xonly":"{maker_int}","maker_refund_xonly":"{maker_ref}","adaptor_point_t":"{adaptor_t}",}}"#
+            ),
+        ),
+        (
+            "leading-zero number 0100000",
+            format!(
+                r#"{{"btc_network":"signet","xmr_network":"stagenet","btc_amount_sats":0100000,"csv_refund_blocks":144,"maker_internal_xonly":"{maker_int}","maker_refund_xonly":"{maker_ref}","adaptor_point_t":"{adaptor_t}"}}"#
+            ),
+        ),
+        (
+            "leading-zero string 0100000",
+            format!(
+                r#"{{"btc_network":"signet","xmr_network":"stagenet","btc_amount_sats":"0100000","csv_refund_blocks":144,"maker_internal_xonly":"{maker_int}","maker_refund_xonly":"{maker_ref}","adaptor_point_t":"{adaptor_t}"}}"#
+            ),
+        ),
+        (
+            "negative integer -1",
+            format!(
+                r#"{{"btc_network":"signet","xmr_network":"stagenet","btc_amount_sats":-1,"csv_refund_blocks":144,"maker_internal_xonly":"{maker_int}","maker_refund_xonly":"{maker_ref}","adaptor_point_t":"{adaptor_t}"}}"#
+            ),
+        ),
+        (
+            "exponent 1e5",
+            format!(
+                r#"{{"btc_network":"signet","xmr_network":"stagenet","btc_amount_sats":1e5,"csv_refund_blocks":144,"maker_internal_xonly":"{maker_int}","maker_refund_xonly":"{maker_ref}","adaptor_point_t":"{adaptor_t}"}}"#
+            ),
+        ),
+        (
+            "plus-prefixed string +1",
+            format!(
+                r#"{{"btc_network":"signet","xmr_network":"stagenet","btc_amount_sats":"+1","csv_refund_blocks":144,"maker_internal_xonly":"{maker_int}","maker_refund_xonly":"{maker_ref}","adaptor_point_t":"{adaptor_t}"}}"#
+            ),
+        ),
+        (
+            "payload exceeding 16 KiB cap",
+            format!(
+                r#"{{"btc_network":"signet","xmr_network":"stagenet","btc_amount_sats":100000,"csv_refund_blocks":144,"maker_internal_xonly":"{maker_int}","maker_refund_xonly":"{maker_ref}","adaptor_point_t":"{adaptor_t}"{}}}"#,
+                " ".repeat(16_384)
+            ),
+        ),
+    ];
+
+    for (label, body) in cases {
+        let (code, resp) = http_req(&addr, Some(tok), "POST", "/api/v1/swap/preflight", Some(&body));
+        assert_eq!(code, 400, "case '{label}' must return HTTP 400, got {code}: {resp}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_swap_recovery_health_fail_closed_unix_perms_and_symlinks() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let base = std::env::temp_dir().join(format!(
+        "mc-desktop-swap-perms-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    // Helper assertions for fail-closed HTTP 403 refusal response.
+    let assert_refused = |code: u16, body: &str, ctx: &str| {
+        assert_eq!(code, 403, "{ctx}: expected HTTP 403, got {code}: {body}");
+        assert!(body.contains(r#""ok":false"#), "{ctx}: expected ok:false: {body}");
+        assert!(
+            body.contains(r#""journal_perms_ok":false"#),
+            "{ctx}: expected journal_perms_ok:false: {body}"
+        );
+        assert!(
+            body.contains(r#""journal_refused":true"#),
+            "{ctx}: expected journal_refused:true: {body}"
+        );
+        assert!(
+            body.contains(r#""needs_watchtower_attention":true"#),
+            "{ctx}: expected needs_watchtower_attention:true: {body}"
+        );
+    };
+
+    // 1. World-readable 0o755, 0o777, and sticky-bit 0o1700 directories must be refused
+    //    without mutating directory permissions even across two consecutive calls.
+    for (name, bad_mode) in [("dir755", 0o755u32), ("dir777", 0o777u32), ("dir1700", 0o1700u32)] {
+        let dir = base.join(name);
+        let journal = SwapJournal::open(&dir).unwrap();
+        journal
+            .save(&sample_record(sha256(name.as_bytes()), SwapPhase::XmrFunded))
+            .unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(bad_mode)).unwrap();
+
+        let srv = spawn_desktop_server(DesktopConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            network: "signet".to_string(),
+            swap_journal_dir: Some(dir.clone()),
+            ..DesktopConfig::default()
+        })
+        .unwrap();
+        let addr = srv.listen_addr.to_string();
+        let tok = srv.session_token();
+
+        for attempt in 1..=2 {
+            let (code, body) = http_req(&addr, Some(tok), "GET", "/api/v1/swap/recovery-health", None);
+            assert_refused(code, &body, &format!("{name} attempt {attempt}"));
+            let mode_after = std::fs::symlink_metadata(&dir).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(
+                mode_after, bad_mode,
+                "{name} attempt {attempt}: recovery-health must NOT mutate mode {bad_mode:04o} -> {mode_after:04o}"
+            );
+        }
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    // 2. World-readable .swap.tmp file (0o644) inside 0o700 dir must be refused and remain 0o644.
+    {
+        let dir = base.join("dir_tmp_0644");
+        let _journal = SwapJournal::open(&dir).unwrap();
+        let tmp_file = dir.join("partial.swap.tmp");
+        std::fs::write(&tmp_file, b"secret-partial-state").unwrap();
+        std::fs::set_permissions(&tmp_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let srv = spawn_desktop_server(DesktopConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            network: "signet".to_string(),
+            swap_journal_dir: Some(dir.clone()),
+            ..DesktopConfig::default()
+        })
+        .unwrap();
+        let (code, body) = http_req(
+            &srv.listen_addr.to_string(),
+            Some(srv.session_token()),
+            "GET",
+            "/api/v1/swap/recovery-health",
+            None,
+        );
+        assert_refused(code, &body, "partial.swap.tmp 0644");
+        let mode_after = std::fs::symlink_metadata(&tmp_file).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode_after, 0o644, "tmp file perms must NOT be mutated");
+        std::fs::set_permissions(&tmp_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    // 3. Symlink entry inside 0o700 journal dir must be refused.
+    {
+        let dir = base.join("dir_inner_symlink");
+        let _journal = SwapJournal::open(&dir).unwrap();
+        let outside = base.join("outside.json");
+        std::fs::write(&outside, b"{}").unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.join("linked.json");
+        symlink(&outside, &link).unwrap();
+
+        let srv = spawn_desktop_server(DesktopConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            network: "signet".to_string(),
+            swap_journal_dir: Some(dir.clone()),
+            ..DesktopConfig::default()
+        })
+        .unwrap();
+        let (code, body) = http_req(
+            &srv.listen_addr.to_string(),
+            Some(srv.session_token()),
+            "GET",
+            "/api/v1/swap/recovery-health",
+            None,
+        );
+        assert_refused(code, &body, "symlink inside 0700 dir");
+    }
+
+    // 4. Symlinked journal directory itself (both valid target and broken target) must be refused.
+    {
+        let real_dir = base.join("real_0700_dir");
+        let _journal = SwapJournal::open(&real_dir).unwrap();
+        let dir_link = base.join("symlink_to_journal");
+        symlink(&real_dir, &dir_link).unwrap();
+
+        let srv = spawn_desktop_server(DesktopConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            network: "signet".to_string(),
+            swap_journal_dir: Some(dir_link.clone()),
+            ..DesktopConfig::default()
+        })
+        .unwrap();
+        let (code, body) = http_req(
+            &srv.listen_addr.to_string(),
+            Some(srv.session_token()),
+            "GET",
+            "/api/v1/swap/recovery-health",
+            None,
+        );
+        assert_refused(code, &body, "symlinked journal dir");
+
+        let broken_link = base.join("broken_symlink_journal");
+        symlink(base.join("does_not_exist"), &broken_link).unwrap();
+        let srv2 = spawn_desktop_server(DesktopConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            network: "signet".to_string(),
+            swap_journal_dir: Some(broken_link),
+            ..DesktopConfig::default()
+        })
+        .unwrap();
+        let (code2, body2) = http_req(
+            &srv2.listen_addr.to_string(),
+            Some(srv2.session_token()),
+            "GET",
+            "/api/v1/swap/recovery-health",
+            None,
+        );
+        assert_refused(code2, &body2, "broken symlinked journal dir");
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
 }
