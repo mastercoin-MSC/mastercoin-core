@@ -1,6 +1,10 @@
+#include <omnicore/activation.h>
+#include <omnicore/createpayload.h>
 #include <omnicore/omnicore.h>
 #include <omnicore/rules.h>
+#include <omnicore/tx.h>
 #include <omnicore/utilsbitcoin.h>
+#include <omnicore/validationinterface.h>
 
 #include <chainparams.h>
 #include <test/util/setup_common.h>
@@ -8,6 +12,7 @@
 #include <boost/test/unit_test.hpp>
 
 #include <limits>
+#include <memory>
 #include <stdint.h>
 #include <string>
 
@@ -171,24 +176,79 @@ BOOST_AUTO_TEST_CASE(deactivate_feature_works_past_999999)
     BOOST_CHECK(IsFeatureActivated(FEATURE_METADEX, 1000000));
 }
 
-BOOST_AUTO_TEST_CASE(retired_features_refused_on_mainnet)
+BOOST_AUTO_TEST_CASE(betting_and_fees_activation_messages_accepted_on_mainnet)
 {
-    BOOST_CHECK(IsFeatureRetired(FEATURE_BETTING));
-    BOOST_CHECK(IsFeatureRetired(FEATURE_FEES));
-    BOOST_CHECK(!IsFeatureRetired(FEATURE_SEND_TO_MANY));
-    BOOST_CHECK(!IsFeatureRetired(FEATURE_NONFUNGIBLE));
-    BOOST_CHECK(!IsFeatureRetired(FEATURE_DELEGATEDISSUANCE));
-    BOOST_CHECK(!IsFeatureRetired(FEATURE_AMOUNTBOUNDS));
-
     SelectParams(CBaseChainParams::MAIN);
+    ResetConsensusParams();
+    ClearActivations();
+
+    // interpretPacket() looks up the transaction's block in the active chain.
+    const bool createdValidationInterface = !omniValidationInterface;
+    if (createdValidationInterface) {
+        omniValidationInterface = std::make_shared<COmniValidationInterface>();
+    }
+
     const int txBlock = 900000;
-    const int actBlock = txBlock + ConsensusParams().MIN_ACTIVATION_BLOCKS;
-    BOOST_CHECK(!ActivateFeature(FEATURE_BETTING, actBlock, 0, txBlock));
-    BOOST_CHECK(!ActivateFeature(FEATURE_FEES, actBlock, 0, txBlock));
-    BOOST_CHECK_EQUAL(ConsensusParams().MSC_BET_BLOCK, std::numeric_limits<int>::max());
-    BOOST_CHECK_EQUAL(ConsensusParams().FEES_FEATURE_BLOCK, std::numeric_limits<int>::max());
-    BOOST_CHECK(!IsFeatureActivated(FEATURE_BETTING, actBlock));
-    BOOST_CHECK(!IsFeatureActivated(FEATURE_FEES, actBlock));
+    const std::string sender4of5 = "3Fc5gWzEQh1YGeqVXH6E4GDEGgbZJREJQ3";
+    const std::string sender3of3 = "33jx18123xJS59hnHwCgsr6zvYPfiCussh";
+    const std::string unauthorized = "1JwSSubhmg6iPtRjtyqhUYYH7bZg3Lfy1T";
+
+    auto send = [&](const std::string& sender, uint16_t featureId, int activationBlock, int block) {
+        std::vector<unsigned char> payload = CreatePayload_ActivateFeature(featureId, activationBlock, 0);
+        CMPTransaction tx;
+        tx.Set(sender, sender, 0, uint256(), block, 0, payload.data(), payload.size(), 0, 0);
+        tx.unlockLogic();
+        return tx.interpretPacket();
+    };
+
+    BOOST_REQUIRE(MainNet());
+    const std::vector<uint16_t> features{FEATURE_BETTING, FEATURE_FEES};
+    for (const uint16_t featureId : features) {
+        const std::string& sender = featureId == FEATURE_BETTING ? sender4of5 : sender3of3;
+        auto scheduled = [&]() {
+            return featureId == FEATURE_BETTING ? ConsensusParams().MSC_BET_BLOCK : ConsensusParams().FEES_FEATURE_BLOCK;
+        };
+
+        // Neither feature is active on mainnet without an activation message.
+        BOOST_CHECK_EQUAL(scheduled(), NEVER_ACTIVATED_BLOCK);
+        BOOST_CHECK(!IsFeatureActivated(featureId, txBlock));
+
+        // Unauthorized messages and messages outside the notice window are refused.
+        BOOST_CHECK_EQUAL(send(unauthorized, featureId, txBlock + 2048, txBlock), PKT_ERROR - 51);
+        BOOST_CHECK_EQUAL(send(sender, featureId, txBlock + 2047, txBlock), PKT_ERROR - 54);
+        BOOST_CHECK_EQUAL(send(sender, featureId, txBlock + 12289, txBlock), PKT_ERROR - 54);
+        BOOST_CHECK_EQUAL(scheduled(), NEVER_ACTIVATED_BLOCK);
+        BOOST_CHECK(GetPendingActivations().empty());
+
+        // An authorized 65534 message schedules the feature, as in Omni Core v0.12.0.1.
+        // Use the earliest allowed height for one feature and the latest for the other.
+        const int actBlock = txBlock + (featureId == FEATURE_BETTING ? 2048 : 12288);
+        BOOST_CHECK_EQUAL(send(sender, featureId, actBlock, txBlock), 0);
+        BOOST_CHECK_EQUAL(scheduled(), actBlock);
+        const std::vector<FeatureActivation> pending = GetPendingActivations();
+        BOOST_REQUIRE_EQUAL(pending.size(), 1U);
+        BOOST_CHECK_EQUAL(pending[0].featureId, featureId);
+        BOOST_CHECK_EQUAL(pending[0].activationBlock, actBlock);
+        BOOST_CHECK_EQUAL(pending[0].minClientVersion, 0U);
+
+        CheckLiveActivations(actBlock - 1);
+        BOOST_CHECK(!IsFeatureActivated(featureId, actBlock - 1));
+        BOOST_CHECK_EQUAL(GetPendingActivations().size(), 1U);
+
+        CheckLiveActivations(actBlock);
+        BOOST_CHECK(IsFeatureActivated(featureId, actBlock));
+        BOOST_CHECK(GetPendingActivations().empty());
+        const std::vector<FeatureActivation> completed = GetCompletedActivations();
+        BOOST_REQUIRE_EQUAL(completed.size(), 1U);
+        BOOST_CHECK_EQUAL(completed[0].featureId, featureId);
+
+        // An already active feature cannot be activated again.
+        BOOST_CHECK_EQUAL(send(sender, featureId, actBlock + 2048, actBlock), PKT_ERROR - 54);
+        BOOST_CHECK_EQUAL(scheduled(), actBlock);
+
+        ResetConsensusParams();
+        ClearActivations();
+    }
 
     // Regtest retains activation support for existing functional suites (e.g. omni_feecache.py)
     SelectParams(CBaseChainParams::REGTEST);
@@ -197,6 +257,10 @@ BOOST_AUTO_TEST_CASE(retired_features_refused_on_mainnet)
     BOOST_CHECK(ActivateFeature(FEATURE_FEES, rtActBlock, 0, rtTxBlock));
     BOOST_CHECK(IsFeatureActivated(FEATURE_FEES, rtActBlock));
 
+    if (createdValidationInterface) {
+        omniValidationInterface.reset();
+    }
+    ClearActivations();
     ResetConsensusParams();
     SelectParams(CBaseChainParams::MAIN);
 }
