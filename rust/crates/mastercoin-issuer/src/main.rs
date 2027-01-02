@@ -55,22 +55,76 @@ Usage:
   mastercoin-issuer update-oracles --property <id> --oracle-threshold <t> --oracle <addr> [--oracle <addr> ...] <funding-flags> [<broadcast-flags>]
 
 Funding flags:
-  --utxo <txid:vout:sats:kind[:wif]>       Issuer UTXO (repeatable; kind: p2tr|p2wpkh|p2sh-p2wpkh|p2pkh)
-  --fee-utxo <txid:vout:sats:kind[:wif]>   Optional fee-sponsor UTXO (repeatable)
-  --change <address>                       Change address
-  --rate <sat/vB>                          Target fee rate (default: 10)
-  --quantum-safe-hygiene                   Enforce StrictAtRest hygiene (reject P2TR & key reuse)
+  --utxo <txid:vout:sats:kind[:wif|@wif_file]>     Issuer UTXO (repeatable; kind: p2tr|p2wpkh|p2sh-p2wpkh|p2pkh)
+  --fee-utxo <txid:vout:sats:kind[:wif|@wif_file]> Optional fee-sponsor UTXO (repeatable)
+  --change <address>                               Change address
+  --rate <sat/vB>                                  Target fee rate (default: 10)
+  --quantum-safe-hygiene                           Enforce StrictAtRest hygiene (reject P2TR & key reuse)
 
 Optional broadcast flags (omit for air-gapped dry-run):
-  --proxy <host:port> --api-key <key> --broadcast
+  --proxy <host:port> (--api-key <key> | --api-key-file <path>) --broadcast
 "
     );
 }
 
+const MAX_CLI_SECRET_FILE_BYTES: usize = 512;
+
+fn read_cli_secret_file(path: &str, label: &str) -> Result<String, String> {
+    use std::io::Read;
+    if path.is_empty() {
+        return Err(format!("{label} file path must not be empty"));
+    }
+    let file =
+        std::fs::File::open(path).map_err(|e| format!("cannot open {label} file: {e}"))?;
+    let mut buf = Vec::new();
+    file.take((MAX_CLI_SECRET_FILE_BYTES as u64) + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("cannot read {label} file: {e}"))?;
+    if buf.len() > MAX_CLI_SECRET_FILE_BYTES {
+        for b in &mut buf {
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        return Err(format!(
+            "{label} file exceeds {MAX_CLI_SECRET_FILE_BYTES}-byte limit"
+        ));
+    }
+    let mut raw = match String::from_utf8(buf) {
+        Ok(s) => s,
+        Err(e) => {
+            let mut bad = e.into_bytes();
+            for b in &mut bad {
+                unsafe { std::ptr::write_volatile(b, 0) };
+            }
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+            return Err(format!("{label} file is not valid UTF-8"));
+        }
+    };
+    let trimmed = raw.trim().to_string();
+    por_cli::scrub_string(&mut raw);
+    if trimmed.is_empty() {
+        return Err(format!("{label} file is empty"));
+    }
+    Ok(trimmed)
+}
+
+fn format_unknown_flag(other: &str) -> String {
+    if !other.starts_with('-') {
+        return "unexpected positional argument '<redacted>'".to_string();
+    }
+    match other.split_once('=') {
+        Some((flag, _)) => format!("unknown flag '{}=<redacted>'", flag),
+        None => format!("unknown flag '{}'", other),
+    }
+}
+
 fn parse_utxo(spec: &str) -> Result<UtxoInput, String> {
-    let parts: Vec<&str> = spec.split(':').collect();
+    let parts: Vec<&str> = spec.splitn(5, ':').collect();
     if parts.len() != 4 && parts.len() != 5 {
-        return Err("invalid --utxo (expected txid:vout:sats:kind[:wif])".to_string());
+        return Err("invalid --utxo (expected txid:vout:sats:kind[:wif|@wif_file])".to_string());
+    }
+    if parts.len() == 5 && !parts[4].starts_with('@') && parts[4].contains(':') {
+        return Err("invalid --utxo (expected txid:vout:sats:kind[:wif|@wif_file])".to_string());
     }
     let outpoint = OutPoint::from_display_hex(
         parts[0],
@@ -80,7 +134,14 @@ fn parse_utxo(spec: &str) -> Result<UtxoInput, String> {
     let value_sats = parts[2].parse::<u64>().map_err(|_| "invalid sats")?;
     let kind = SpendingKind::from_str_name(parts[3])?;
     let secret_key = if parts.len() == 5 && !parts[4].is_empty() {
-        Some(SecretKey::from_wif(parts[4])?)
+        if let Some(path) = parts[4].strip_prefix('@') {
+            let mut wif = read_cli_secret_file(path, "WIF")?;
+            let res = SecretKey::from_wif(&wif);
+            por_cli::scrub_string(&mut wif);
+            Some(res?)
+        } else {
+            Some(SecretKey::from_wif(parts[4])?)
+        }
     } else {
         None
     };
@@ -244,6 +305,7 @@ fn parse_common_and_build(
     let mut rate: u64 = 10;
     let mut proxy: Option<SocketAddr> = None;
     let mut api_key: Option<String> = None;
+    let mut api_key_file: Option<String> = None;
     let mut broadcast = false;
 
     let mut i = 0;
@@ -656,10 +718,24 @@ fn parse_common_and_build(
                 i += 1;
                 api_key = Some(args.get(i).ok_or("missing --api-key")?.clone());
             }
+            "--api-key-file" => {
+                i += 1;
+                api_key_file = Some(args.get(i).ok_or("missing --api-key-file")?.clone());
+            }
             "--broadcast" => broadcast = true,
-            other => return Err(format!("unknown flag '{}'", other)),
+            other => return Err(format_unknown_flag(other)),
         }
         i += 1;
+    }
+
+    if api_key.is_some() && api_key_file.is_some() {
+        if let Some(mut k) = api_key {
+            por_cli::scrub_string(&mut k);
+        }
+        return Err("specify only one of --api-key or --api-key-file".to_string());
+    }
+    if let Some(path) = api_key_file {
+        api_key = Some(read_cli_secret_file(&path, "API key")?);
     }
 
     if matches!(cmd, "report" | "por-sign" | "por-decode" | "por-verify")
@@ -668,6 +744,9 @@ fn parse_common_and_build(
             || !fee_inputs.is_empty()
             || change_address.is_some())
     {
+        if let Some(mut k) = api_key {
+            por_cli::scrub_string(&mut k);
+        }
         return Err(format!(
             "{cmd} is read-only and rejects --broadcast/--utxo/--fee-utxo/--change"
         ));
@@ -682,9 +761,10 @@ fn parse_common_and_build(
 
     if cmd == "report" {
         let addr = proxy.ok_or("--proxy is required")?;
-        let key = api_key.ok_or("--api-key is required")?;
+        let mut key = api_key.ok_or("--api-key or --api-key-file is required")?;
         let pid = property_id.ok_or("--property is required")?;
-        let client = ProxyRpcClient::new(addr, key);
+        let client = ProxyRpcClient::new(addr, &key);
+        por_cli::scrub_string(&mut key);
         let rep = fetch_compliance_report(&client, pid, auditor_vk)?;
         println!("{}", rep.to_json());
         return Ok(None);
@@ -1227,5 +1307,62 @@ mod tests {
             bad[i + 1] = issuer_sk.to_wif();
         }
         assert!(parse_common_and_build("anchor-por", &bad).is_err());
+
+        // [H-3] @wif_file in --utxo, --api-key-file, and --flag=SECRET redaction
+        let tmp = std::env::temp_dir().join(format!("mc_issuer_cli_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let wif_file = tmp.join("issuer.wif");
+        let key_file = tmp.join("proxy.key");
+        std::fs::write(&wif_file, format!("  {}\n", issuer_sk.to_wif())).unwrap();
+        std::fs::write(&key_file, "  bearer-secret-token-123  \n").unwrap();
+
+        let change_s =
+            Address::p2wpkh_from_pubkey(&change_sk.compressed_pubkey(), Network::Regtest).encode();
+        let (built_at, common_at) = parse_common_and_build(
+            "enable-freezing",
+            &[
+                "--property".into(),
+                "42".into(),
+                "--utxo".into(),
+                format!("{}:0:100000:p2wpkh:@{}", "aa".repeat(32), wif_file.to_string_lossy()),
+                "--change".into(),
+                change_s.clone(),
+                "--api-key-file".into(),
+                key_file.to_string_lossy().into_owned(),
+            ],
+        )
+        .unwrap()
+        .unwrap();
+        assert!(built_at.signed);
+        assert_eq!(common_at.api_key.as_deref(), Some("bearer-secret-token-123"));
+
+        // Passing both --api-key and --api-key-file must fail closed
+        assert!(parse_common_and_build(
+            "enable-freezing",
+            &[
+                "--property".into(),
+                "42".into(),
+                "--utxo".into(),
+                format!("{}:0:100000:p2wpkh:@{}", "aa".repeat(32), wif_file.to_string_lossy()),
+                "--change".into(),
+                change_s,
+                "--api-key".into(),
+                "inline".into(),
+                "--api-key-file".into(),
+                key_file.to_string_lossy().into_owned(),
+            ]
+        )
+        .is_err());
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let secret = "cSuperSecretIssuerWifOrApiKey999";
+        for err in [
+            parse_common_and_build("enable-freezing", &[format!("--issuer-wif={secret}")]).unwrap_err(),
+            parse_common_and_build("enable-freezing", &[format!("--api-key={secret}")]).unwrap_err(),
+            parse_common_and_build("enable-freezing", &[secret.to_string()]).unwrap_err(),
+        ] {
+            assert!(!err.contains(secret), "leaked secret: {err}");
+            assert!(err.contains("<redacted>"), "missing redaction marker: {err}");
+        }
     }
 }

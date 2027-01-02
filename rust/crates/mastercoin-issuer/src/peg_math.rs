@@ -208,9 +208,13 @@ pub fn phase_a_par(amount: u64, ratio_num: u64, ratio_den: u64) -> Result<u64, S
     mul_div_floor_i64(amount, ratio_num, ratio_den)
 }
 
-/// Phase A par payout with `MAX_INT_8_BYTES` (`INT64_MAX`) overflow saturation matching
-/// epoch redemption settlement in `src/omnicore/peg.cpp:444-449`.
-pub fn phase_a_par_saturating(amount: u64, ratio_num: u64, ratio_den: u64) -> Result<u64, String> {
+/// Phase A par payout with `MAX_INT_8_BYTES` (`INT64_MAX`) overflow saturation and exact
+/// remainder flag `(par, rem_nonzero)` matching `src/omnicore/peg.cpp:444-449, 536-539`.
+pub fn phase_a_par_saturating_with_rem(
+    amount: u64,
+    ratio_num: u64,
+    ratio_den: u64,
+) -> Result<(u64, bool), String> {
     if amount > MAX_INT_8_BYTES
         || ratio_num == 0
         || ratio_num > MAX_INT_8_BYTES
@@ -219,8 +223,16 @@ pub fn phase_a_par_saturating(amount: u64, ratio_num: u64, ratio_den: u64) -> Re
     {
         return Err("phase_a_par_saturating input out of 1..=MAX_INT_8_BYTES bounds".into());
     }
-    let q = ((amount as u128) * (ratio_num as u128)) / (ratio_den as u128);
-    Ok(q.min(MAX_INT_8_BYTES as u128) as u64)
+    let prod = (amount as u128) * (ratio_num as u128);
+    let q = prod / (ratio_den as u128);
+    let rem_nonzero = (prod % (ratio_den as u128)) != 0;
+    Ok((q.min(MAX_INT_8_BYTES as u128) as u64, rem_nonzero))
+}
+
+/// Phase A par payout with `MAX_INT_8_BYTES` (`INT64_MAX`) overflow saturation matching
+/// epoch redemption settlement in `src/omnicore/peg.cpp:444-449`.
+pub fn phase_a_par_saturating(amount: u64, ratio_num: u64, ratio_den: u64) -> Result<u64, String> {
+    phase_a_par_saturating_with_rem(amount, ratio_num, ratio_den).map(|(q, _)| q)
 }
 
 /// Phase B par payout in bond base-units (`PEG-DESIGN.md` §7.2, `PegPhaseBPar`):
@@ -247,6 +259,29 @@ pub fn phase_b_par(
     Ok(out)
 }
 
+/// Phase B par payout with `MAX_INT_8_BYTES` (`INT64_MAX`) overflow saturation and exact
+/// remainder flag `(par, rem_nonzero)` matching `src/omnicore/peg.cpp:451-455, 540-549`.
+pub fn phase_b_par_saturating_with_rem(
+    amount: u64,
+    peg_divisible: bool,
+    price_1e8: u64,
+    bond_divisible: bool,
+) -> Result<(u64, bool), String> {
+    if amount > MAX_INT_8_BYTES || price_1e8 == 0 || price_1e8 > MAX_INT_8_BYTES {
+        return Err("phase_b_par_saturating input out of bounds".into());
+    }
+    let peg_scale: u128 = if peg_divisible { PEG_PRICE_SCALE as u128 } else { 1 };
+    let bond_scale: u128 = if bond_divisible { PEG_PRICE_SCALE as u128 } else { 1 };
+    let num = U256::mul_u128(amount as u128, (PEG_PRICE_SCALE as u128) * bond_scale);
+    let den = U256::mul_u128(price_1e8 as u128, peg_scale);
+    let (q, rem_nonzero) = num.div_rem(den).ok_or("phase_b_par_saturating division by zero")?;
+    let par = q
+        .to_u64()
+        .map(|v| v.min(MAX_INT_8_BYTES))
+        .unwrap_or(MAX_INT_8_BYTES);
+    Ok((par, rem_nonzero))
+}
+
 /// Phase B par payout with `MAX_INT_8_BYTES` (`INT64_MAX`) overflow saturation matching
 /// epoch redemption settlement in `src/omnicore/peg.cpp:451-455` (so tiny prices never burn
 /// tokens for 0 payout, instead capping `par` at `MAX_INT_8_BYTES` for `pro_rata_payout`).
@@ -256,17 +291,7 @@ pub fn phase_b_par_saturating(
     price_1e8: u64,
     bond_divisible: bool,
 ) -> Result<u64, String> {
-    if amount > MAX_INT_8_BYTES || price_1e8 == 0 || price_1e8 > MAX_INT_8_BYTES {
-        return Err("phase_b_par_saturating input out of bounds".into());
-    }
-    let peg_scale: u128 = if peg_divisible { PEG_PRICE_SCALE as u128 } else { 1 };
-    let bond_scale: u128 = if bond_divisible { PEG_PRICE_SCALE as u128 } else { 1 };
-    let num = U256::mul_u128(amount as u128, (PEG_PRICE_SCALE as u128) * bond_scale);
-    let den = U256::mul_u128(price_1e8 as u128, peg_scale);
-    let (q, _) = num.div_rem(den).ok_or("phase_b_par_saturating division by zero")?;
-    Ok(q.to_u64()
-        .map(|v| v.min(MAX_INT_8_BYTES))
-        .unwrap_or(MAX_INT_8_BYTES))
+    phase_b_par_saturating_with_rem(amount, peg_divisible, price_1e8, bond_divisible).map(|(q, _)| q)
 }
 
 /// Pro-rata epoch payout (`PEG-DESIGN.md` §7.2): `min(par, floor(bond_total * amount / supply))`.
@@ -506,39 +531,91 @@ pub struct StaleExitWindfallParams {
     pub bond_divisible: bool,
 }
 
-/// Result of settling one completed redemption epoch (`PEG-DESIGN.md` §7.2 & §11.10).
+/// Par valuation rule returning `(saturating_par, par_had_remainder)` for multi-epoch deferred
+/// queue settlement (`src/omnicore/peg.cpp:441-458, 527-553`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RedemptionParRule {
+    PhaseA {
+        ratio_num: u64,
+        ratio_den: u64,
+    },
+    PhaseB {
+        peg_divisible: bool,
+        price_1e8: u64,
+        bond_divisible: bool,
+    },
+}
+
+/// Trait abstracting par payout + remainder evaluation for [`settle_deferred_redemption_queue`].
+pub trait ParValuation {
+    fn par_with_remainder(&self, amount: u64) -> Result<(u64, bool), String>;
+}
+
+impl ParValuation for RedemptionParRule {
+    fn par_with_remainder(&self, amount: u64) -> Result<(u64, bool), String> {
+        match *self {
+            RedemptionParRule::PhaseA {
+                ratio_num,
+                ratio_den,
+            } => phase_a_par_saturating_with_rem(amount, ratio_num, ratio_den),
+            RedemptionParRule::PhaseB {
+                peg_divisible,
+                price_1e8,
+                bond_divisible,
+            } => phase_b_par_saturating_with_rem(amount, peg_divisible, price_1e8, bond_divisible),
+        }
+    }
+}
+
+impl<F> ParValuation for F
+where
+    F: Fn(u64) -> Result<(u64, bool), String>,
+{
+    fn par_with_remainder(&self, amount: u64) -> Result<(u64, bool), String> {
+        self(amount)
+    }
+}
+
+/// Result of settling a multi-epoch deferred redemption queue keyed by `(epoch, address)`
+/// matching `ProcessPegEpochSettlement` (`src/omnicore/peg.cpp:375-589`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EpochSettlementOutcome {
+pub struct DeferredQueueSettlementOutcome {
+    /// Per-`(epoch, address)` bond payouts in deterministic `(epoch, address)` settlement order.
+    pub payouts_by_entry: BTreeMap<(u64, String), u64>,
+    /// Summed bond payouts per redeemer address across all settled epochs.
     pub payouts_by_address: BTreeMap<String, u64>,
     pub total_burned_pegged: u64,
     pub total_paid_bond: u64,
     pub post_bond_reserve: u64,
     pub post_supply: u64,
+    /// Increment to `sp.rounding_dust_bound` (`PEG-DESIGN.md` §6.1 rule 6, `src/omnicore/peg.cpp:527-553`):
+    /// incremented by `1` for each settled entry with `pay > 0` whose binding floor division left
+    /// a non-zero remainder.
+    pub added_rounding_dust_bound: u64,
     /// Increase in excess collateral created by `STALE_EXIT` settlement (`post_excess - pre_excess`),
     /// permanently locked into `sunk_windfall_bond` (`PEG-DESIGN.md` §11.10, `src/omnicore/peg.cpp:563-588`).
     pub added_sunk_windfall_bond: u64,
 }
 
-/// Deterministic epoch redemption settler matching `ProcessPegEpochSettlement`
-/// (`src/omnicore/peg.cpp:403-589`, `PEG-DESIGN.md` §§7.2, 8.3, 11.10).
-///
-/// Both normal and `STALE_EXIT` epochs cap each payout at `min(par, floor(bond_reserve * r_i / S))`
-/// (callers should pass [`phase_a_par_saturating`] or [`phase_b_par_saturating`] in `par_fn` to match
-/// C++ `INT64_MAX` overflow saturation). When `stale_exit_windfall` is `Some(...)`, any increase in
-/// excess collateral (`post_excess - pre_excess`) is reported in `added_sunk_windfall_bond` while
-/// `post_bond_reserve` retains `bond_reserve - total_paid_bond`.
-pub fn settle_redemption_epoch(
+/// Settle a multi-epoch deferred redemption queue keyed by `(epoch, address)` matching
+/// `ProcessPegEpochSettlement` (`src/omnicore/peg.cpp:375-589`).
+pub fn settle_deferred_redemption_queue(
     bond_reserve: u64,
     supply: u64,
-    requests: &BTreeMap<String, u64>,
-    par_fn: impl Fn(u64) -> Result<u64, String>,
+    requests: &BTreeMap<(u64, String), u64>,
+    par_rule: impl ParValuation,
     stale_exit_windfall: Option<StaleExitWindfallParams>,
-) -> Result<EpochSettlementOutcome, String> {
+) -> Result<DeferredQueueSettlementOutcome, String> {
     if bond_reserve > MAX_INT_8_BYTES || supply > MAX_INT_8_BYTES {
-        return Err("settle_redemption_epoch reserve or supply exceeds MAX_INT_8_BYTES".into());
+        return Err(
+            "settle_deferred_redemption_queue reserve or supply exceeds MAX_INT_8_BYTES".into(),
+        );
     }
     let mut total_burned = 0u64;
     for &amt in requests.values() {
+        if amt > MAX_INT_8_BYTES {
+            return Err("redemption request amount exceeds MAX_INT_8_BYTES".into());
+        }
         total_burned = total_burned
             .checked_add(amt)
             .ok_or("redemption epoch sum overflow")?;
@@ -561,13 +638,16 @@ pub fn settle_redemption_epoch(
         _ => 0,
     };
 
-    let mut payouts = BTreeMap::new();
+    let mut payouts_by_entry = BTreeMap::new();
+    let mut payouts_by_address = BTreeMap::new();
     let mut total_paid = 0u64;
-    for (addr, &amt) in requests {
+    let mut added_rounding_dust_bound = 0u64;
+
+    for ((epoch, addr), &amt) in requests {
         if amt == 0 {
             continue;
         }
-        let par = par_fn(amt)?;
+        let (par, par_had_rem) = par_rule.par_with_remainder(amt)?;
         let mut pay = pro_rata_payout(bond_reserve, amt, supply, par)?;
         let max_pay = bond_reserve.saturating_sub(total_paid);
         if pay > max_pay {
@@ -576,7 +656,24 @@ pub fn settle_redemption_epoch(
         total_paid = total_paid
             .checked_add(pay)
             .ok_or("epoch total bond payout overflow")?;
-        payouts.insert(addr.clone(), pay);
+        payouts_by_entry.insert((*epoch, addr.clone()), pay);
+        let addr_entry = payouts_by_address.entry(addr.clone()).or_insert(0u64);
+        *addr_entry = addr_entry
+            .checked_add(pay)
+            .ok_or("per-address bond payout overflow")?;
+
+        if pay > 0 && supply > 0 {
+            let prod = (bond_reserve as u128) * (amt as u128);
+            let pro_rata_share = (prod / (supply as u128)) as u64;
+            let had_rem = if pay == pro_rata_share {
+                (prod % (supply as u128)) != 0
+            } else {
+                par_had_rem
+            };
+            if had_rem && added_rounding_dust_bound < MAX_INT_8_BYTES {
+                added_rounding_dust_bound += 1;
+            }
+        }
     }
     if total_paid > bond_reserve {
         return Err("epoch total bond payout exceeded bond_reserve".into());
@@ -605,13 +702,59 @@ pub fn settle_redemption_epoch(
         _ => 0,
     };
 
-    Ok(EpochSettlementOutcome {
-        payouts_by_address: payouts,
+    Ok(DeferredQueueSettlementOutcome {
+        payouts_by_entry,
+        payouts_by_address,
         total_burned_pegged: total_burned,
         total_paid_bond: total_paid,
         post_bond_reserve,
         post_supply,
+        added_rounding_dust_bound,
         added_sunk_windfall_bond,
+    })
+}
+
+/// Result of settling one completed redemption epoch (`PEG-DESIGN.md` §7.2 & §11.10).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EpochSettlementOutcome {
+    pub payouts_by_address: BTreeMap<String, u64>,
+    pub total_burned_pegged: u64,
+    pub total_paid_bond: u64,
+    pub post_bond_reserve: u64,
+    pub post_supply: u64,
+    /// Increase in excess collateral created by `STALE_EXIT` settlement (`post_excess - pre_excess`),
+    /// permanently locked into `sunk_windfall_bond` (`PEG-DESIGN.md` §11.10, `src/omnicore/peg.cpp:563-588`).
+    pub added_sunk_windfall_bond: u64,
+}
+
+/// Deterministic single-epoch redemption settler matching `ProcessPegEpochSettlement`
+/// (`src/omnicore/peg.cpp:403-589`, `PEG-DESIGN.md` §§7.2, 8.3, 11.10), delegating to epoch `0`
+/// of [`settle_deferred_redemption_queue`].
+pub fn settle_redemption_epoch(
+    bond_reserve: u64,
+    supply: u64,
+    requests: &BTreeMap<String, u64>,
+    par_fn: impl Fn(u64) -> Result<u64, String>,
+    stale_exit_windfall: Option<StaleExitWindfallParams>,
+) -> Result<EpochSettlementOutcome, String> {
+    let mut keyed = BTreeMap::new();
+    for (addr, &amt) in requests {
+        keyed.insert((0u64, addr.clone()), amt);
+    }
+    let out = settle_deferred_redemption_queue(
+        bond_reserve,
+        supply,
+        &keyed,
+        |amt| Ok((par_fn(amt)?, false)),
+        stale_exit_windfall,
+    )?;
+    Ok(EpochSettlementOutcome {
+        payouts_by_address: out.payouts_by_address,
+        total_burned_pegged: out.total_burned_pegged,
+        total_paid_bond: out.total_paid_bond,
+        post_bond_reserve: out.post_bond_reserve,
+        post_supply: out.post_supply,
+        added_sunk_windfall_bond: out.added_sunk_windfall_bond,
     })
 }
 
@@ -785,5 +928,73 @@ mod tests {
         assert_eq!(stale_full.post_bond_reserve, 50 * coin);
         assert_eq!(stale_full.post_supply, 0);
         assert_eq!(stale_full.added_sunk_windfall_bond, 20 * coin);
+    }
+
+    #[test]
+    fn test_multi_epoch_deferred_redemption_queue_and_rounding_dust_bound_parity() {
+        // Multi-epoch deferred queue: Alice redeemed in epoch 1 (100) AND epoch 2 (100),
+        // Bob redeemed in epoch 1 (100), supply = 300, bond_reserve = 100 (pro-rata RECOVERY:
+        // each 100-unit entry gets floor(100 * 100 / 300) = 33 with remainder 100 != 0 -> dust_bound += 3!).
+        let mut queue = BTreeMap::new();
+        queue.insert((1u64, "alice".to_string()), 100u64);
+        queue.insert((1u64, "bob".to_string()), 100u64);
+        queue.insert((2u64, "alice".to_string()), 100u64);
+
+        let out = settle_deferred_redemption_queue(
+            100,
+            300,
+            &queue,
+            RedemptionParRule::PhaseA {
+                ratio_num: 1,
+                ratio_den: 1,
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(out.payouts_by_entry[&(1, "alice".to_string())], 33);
+        assert_eq!(out.payouts_by_entry[&(1, "bob".to_string())], 33);
+        assert_eq!(out.payouts_by_entry[&(2, "alice".to_string())], 33);
+        assert_eq!(out.payouts_by_address["alice"], 66);
+        assert_eq!(out.payouts_by_address["bob"], 33);
+        assert_eq!(out.total_paid_bond, 99);
+        assert_eq!(out.post_bond_reserve, 1);
+        assert_eq!(out.post_supply, 0);
+        assert_eq!(out.added_rounding_dust_bound, 3);
+
+        // Exact-division settlement (no remainder) must accrue ZERO rounding_dust_bound!
+        let exact = settle_deferred_redemption_queue(
+            300,
+            300,
+            &queue,
+            RedemptionParRule::PhaseA {
+                ratio_num: 1,
+                ratio_den: 1,
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(exact.total_paid_bond, 300);
+        assert_eq!(exact.added_rounding_dust_bound, 0);
+
+        // Par-capped Phase B settlement where par division leaves a remainder (`pay == par < pro_rata_share`)
+        // accrues 1 dust bound per remainder entry, whereas zero-payout tiny requests accrue 0 (anti-griefing §6.1 rule 6).
+        let mut par_queue = BTreeMap::new();
+        par_queue.insert((4u64, "alice".to_string()), 100_000_000u64); // $1.00 at $3.00/bond -> 33_333_333 + rem
+        par_queue.insert((5u64, "griefer".to_string()), 1u64); // 1 willet at $3.00/bond -> par = 0 -> pay = 0!
+        let par_out = settle_deferred_redemption_queue(
+            500_000_000,
+            200_000_000,
+            &par_queue,
+            RedemptionParRule::PhaseB {
+                peg_divisible: true,
+                price_1e8: 300_000_000,
+                bond_divisible: true,
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(par_out.payouts_by_entry[&(4, "alice".to_string())], 33_333_333);
+        assert_eq!(par_out.payouts_by_entry[&(5, "griefer".to_string())], 0);
+        assert_eq!(par_out.added_rounding_dust_bound, 1);
     }
 }

@@ -72,4 +72,23 @@ for (const doc of [
 assert.ok(html.includes("VERIFY-MILESTONES.md"), "Missing VERIFY-MILESTONES.md link in index.html");
 assert.ok(html.includes("SIGNET-MUSD-DEMO.md"), "Missing SIGNET-MUSD-DEMO.md link in index.html");
 
+// 5. Red-team UI regression checks (badge spoofing, float53 precision, sync guard)
+assert.match(js, /parseDecimalWillets/, "Simulator must parse decimal strings directly to BigInt without float53 * 1e8");
+assert.doesNotMatch(js, /Math\.round\(clamped \* 1e8\)/, "Float53 * 1e8 precision loss must not remain in app.js");
+assert.match(js, /Spoofed MCPR1 \(Sender != Property Issuer\)/, "MCPR1 card must flag non-issuer sender spoofing");
+assert.match(js, /Undercollateralized vs Actual L1 Supply/, "MCPR1 card must flag under-reported L1 supply");
+assert.match(js, /Expired MCPR1 Anchor/, "MCPR1 card must flag expired MCPR1 anchors");
+assert.match(js, /Rejected: Mint Delta Must Be > 0/, "Simulator must explain delta <= 0 rejection");
+
+// Verify MCPT verdict regex never classifies 'invalid/refused' as green badge-ok!
+const classifyMcpt = (verdict) =>
+  /\b(?:invalid|refused|non-canonical)\b/i.test(verdict)
+    ? "badge-err"
+    : /\bapplied\b|^valid:/i.test(verdict)
+      ? "badge-ok"
+      : "badge-warn";
+assert.equal(classifyMcpt("invalid/refused by Mastercoin Core #767 consensus"), "badge-err");
+assert.equal(classifyMcpt("CANONICAL (UNVERIFIED)"), "badge-warn");
+assert.equal(classifyMcpt("valid: applied by Mastercoin Core #767 consensus"), "badge-ok");
+
 console.log("mastercoin-signet smoke test: PASS");

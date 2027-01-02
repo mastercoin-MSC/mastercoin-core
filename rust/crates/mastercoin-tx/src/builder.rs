@@ -488,6 +488,30 @@ pub fn build_class_c_tx(req: &BuildClassCRequest) -> Result<BuiltTransaction, St
         }
     }
 
+    let sender_spk = match req.sender_inputs.first() {
+        Some(first_sender) => {
+            if req.change_address.network == Network::Mainnet
+                && matches!(first_sender.kind, SpendingKind::P2wpkh | SpendingKind::P2tr)
+            {
+                return Err(
+                    "witness sender input (P2WPKH/P2TR) cannot be used for Omni Class C on mainnet (WITNESS_V0/V1_BLOCK = NEVER_ACTIVATED_BLOCK; use P2PKH or P2SH-P2WPKH)"
+                        .to_string(),
+                );
+            }
+            derive_input_script_pubkey(first_sender)?
+        }
+        None => None,
+    };
+
+    if let (Some(ref rcpt), Some(ref s_spk)) = (&req.recipient, &sender_spk) {
+        if rcpt.script_pubkey() == *s_spk && req.change_address.script_pubkey() != *s_spk {
+            return Err(
+                "Omni Class C strips a single sender output as change when a non-sender output is present, which would misroute tokens/authority to change_address (use --change <sender_address> or a distinct recipient address)"
+                    .to_string(),
+            );
+        }
+    }
+
     match &req.payload {
         OmniPayload::SendToMany { .. } => {
             return Err(
@@ -496,6 +520,7 @@ pub fn build_class_c_tx(req: &BuildClassCRequest) -> Result<BuiltTransaction, St
             );
         }
         OmniPayload::SimpleSend { .. }
+        | OmniPayload::SimpleSendReversible { .. }
         | OmniPayload::SendAll { .. }
         | OmniPayload::SendNonFungible { .. }
         | OmniPayload::DexAccept { .. }
@@ -517,15 +542,17 @@ pub fn build_class_c_tx(req: &BuildClassCRequest) -> Result<BuiltTransaction, St
                             .to_string(),
                     );
                 }
-                if let Some(first_sender) = req.sender_inputs.first() {
-                    if let Some(sender_spk) = derive_input_script_pubkey(first_sender)? {
-                        if req.change_address.script_pubkey() != sender_spk {
-                            return Err(
-                                "Grant (Type 55) without recipient requires change_address to match sender_inputs[0] (otherwise omnicored selects change_address as strReference and mints tokens to change)"
-                                    .to_string(),
-                            );
-                        }
-                    }
+                let Some(ref s_spk) = sender_spk else {
+                    return Err(
+                        "Grant (Type 55) without recipient requires a signed/keyed sender_inputs[0] so change_address == sender can be verified (or pass an explicit recipient address)"
+                            .to_string(),
+                    );
+                };
+                if req.change_address.script_pubkey() != *s_spk {
+                    return Err(
+                        "Grant (Type 55) without recipient requires change_address to match sender_inputs[0] (otherwise omnicored selects change_address as strReference and mints tokens to change)"
+                            .to_string(),
+                    );
                 }
             }
         }
@@ -622,6 +649,17 @@ pub fn build_send_to_many(req: &BuildSendToManyRequest) -> Result<BuiltTransacti
     }
     if req.sender_inputs.is_empty() {
         return Err("at least one sender UTXO is required".to_string());
+    }
+    if req.change_address.network == Network::Mainnet
+        && matches!(
+            req.sender_inputs[0].kind,
+            SpendingKind::P2wpkh | SpendingKind::P2tr
+        )
+    {
+        return Err(
+            "witness sender input (P2WPKH/P2TR) cannot be used for Omni Class C SendToMany on mainnet (WITNESS_V0/V1_BLOCK = NEVER_ACTIVATED_BLOCK)"
+                .to_string(),
+        );
     }
     if req.fee_rate_sat_vb == 0 {
         return Err("fee_rate_sat_vb must be >= 1".to_string());
@@ -1997,5 +2035,139 @@ mod tests {
         })
         .unwrap_err();
         assert!(err_net.contains("cross-network"), "got: {err_net}");
+    }
+
+    #[test]
+    fn attack_class_c_self_recipient_distinct_change_misroute_and_mainnet_witness_sender_refused() {
+        let sender_sk = test_key(111, Network::Regtest);
+        let other_sk = test_key(112, Network::Regtest);
+        let sender_addr =
+            Address::p2wpkh_from_pubkey(&sender_sk.compressed_pubkey(), Network::Regtest);
+        let other_change =
+            Address::p2wpkh_from_pubkey(&other_sk.compressed_pubkey(), Network::Regtest);
+        let sender_utxo = UtxoInput {
+            outpoint: OutPoint::from_display_hex(&hex::encode(&[0xb1u8; 32]), 0).unwrap(),
+            value_sats: 100_000,
+            kind: SpendingKind::P2wpkh,
+            secret_key: Some(sender_sk),
+        };
+
+        // 1. Self-recipient (rcpt == sender) + distinct change_address (change != sender) MUST fail closed
+        //    across SimpleSend, ChangeIssuer, Grant, etc. (otherwise omnicore.cpp:1162 strips sender output as change!)
+        for payload in [
+            OmniPayload::SimpleSend {
+                property_id: 1,
+                amount: 50_000_000,
+            },
+            OmniPayload::ChangeIssuer { property_id: 3 },
+            OmniPayload::Grant {
+                property_id: 3,
+                amount: 50_000_000,
+                info: String::new(),
+            },
+        ] {
+            let err = build_class_c_tx(&BuildClassCRequest {
+                payload,
+                recipient: Some(sender_addr.clone()),
+                sender_inputs: vec![sender_utxo.clone()],
+                fee_inputs: vec![],
+                change_address: other_change.clone(),
+                fee_rate_sat_vb: 5,
+                min_relay_fee_sat_kvb: 3_000,
+                reference_amount_sats: None,
+            })
+            .unwrap_err();
+            assert!(
+                err.contains("strips a single sender output as change"),
+                "unexpected error: {err}"
+            );
+        }
+
+        // Self-recipient WITH change_address == sender succeeds cleanly (both outputs pay sender)
+        assert!(build_class_c_tx(&BuildClassCRequest {
+            payload: OmniPayload::SimpleSend {
+                property_id: 1,
+                amount: 50_000_000,
+            },
+            recipient: Some(sender_addr.clone()),
+            sender_inputs: vec![sender_utxo.clone()],
+            fee_inputs: vec![],
+            change_address: sender_addr.clone(),
+            fee_rate_sat_vb: 5,
+            min_relay_fee_sat_kvb: 3_000,
+            reference_amount_sats: None,
+        })
+        .is_ok());
+
+        // 2. SimpleSendReversible without recipient MUST fail closed
+        assert!(build_class_c_tx(&BuildClassCRequest {
+            payload: OmniPayload::SimpleSendReversible {
+                property_id: 1,
+                amount: 50_000_000,
+                window_blocks: 144,
+            },
+            recipient: None,
+            sender_inputs: vec![sender_utxo],
+            fee_inputs: vec![],
+            change_address: sender_addr.clone(),
+            fee_rate_sat_vb: 5,
+            min_relay_fee_sat_kvb: 3_000,
+            reference_amount_sats: None,
+        })
+        .is_err());
+
+        // 3. Unsigned Grant without recipient (sender_spk == None) MUST fail closed
+        let unsigned_utxo = UtxoInput {
+            outpoint: OutPoint::from_display_hex(&hex::encode(&[0xb2u8; 32]), 0).unwrap(),
+            value_sats: 100_000,
+            kind: SpendingKind::P2wpkh,
+            secret_key: None,
+        };
+        let err_unkeyed_grant = build_class_c_tx(&BuildClassCRequest {
+            payload: OmniPayload::Grant {
+                property_id: 3,
+                amount: 10_000,
+                info: String::new(),
+            },
+            recipient: None,
+            sender_inputs: vec![unsigned_utxo],
+            fee_inputs: vec![],
+            change_address: sender_addr,
+            fee_rate_sat_vb: 5,
+            min_relay_fee_sat_kvb: 3_000,
+            reference_amount_sats: None,
+        })
+        .unwrap_err();
+        assert!(err_unkeyed_grant.contains("sender_inputs[0]"), "got: {err_unkeyed_grant}");
+
+        // 4. Mainnet witness sender inputs (P2WPKH and P2TR on sender_inputs[0]) MUST fail closed
+        let main_sk = test_key(113, Network::Mainnet);
+        let main_rcpt =
+            Address::p2sh_p2wpkh_from_pubkey(&test_key(114, Network::Mainnet).compressed_pubkey(), Network::Mainnet);
+        let main_change =
+            Address::p2sh_p2wpkh_from_pubkey(&main_sk.compressed_pubkey(), Network::Mainnet);
+        for wit_kind in [SpendingKind::P2wpkh, SpendingKind::P2tr] {
+            let main_wit_utxo = UtxoInput {
+                outpoint: OutPoint::from_display_hex(&hex::encode(&[0xb3u8; 32]), 0).unwrap(),
+                value_sats: 100_000,
+                kind: wit_kind,
+                secret_key: Some(main_sk.clone()),
+            };
+            let err_main = build_class_c_tx(&BuildClassCRequest {
+                payload: OmniPayload::SimpleSend {
+                    property_id: 1,
+                    amount: 1_000,
+                },
+                recipient: Some(main_rcpt.clone()),
+                sender_inputs: vec![main_wit_utxo],
+                fee_inputs: vec![],
+                change_address: main_change.clone(),
+                fee_rate_sat_vb: 5,
+                min_relay_fee_sat_kvb: 3_000,
+                reference_amount_sats: None,
+            })
+            .unwrap_err();
+            assert!(err_main.contains("witness sender input"), "got: {err_main}");
+        }
     }
 }

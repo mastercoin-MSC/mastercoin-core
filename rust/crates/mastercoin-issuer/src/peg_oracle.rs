@@ -28,6 +28,8 @@ pub const BITVM2_MIN_CHALLENGE_WINDOW_SECS: u64 = 21 * 3600;
 pub const MIN_FEDERATION_THRESHOLD: u16 = 2;
 /// Maximum BIP-67 federation signer count (`n <= 15`).
 pub const MAX_FEDERATION_SIGNERS: u16 = 15;
+/// Hard ceiling on future quote timestamp clock skew (`30s`).
+pub const MAX_FUTURE_CLOCK_SKEW_SECS: u64 = 30;
 
 /// Single spot BTC/USD quote sample (`price_1e8` = USD per 1.00000000 bond unit * `10^8`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,6 +95,12 @@ impl QuoteAggregationPolicy {
         }
         if self.max_quorum_spread_bps > 10_000 {
             return Err("max_quorum_spread_bps must be <= 10000".into());
+        }
+        if self.max_future_skew_secs > MAX_FUTURE_CLOCK_SKEW_SECS {
+            return Err(format!(
+                "max_future_skew_secs {} must be <= {}",
+                self.max_future_skew_secs, MAX_FUTURE_CLOCK_SKEW_SECS
+            ));
         }
         Ok(())
     }
@@ -175,10 +183,11 @@ pub fn aggregate_spot_quotes(
         if q.timestamp_unix == 0 {
             return Err(format!("quote from {} has zero timestamp", q.venue));
         }
-        if q.timestamp_unix > now_unix.saturating_add(policy.max_future_skew_secs) {
+        let allowed_future_skew = policy.max_future_skew_secs.min(MAX_FUTURE_CLOCK_SKEW_SECS);
+        if q.timestamp_unix > now_unix.saturating_add(allowed_future_skew) {
             return Err(format!(
                 "quote from {} timestamp {} exceeds max future skew (+{}s from {})",
-                q.venue, q.timestamp_unix, policy.max_future_skew_secs, now_unix
+                q.venue, q.timestamp_unix, allowed_future_skew, now_unix
             ));
         }
         if now_unix.saturating_sub(q.timestamp_unix) > policy.max_quote_age_secs {
@@ -202,7 +211,7 @@ pub fn aggregate_spot_quotes(
         .div_ceil(median_1e8 as u128)
         .min(u64::MAX as u128) as u64;
 
-    let w = policy.min_sources;
+    let w = policy.min_sources.max(prices.len() / 2 + 1);
     let start_min = median_idx.saturating_add(1).saturating_sub(w);
     let start_max = median_idx.min(prices.len() - w);
     let mut best_window = (start_min, u64::MAX);
@@ -443,10 +452,12 @@ pub enum BondBackingSource {
     /// Non-bridge native L1 bond (e.g., `MSC` property `#1`): `backed_supply` is always `0`.
     NativeL1,
     /// Bridge-backed `mBTC` bond verified against a watcher-signed `MBTC-PROFILE-V2` receipt
-    /// pinned to the operator's configured `expected_watcher_pubkey`.
+    /// pinned to the operator's configured `expected_watcher_pubkey` (and optional
+    /// `expected_peg_issuer_pubkey`).
     BridgeMbtc {
         expected_bond_property_id: u32,
         expected_watcher_pubkey: [u8; 32],
+        expected_peg_issuer_pubkey: Option<[u8; 32]>,
         profile: BridgeBackingProfile,
         on_shortfall: BridgeShortfallPolicy,
     },
@@ -483,6 +494,7 @@ pub fn resolve_backed_supply(
         BondBackingSource::BridgeMbtc {
             expected_bond_property_id,
             expected_watcher_pubkey,
+            expected_peg_issuer_pubkey,
             profile,
             on_shortfall,
         } => {
@@ -521,13 +533,31 @@ pub fn resolve_backed_supply(
                         .into(),
                 );
             }
-            if let Some(peg_pk) = profile.peg_issuer_pubkey {
-                if peg_pk == zero
-                    || peg_pk == profile.issuer_of_record_pubkey
-                    || peg_pk == profile.watcher_attestation_pubkey
+            let peg_pk = profile.peg_issuer_pubkey.ok_or(
+                "bridge profile missing peg_issuer_pubkey (Phase B bridge bond requires distinct peg_issuer_pubkey separation)",
+            )?;
+            if peg_pk == zero
+                || peg_pk == profile.issuer_of_record_pubkey
+                || peg_pk == profile.watcher_attestation_pubkey
+            {
+                return Err(
+                    "bridge peg_issuer_pubkey must be non-zero and distinct from bridge/watcher keys"
+                        .into(),
+                );
+            }
+            if let Some(expected_peg_pk) = expected_peg_issuer_pubkey {
+                if *expected_peg_pk == zero
+                    || *expected_peg_pk == profile.issuer_of_record_pubkey
+                    || *expected_peg_pk == *expected_watcher_pubkey
                 {
                     return Err(
-                        "bridge peg_issuer_pubkey must be non-zero and distinct from bridge/watcher keys"
+                        "expected_peg_issuer_pubkey must be non-zero and distinct from bridge/watcher keys"
+                            .into(),
+                    );
+                }
+                if peg_pk != *expected_peg_pk {
+                    return Err(
+                        "bridge profile peg_issuer_pubkey does not match pinned expected_peg_issuer_pubkey"
                             .into(),
                     );
                 }
@@ -1325,12 +1355,65 @@ mod tests {
             },
         ];
         assert!(aggregate_spot_quotes(&fractured, &policy, now).is_err());
+
+        // [H-2] 50/50 split market (3 feeds at $1.00 and 3 feeds at $100,000.00 with min_sources=3)
+        // MUST fail closed under strict-majority quorum window (w = max(3, 6/2 + 1) = 4), never signing $1.00!
+        let split_50_50 = vec![
+            QuoteSample {
+                venue: "v1".into(),
+                price_1e8: 1_0000_0000,
+                timestamp_unix: now,
+            },
+            QuoteSample {
+                venue: "v2".into(),
+                price_1e8: 1_0000_0000,
+                timestamp_unix: now,
+            },
+            QuoteSample {
+                venue: "v3".into(),
+                price_1e8: 1_0000_0000,
+                timestamp_unix: now,
+            },
+            QuoteSample {
+                venue: "v4".into(),
+                price_1e8: 100_000_0000_0000,
+                timestamp_unix: now,
+            },
+            QuoteSample {
+                venue: "v5".into(),
+                price_1e8: 100_000_0000_0000,
+                timestamp_unix: now,
+            },
+            QuoteSample {
+                venue: "v6".into(),
+                price_1e8: 100_000_0000_0000,
+                timestamp_unix: now,
+            },
+        ];
+        assert!(
+            aggregate_spot_quotes(&split_50_50, &policy, now).is_err(),
+            "50/50 split market must fail closed instead of signing $1.00/BTC"
+        );
+
+        // [H-2] Future timestamp beyond now + 30s (or policy with max_future_skew_secs > 30) MUST fail closed
+        let mut future_quote = quotes[..3].to_vec();
+        future_quote[0].timestamp_unix = now + 31;
+        assert!(aggregate_spot_quotes(&future_quote, &policy, now).is_err());
+        future_quote[0].timestamp_unix = now + 30;
+        assert!(aggregate_spot_quotes(&future_quote, &policy, now).is_ok());
+
+        let lax_skew_policy = QuoteAggregationPolicy {
+            max_future_skew_secs: 31,
+            ..policy
+        };
+        assert!(aggregate_spot_quotes(&future_quote, &lax_skew_policy, now).is_err());
     }
 
     #[test]
     fn test_bridge_backed_supply_auth_boundary_and_section_8_5_halt_behavior() {
         let watcher_sk = sk(0x33);
         let pinned_pk = watcher_sk.xonly_pubkey();
+        let expected_peg_pk = sk(0x22).xonly_pubkey();
         let healthy = signed_bitvm2_profile(&watcher_sk, 250_000_000, 200_000_000, 30_000_000, 12);
 
         // Net deliverable = 250M - 30M = 220M sats (>= 200M supply)
@@ -1338,6 +1421,7 @@ mod tests {
             &BondBackingSource::BridgeMbtc {
                 expected_bond_property_id: 3,
                 expected_watcher_pubkey: pinned_pk,
+                expected_peg_issuer_pubkey: Some(expected_peg_pk),
                 profile: healthy.clone(),
                 on_shortfall: BridgeShortfallPolicy::HaltBackedSupplyZero,
             },
@@ -1347,11 +1431,42 @@ mod tests {
         assert_eq!(res.backed_supply, 220_000_000);
         assert!(!res.bridge_halted);
 
+        // [H-1] Wrong pinned expected_peg_issuer_pubkey MUST fail closed even under HaltBackedSupplyZero!
+        assert!(resolve_backed_supply(
+            &BondBackingSource::BridgeMbtc {
+                expected_bond_property_id: 3,
+                expected_watcher_pubkey: pinned_pk,
+                expected_peg_issuer_pubkey: Some(sk(0x77).xonly_pubkey()),
+                profile: healthy.clone(),
+                on_shortfall: BridgeShortfallPolicy::HaltBackedSupplyZero,
+            },
+            Network::Regtest,
+        )
+        .is_err());
+
+        // [H-1] Watcher-signed profile omitting peg_issuer_pubkey (None) MUST fail closed!
+        let mut no_peg_pk = healthy.clone();
+        no_peg_pk.peg_issuer_pubkey = None;
+        let d_none = no_peg_pk.canonical_digest();
+        no_peg_pk.watcher_signature = watcher_sk.sign_bip340(&d_none).unwrap();
+        assert!(resolve_backed_supply(
+            &BondBackingSource::BridgeMbtc {
+                expected_bond_property_id: 3,
+                expected_watcher_pubkey: pinned_pk,
+                expected_peg_issuer_pubkey: None,
+                profile: no_peg_pk,
+                on_shortfall: BridgeShortfallPolicy::HaltBackedSupplyZero,
+            },
+            Network::Regtest,
+        )
+        .is_err());
+
         // Zero expected_watcher_pubkey MUST fail closed!
         assert!(resolve_backed_supply(
             &BondBackingSource::BridgeMbtc {
                 expected_bond_property_id: 3,
                 expected_watcher_pubkey: [0u8; 32],
+                expected_peg_issuer_pubkey: None,
                 profile: healthy.clone(),
                 on_shortfall: BridgeShortfallPolicy::HaltBackedSupplyZero,
             },
@@ -1367,6 +1482,7 @@ mod tests {
             &BondBackingSource::BridgeMbtc {
                 expected_bond_property_id: 3,
                 expected_watcher_pubkey: pinned_pk,
+                expected_peg_issuer_pubkey: None,
                 profile: rogue_signed,
                 on_shortfall: BridgeShortfallPolicy::HaltBackedSupplyZero,
             },
@@ -1381,6 +1497,7 @@ mod tests {
             &BondBackingSource::BridgeMbtc {
                 expected_bond_property_id: 3,
                 expected_watcher_pubkey: pinned_pk,
+                expected_peg_issuer_pubkey: None,
                 profile: forged,
                 on_shortfall: BridgeShortfallPolicy::HaltBackedSupplyZero,
             },
@@ -1393,6 +1510,7 @@ mod tests {
             &BondBackingSource::BridgeMbtc {
                 expected_bond_property_id: 9,
                 expected_watcher_pubkey: pinned_pk,
+                expected_peg_issuer_pubkey: None,
                 profile: healthy,
                 on_shortfall: BridgeShortfallPolicy::HaltBackedSupplyZero,
             },
@@ -1407,6 +1525,7 @@ mod tests {
             &BondBackingSource::BridgeMbtc {
                 expected_bond_property_id: 3,
                 expected_watcher_pubkey: pinned_pk,
+                expected_peg_issuer_pubkey: Some(expected_peg_pk),
                 profile: shortfall.clone(),
                 on_shortfall: BridgeShortfallPolicy::HaltBackedSupplyZero,
             },
@@ -1421,6 +1540,7 @@ mod tests {
             &BondBackingSource::BridgeMbtc {
                 expected_bond_property_id: 3,
                 expected_watcher_pubkey: pinned_pk,
+                expected_peg_issuer_pubkey: Some(expected_peg_pk),
                 profile: shortfall,
                 on_shortfall: BridgeShortfallPolicy::Refuse,
             },
@@ -1520,6 +1640,7 @@ mod tests {
             backing_source: BondBackingSource::BridgeMbtc {
                 expected_bond_property_id: 3,
                 expected_watcher_pubkey: watcher_sk.xonly_pubkey(),
+                expected_peg_issuer_pubkey: Some(sk(0x22).xonly_pubkey()),
                 profile: shortfall.clone(),
                 on_shortfall: BridgeShortfallPolicy::HaltBackedSupplyZero,
             },

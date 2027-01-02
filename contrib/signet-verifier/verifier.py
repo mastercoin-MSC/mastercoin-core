@@ -43,14 +43,70 @@ MIN_RESERVE_SATS = 10000
 
 TXID_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 ADDR_RE = re.compile(r"^[a-zA-Z0-9]{14,100}$")
-# Mastercoin private receive addresses (Bech32m). They never appear on chain, so they have no public history.
-PRIVATE_ADDR_RE = re.compile(r"^(?:(?:smsc1|tmsc1|rmsc1|msc1)[02-9ac-hj-np-z]{20,200}|(?:smscpool1|tmscpool1|rmscpool1|mscpool1)[02-9ac-hj-np-z]{20,2100})$", re.I)
+# Candidate Mastercoin private address prefixes (must pass strict BIP-350 Bech32m validation below).
+PRIVATE_ADDR_PREFIX_RE = re.compile(r"^(?:smsc1|tmsc1|rmsc1|msc1|smscpool1|tmscpool1|rmscpool1|mscpool1|mscp1|smscp1|tmscp1|rmscp1|mscq1)", re.I)
+PRIVATE_ADDR_RE = re.compile(r"^(?:smsc1|tmsc1|rmsc1|msc1)[02-9ac-hj-np-z]{58,113}$", re.I)
+_BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+_BECH32_MAP = {c: i for i, c in enumerate(_BECH32_CHARSET)}
+_BECH32M_CONST = 0x2BC830A3
+
+
+def _bech32_polymod(values):
+    gen = (0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD, 0x2A1462B3)
+    chk = 1
+    for v in values:
+        b = chk >> 25
+        chk = ((chk & 0x1FFFFFF) << 5) ^ v
+        for i in range(5):
+            if (b >> i) & 1:
+                chk ^= gen[i]
+    return chk
+
+
+def is_valid_private_address(addr):
+    """Validate unified Mastercoin BIP-350 Bech32m private addresses (v0 33B / v1 66B)."""
+    if not isinstance(addr, str) or not addr:
+        return False
+    if addr != addr.lower() and addr != addr.upper():
+        return False
+    low = addr.lower()
+    sep = low.rfind("1")
+    if sep <= 0 or sep + 7 > len(low):
+        return False
+    hrp, data_part = low[:sep], low[sep + 1:]
+    if hrp not in ("smsc", "tmsc", "rmsc", "msc"):
+        return False
+    try:
+        words = [_BECH32_MAP[ch] for ch in data_part]
+    except KeyError:
+        return False
+    hrp_exp = [ord(x) >> 5 for x in hrp] + [0] + [ord(x) & 31 for x in hrp]
+    if _bech32_polymod(hrp_exp + words) != _BECH32M_CONST:
+        return False
+    payload_words = words[:-6]
+    acc = 0
+    bits = 0
+    out = bytearray()
+    for w in payload_words:
+        acc = (acc << 5) | w
+        bits += 5
+        while bits >= 8:
+            bits -= 8
+            out.append((acc >> bits) & 0xFF)
+    if bits >= 5 or ((acc << (8 - bits)) & 0xFF) != 0:
+        return False
+    if len(out) == 33 and out[0] == 0x00:
+        return bytes(out[1:33]) != (b"\x00" * 32)
+    if len(out) == 66 and out[0] == 0x01:
+        return bytes(out[1:33]) != (b"\x00" * 32) and bytes(out[34:66]) != (b"\x00" * 32)
+    return False
+
 
 def private_address_response(addr):
     a = addr.lower()
     net = "Signet" if a.startswith("smsc") else "Testnet" if a.startswith("tmsc") else "Regtest" if a.startswith("rmsc") else "Mainnet"
     return {
-        "address": addr,
+        "address": a,
         "kind": "mastercoin private receive address",
         "address_network": net,
         "public_history": False,
@@ -250,17 +306,48 @@ def shielded_pool_summary():
             supply[p] += e["delta"]
         elif e["mode"] == 2:
             supply[p] -= e["delta"]
-    return {
-        "source": ("Mastercoin Core #767 consensus log (MCPT apply/refuse records), local public Signet node"
-                   if mc_status().get("synced") else
+
+    formatted_supply = {p: "%.8f" % (v / 1e8) for p, v in supply.items()}
+    pool_rpc_meta = {}
+    ms = mc_status()
+    if ms.get("available"):
+        # Prefer authoritative reorg-safe, divisibility-aware omni_getprivatepoolinfo per property
+        cand_props = sorted({int(p) for p in supply.keys() if p.isdigit()} | {1, 3})
+        try:
+            base_pool = rpc("mc", "omni_getprivatepoolinfo", [])
+            if isinstance(base_pool, dict):
+                pool_rpc_meta = {
+                    k: base_pool.get(k)
+                    for k in ("activated", "note_count", "current_note_root", "exit_only_mode", "terminal_drain_mode")
+                    if k in base_pool
+                }
+            rpc_supply = {}
+            for pid in cand_props:
+                try:
+                    pinfo = rpc("mc", "omni_getprivatepoolinfo", [pid])
+                    raw_s = pinfo.get("shielded_supply_raw", 0)
+                    if pid == 1 or raw_s > 0 or str(pid) in supply:
+                        rpc_supply[str(pid)] = str(pinfo.get("shielded_supply", "%.8f" % (raw_s / 1e8)))
+                except Exception:
+                    pass
+            if rpc_supply:
+                formatted_supply = rpc_supply
+        except Exception:
+            pass
+
+    res = {
+        "source": ("Mastercoin Core #767 consensus state (omni_getprivatepoolinfo + MCPT log), local public Signet node"
+                   if ms.get("synced") else
                    "Mastercoin Core #767 consensus log (MCPT apply/refuse records); local #767 node is still replaying, so records come from a snapshot of the synced #767 public Signet node (identical binary) taken 24 Dec 2026"),
-        "local_mc767_node": mc_status(),
+        "local_mc767_node": ms,
         "applied_total": len(applied),
         "applied_by_mode": counts,
         "refused_records": refused,
-        "shielded_supply_by_property": {p: "%.8f" % (v / 1e8) for p, v in supply.items()},
+        "shielded_supply_by_property": formatted_supply,
         "applied_txids": sorted({t for t, _ in applied}),
     }
+    res.update(pool_rpc_meta)
+    return res
 
 # ---------------------------------------------------------------- script parsing
 def read_push(s, pos):
@@ -293,41 +380,51 @@ def parse_mcpt_leaf(leaf):
     if len(leaf) < 4 or leaf[0] != 0x00 or leaf[1] != 0x63:
         return None
     pos = 2
-    wire = b""
-    slices = 0
+    slice_list = []
     while pos < len(leaf) and leaf[pos] != 0x68:
         p = read_push(leaf, pos)
         if p is None:
             return {"canonical": False, "reason": "bad push in envelope"}
-        wire += p[0]
-        slices += 1
+        slice_list.append(p[0])
         pos = p[1]
-    if pos >= len(leaf):
-        return {"canonical": False, "reason": "unterminated envelope"}
+    if pos >= len(leaf) or not slice_list:
+        return {"canonical": False, "reason": "unterminated or empty envelope"}
+    wire = b"".join(slice_list)
+    slices = len(slice_list)
+    slices_canonical = all(len(chunk) == 520 for chunk in slice_list[:-1]) and 0 < len(slice_list[-1]) <= 520
     pos += 1
     p = read_push(leaf, pos)
-    xonly = p[0].hex() if p and len(p[0]) == 32 else None
+    xonly = p[0].hex() if p and len(p[0]) == 32 and p[2] == 1 else None
     if p:
         pos = p[1]
-    checksig = pos < len(leaf) and leaf[pos] == 0xAC
+    checksig = pos + 1 == len(leaf) and leaf[pos] == 0xAC
     out = {"slices": slices, "wire_bytes": len(wire), "leaf_bytes": len(leaf), "leaf_xonly_key": xonly,
            "ends_with_checksig": checksig}
     if len(wire) < 20 or wire[:4] != b"MCPT":
         out["canonical"] = False
         out["reason"] = "wire does not start with MCPT"
         return out
+    prop_id = int.from_bytes(wire[6:10], "big")
+    delta_raw = int.from_bytes(wire[11:19], "big")
     out.update({
         "magic": "MCPT",
         "version": wire[4],
         "network": NET_NAMES.get(wire[5], str(wire[5])),
-        "property": int.from_bytes(wire[6:10], "big"),
+        "property": prop_id,
         "mode": wire[10],
         "mode_name": MODE_NAMES.get(wire[10], "unknown(%d)" % wire[10]),
-        "delta_raw": int.from_bytes(wire[11:19], "big"),
+        "delta_raw": delta_raw,
         "bound_account": bool(wire[19]),
     })
-    out["delta"] = "%.8f" % (out["delta_raw"] / 1e8)
-    out["canonical"] = bool(xonly and checksig and wire[4] == 1)
+    out["delta"] = "%.8f" % (delta_raw / 1e8)
+    out["canonical"] = bool(
+        xonly
+        and checksig
+        and slices_canonical
+        and wire[4] == 1
+        and prop_id > 0
+        and delta_raw <= ((1 << 63) - 1)
+    )
     pub = decode_mcpt_public_fields(wire)
     if pub is None:
         out["canonical"] = False
@@ -382,29 +479,42 @@ def decode_mcpt_public_fields(wire):
         return None
 
 def find_omni_payloads(tx):
-    res = []
+    """Match src/omnicore/omnicore.cpp:1277-1314 Class C OP_RETURN extraction strictly:
+    every OP_RETURN push must parse cleanly, push[0] must start with b'omni' (never
+    substring-match b'xxxxomni'), and multi-OP_RETURN Class C segments concatenate in vout order."""
+    segments = []
+    first_vout = None
     for n, o in enumerate(tx["vout"]):
         spk = bytes.fromhex(o["scriptPubKey"]["hex"])
-        # Class C: OP_RETURN <push ... 'omni' ...>
-        if spk[:1] == b"\x6a":
-            data = b""
-            pos = 1
-            while pos < len(spk):
-                p = read_push(spk, pos)
-                if p is None:
-                    data += spk[pos:]
-                    break
-                data += p[0]
-                pos = p[1]
-            if b"omni" in data:
-                idx = data.index(b"omni")
-                payload = data[idx + 4:]
-                item = {"vout": n, "class": "C (OP_RETURN)", "payload": payload.hex()}
-                if len(payload) >= 4:
-                    item["tx_version"] = int.from_bytes(payload[0:2], "big")
-                    item["tx_type"] = int.from_bytes(payload[2:4], "big")
-                res.append(item)
-    return res
+        if spk[:1] != b"\x6a":
+            continue
+        pushes = []
+        pos = 1
+        valid_script = True
+        while pos < len(spk):
+            p = read_push(spk, pos)
+            if p is None:
+                valid_script = False
+                break
+            pushes.append(p[0])
+            pos = p[1]
+        if not valid_script or not pushes:
+            continue
+        if pushes[0].startswith(b"omni"):
+            joined = b"".join(pushes)[4:]
+            if first_vout is None:
+                first_vout = n
+            segments.append((n, joined))
+    if not segments:
+        return []
+    combined = b"".join(seg for _, seg in segments)
+    item = {"vout": first_vout, "class": "C (OP_RETURN)", "payload": combined.hex()}
+    if len(segments) > 1:
+        item["vouts"] = [v for v, _ in segments]
+    if len(combined) >= 4:
+        item["tx_version"] = int.from_bytes(combined[0:2], "big")
+        item["tx_type"] = int.from_bytes(combined[2:4], "big")
+    return [item]
 
 def analyze_inputs(tx):
     notes = []
@@ -412,14 +522,17 @@ def analyze_inputs(tx):
         if "coinbase" in vin:
             continue
         w = vin.get("txinwitness", [])
-        prev = vin.get("prevout", {})
-        ptype = prev.get("scriptPubKey", {}).get("type")
-        ss = bytes.fromhex(vin.get("scriptSig", {}).get("hex", ""))
+        prev = vin.get("prevout") or {}
+        ptype = (prev.get("scriptPubKey") or {}).get("type")
+        ss = bytes.fromhex((vin.get("scriptSig") or {}).get("hex", ""))
         info = {"input": i, "prevout_type": ptype, "witness_items": len(w),
                 "witness_bytes": sum(len(x) // 2 for x in w)}
         # P2SH-P2WSH: scriptSig pushes a 34-byte 0x0020<32> redeem script
         nested = ss.hex().startswith("220020") and len(ss) == 35
-        if w and (ptype == "witness_v0_scripthash" or nested):
+        taproot_shape = len(w) >= 3 and len(w[-1]) in (66, 130) and w[-1][:2].lower() in ("c0", "c1") and len(w[0]) in (128, 130)
+        # Native P2WSH without txindex/prevout has empty scriptSig, >=2 witness items, and non-Taproot witness
+        inferred_native_p2wsh = (ptype is None and not nested and len(ss) == 0 and len(w) >= 2 and not taproot_shape and not (len(w) == 2 and len(w[1]) in (66, 130)))
+        if w and (ptype == "witness_v0_scripthash" or nested or inferred_native_p2wsh):
             ws = bytes.fromhex(w[-1])
             info["spend_type"] = "P2SH-P2WSH" if nested else "P2WSH"
             info["witness_script_bytes"] = len(ws)
@@ -428,25 +541,37 @@ def analyze_inputs(tx):
             if len(ws) >= 1000 or info["witness_bytes"] >= 2000:
                 info["pqsb_candidate"] = True
                 info["note"] = "Large hash-based witness script: consistent with a PQSB-SegWit (hash-based, post-quantum) spend"
-        # prevout is not returned without txindex; a script-path spend has [sig, leaf, control block]
-        taproot_shape = len(w) >= 3 and len(w[-1]) in (66, 130) and w[-1][:2] in ("c0", "c1") and len(w[0]) in (128, 130)
         if len(w) >= 2 and (ptype == "witness_v1_taproot" or (ptype is None and taproot_shape)):
-            leaf_hex = w[-2] if (len(w) >= 3 and len(w[-1]) == 66) else w[-1]
-            # strip annex if present
-            if len(w) >= 2 and w[-1].startswith("50"):
-                pass
-            leaf = bytes.fromhex(w[-2]) if len(w) >= 3 else bytes.fromhex(w[-1])
-            ctrl = bytes.fromhex(w[-1]) if len(w) >= 3 else b""
+            # Strip BIP-341 annex (0x50...) if present before inspecting script-path stack
+            eff_w = w[:-1] if (len(w) >= 2 and w[-1][:2].lower() == "50") else w
+            leaf = bytes.fromhex(eff_w[-2]) if len(eff_w) >= 3 else bytes.fromhex(eff_w[-1])
+            ctrl = bytes.fromhex(eff_w[-1]) if len(eff_w) >= 3 else b""
             if leaf[:2] == b"\x00\x63":
                 m = parse_mcpt_leaf(leaf)
                 if m:
                     info["spend_type"] = "P2TR script path"
                     info["control_block_bytes"] = len(ctrl)
-                    info["mcpt_carrier"] = m
+                    # Consensus (src/omnicore/privatetransfer.cpp:318-335) only accepts MCPT on vin[0]
+                    # with exact 3-item witness (no annex), 64-byte signature, and 33-byte control block matching xonly.
+                    witness_canonical = (
+                        i == 0
+                        and len(w) == 3
+                        and len(w[0]) == 128
+                        and len(ctrl) == 33
+                        and (ctrl[0] & 0xFE) == 0xC0
+                        and m.get("leaf_xonly_key") == ctrl[1:].hex()
+                    )
+                    if not witness_canonical:
+                        m["canonical"] = False
+                        m.setdefault("reason", "non-canonical MCPT witness stack or non-zero input index")
+                    if i == 0:
+                        info["mcpt_carrier"] = m
+                    else:
+                        info["ignored_non_vin0_mcpt"] = m
             elif len(leaf) > 0:
                 info.setdefault("spend_type", "P2TR script path")
                 info["leaf_bytes"] = len(leaf)
-        if info.get("pqsb_candidate") or info.get("mcpt_carrier") or info.get("witness_script_bytes", 0) > 500:
+        if info.get("pqsb_candidate") or info.get("mcpt_carrier") or info.get("ignored_non_vin0_mcpt") or info.get("witness_script_bytes", 0) > 500:
             notes.append(info)
         elif len(w) > 0 and info["witness_bytes"] > 1000:
             info["note"] = "Large witness"
@@ -944,7 +1069,11 @@ def decode_class_c(payload_hex, divisible=None, omni_tx=None):
                     "offchain_reserves_raw": reserves,
                     "offchain_reserves": "%.8f" % (reserves / 1e8),
                     "reserve_ratio_bps": ratio_bps,
-                    "solvency_verified": reserves >= l1_circ,
+                    "self_reported_solvent": reserves >= l1_circ,
+                    "solvency_verified": False,
+                    "l1_anchor_verified": False,
+                    "auditor_quorum_verified": False,
+                    "verification_status": "packet_decoded_unverified",
                     "expiry_unix": expiry,
                     "attestation_digest": digest,
                 }
@@ -986,6 +1115,19 @@ def analyze_outputs(tx):
             notes.append({"vout": n, "type": "P2WSH", "address": o["scriptPubKey"].get("address")})
     return notes
 
+def _parse_omni_amount_raw(amount_str, divisible):
+    s = str(amount_str or "").strip()
+    m = re.match(r"^(\d+)(?:\.(\d+))?$", s)
+    if not m:
+        return None
+    whole = int(m.group(1))
+    frac = m.group(2) or ""
+    if not divisible:
+        return whole if frac in ("", "0" * len(frac)) else None
+    if len(frac) > 8:
+        return None
+    return whole * 100_000_000 + int(frac.ljust(8, "0"))
+
 # ---------------------------------------------------------------- tx lookup
 def locate_tx(txid):
     """Return (tx_verbose, source) using local node; mempool first, then block hash from mempool.space."""
@@ -1010,6 +1152,37 @@ def locate_tx(txid):
         return tx, "local node (block %d)" % hdr["height"]
     return None, None
 
+def _resolve_local_prevout(prev_txid, prev_vout):
+    """Resolve an input's spent prevout trustlessly from the local Bitcoin Core Signet node."""
+    try:
+        ptx, _ = locate_tx(prev_txid)
+        if not ptx or prev_vout >= len(ptx.get("vout", [])):
+            return None
+        pout = ptx["vout"][prev_vout]
+        spk = pout.get("scriptPubKey") or {}
+        return {
+            "address": spk.get("address"),
+            "type": spk.get("type"),
+            "value": pout.get("value"),
+            "scriptPubKey": spk,
+        }
+    except Exception:
+        return None
+
+def _fetch_peg_info(pid):
+    if not isinstance(pid, int) or pid <= 0:
+        return None
+    try:
+        info = rpc("mc", "omni_getpeginfo", [pid])
+        if isinstance(info, dict):
+            norm = dict(info)
+            if "coveragebps" in norm and "coverage_bps" not in norm:
+                norm["coverage_bps"] = norm["coveragebps"]
+            return norm
+    except Exception:
+        pass
+    return None
+
 def mc_decode(txid, blockhash=None):
     out = {}
     try:
@@ -1017,11 +1190,10 @@ def mc_decode(txid, blockhash=None):
         r = rpc("mc", "omni_gettransaction", params)
         out["omni_gettransaction"] = r
         pid = r.get("propertyid")
-        if isinstance(pid, int) and pid > 0:
-            try:
-                out["omni_getpegstatus"] = rpc("mc", "omni_getpegstatus", [pid])
-            except Exception:
-                pass
+        peg_info = _fetch_peg_info(pid)
+        if peg_info is not None:
+            out["omni_getpeginfo"] = peg_info
+            out["omni_getpegstatus"] = peg_info
     except RpcError as e:
         out["omni_gettransaction_note"] = e.msg
     except Exception as e:
@@ -1034,6 +1206,97 @@ def mc_decode(txid, blockhash=None):
     except Exception:
         pass
     return out
+
+def verify_mcpr1_on_node(por, tx, mc, sender_addr, now_unix=None):
+    """Cross-verify an MCPR1 Type 200 L1 digest commitment against live Mastercoin Core state:
+      1. Confirmed & consensus-valid on local Signet node
+      2. Unexpired (`expiry_unix >= max(blocktime, now)`)
+      3. `sender_addr == omni_getproperty(prop)['issuer']` (blocks 3rd-party Type 200 spoofing!)
+      4. `l1_circulating_raw >= actual_totaltokens_raw` and `offchain_reserves_raw >= actual_totaltokens_raw`
+         (blocks issuers who mint extra L1 tokens not covered by the anchor!).
+    Note: `solvency_verified` remains False on bare L1 anchors because the dual BIP-340
+    auditor signature lives in off-chain `por_attestation.json` (verified via `mastercoin-issuer por-verify`)."""
+    now_ts = int(now_unix if now_unix is not None else time.time())
+    blocktime = int(tx.get("blocktime") or 0)
+    ref_ts = max(blocktime, now_ts)
+    conf = int(tx.get("confirmations") or 0)
+    omni = mc.get("omni_gettransaction")
+    omni_valid = (
+        omni.get("valid")
+        if isinstance(omni, dict) and isinstance(omni.get("valid"), bool)
+        else mc.get("consensus_valid")
+    )
+
+    warnings = []
+    expired = por["expiry_unix"] < ref_ts
+    if conf <= 0:
+        warnings.append("Unconfirmed (0-conf mempool transaction)")
+    if omni_valid is False:
+        warnings.append("Rejected by Mastercoin Core L1 consensus")
+    if expired:
+        warnings.append("MCPR1 anchor expired at unix %d" % por["expiry_unix"])
+
+    resolved_sender = (omni.get("sendingaddress") if isinstance(omni, dict) else None) or sender_addr
+    por["sender_address"] = resolved_sender
+    por["expired"] = expired
+
+    prop_info = None
+    try:
+        prop_info = rpc("mc", "omni_getproperty", [por["property"]])
+    except Exception as e:
+        warnings.append("Could not query omni_getproperty(%s): %s" % (por["property"], str(getattr(e, "msg", e))[:80]))
+
+    issuer_authorized = None
+    supply_covered = None
+    if isinstance(prop_info, dict):
+        issuer_addr = prop_info.get("issuer")
+        por["issuer_address"] = issuer_addr
+        por["property_name"] = prop_info.get("name")
+        if resolved_sender and issuer_addr:
+            issuer_authorized = (resolved_sender == issuer_addr)
+            if not issuer_authorized:
+                warnings.append("Unauthorized sender %s != property issuer %s" % (resolved_sender, issuer_addr))
+        else:
+            warnings.append("Sender address could not be verified against property issuer")
+
+        actual_str = prop_info.get("totaltokens")
+        divisible = bool(prop_info.get("divisible", True))
+        actual_raw = _parse_omni_amount_raw(actual_str, divisible)
+        if actual_str is not None:
+            por["actual_l1_supply"] = str(actual_str)
+        if actual_raw is not None:
+            por["actual_l1_supply_raw"] = actual_raw
+            supply_covered = (
+                por["l1_circulating_raw"] >= actual_raw
+                and por["offchain_reserves_raw"] >= actual_raw
+            )
+            if not supply_covered:
+                warnings.append(
+                    "Claimed L1 supply (%s) or reserves (%s) < live L1 totaltokens (%s)"
+                    % (por["l1_circulating"], por["offchain_reserves"], actual_str)
+                )
+
+    por["issuer_authorized"] = issuer_authorized
+    por["supply_covered"] = supply_covered
+    l1_ok = bool(
+        conf > 0
+        and omni_valid is not False
+        and not expired
+        and issuer_authorized is True
+        and supply_covered is True
+    )
+    por["l1_anchor_verified"] = l1_ok
+    por["solvency_verified"] = False
+    por["auditor_quorum_verified"] = False
+    if l1_ok:
+        por["verification_status"] = "issuer_anchored_l1_supply_verified"
+        warnings.append("Off-chain dual-signed auditor attestation must still be verified via `mastercoin-issuer por-verify`")
+    elif issuer_authorized is False or supply_covered is False or expired or omni_valid is False:
+        por["verification_status"] = "rejected_or_spoofed"
+    else:
+        por["verification_status"] = "unverified"
+    por["verification_warnings"] = warnings
+    return por
 
 def tx_report(txid):
     txid = txid.lower()
@@ -1063,22 +1326,32 @@ def tx_report(txid):
     if tx.get("blockhash") and conf > 0:
         rep["block_height"] = tip - conf + 1
     fee_in = 0
+    all_inputs_valued = True
     for i, vin in enumerate(tx["vin"]):
         if "coinbase" in vin:
+            all_inputs_valued = False
             rep["inputs"].append({"coinbase": True})
             continue
-        prev = vin.get("prevout", {})
+        prev = vin.get("prevout") or {}
+        if not prev and i < 8:
+            resolved = _resolve_local_prevout(vin["txid"], vin["vout"])
+            if resolved:
+                prev = resolved
+                vin["prevout"] = resolved
         val = prev.get("value")
         if val is not None:
             fee_in += round(val * 1e8)
+        else:
+            all_inputs_valued = False
         w = vin.get("txinwitness", [])
+        spk = prev.get("scriptPubKey") or {}
         rep["inputs"].append({
             "n": i, "txid": vin["txid"], "vout": vin["vout"],
-            "address": prev.get("scriptPubKey", {}).get("address"),
-            "type": prev.get("scriptPubKey", {}).get("type"),
+            "address": prev.get("address") or spk.get("address"),
+            "type": prev.get("type") or spk.get("type"),
             "value_sats": round(val * 1e8) if val is not None else None,
             "sequence": vin.get("sequence"),
-            "scriptsig": vin.get("scriptSig", {}).get("hex", ""),
+            "scriptsig": (vin.get("scriptSig") or {}).get("hex", ""),
             "witness_items": len(w),
             "witness_item_bytes": [len(x) // 2 for x in w],
         })
@@ -1091,20 +1364,28 @@ def tx_report(txid):
             "address": o["scriptPubKey"].get("address"),
             "scriptpubkey": o["scriptPubKey"]["hex"],
         })
-    if fee_in:
+    if fee_in and all_inputs_valued:
         rep["fee_sats"] = fee_in - fee_out
     # script-level analysis
     rep["input_script_analysis"] = analyze_inputs(tx)
     rep["output_script_analysis"] = analyze_outputs(tx)
     # Mastercoin layer
-    mc = {"omni_class_c_payloads": find_omni_payloads(tx)}
+    decoded = mc_decode(txid)
     carriers = [a for a in rep["input_script_analysis"] if a.get("mcpt_carrier")]
+    # Consensus skips Class C OP_RETURN parsing on MCPT shielded carrier transactions
+    mc = {"omni_class_c_payloads": [] if carriers else find_omni_payloads(tx)}
     if carriers:
         c = dict(carriers[0]["mcpt_carrier"])
+        omni_mcpt = decoded.get("omni_gettransaction")
         ev = mcpt_events().get(tx["txid"], [])
         applied = [e for e in ev if e.get("applied")]
         refused = [e for e in ev if not e.get("applied")]
-        if applied:
+        if isinstance(omni_mcpt, dict) and omni_mcpt.get("valid") is True:
+            c["consensus_verdict"] = "valid: applied by Mastercoin Core #767 consensus"
+        elif isinstance(omni_mcpt, dict) and omni_mcpt.get("valid") is False:
+            reason = omni_mcpt.get("invalidreason")
+            c["consensus_verdict"] = "invalid/refused by Mastercoin Core #767 consensus" + (": %s" % reason if reason else "")
+        elif applied:
             c["consensus_verdict"] = "valid: applied by Mastercoin Core #767 consensus"
             c["consensus_record"] = applied[-1]["message"]
         elif refused:
@@ -1117,20 +1398,29 @@ def tx_report(txid):
             else:
                 c["consensus_verdict"] = "no consensus record found in Mastercoin Core #767 log"
         mc["shielded_mcpt_carrier"] = c
-    decoded = mc_decode(txid)
-    if mc["omni_class_c_payloads"]:
+    if not carriers and mc["omni_class_c_payloads"]:
+        payload_hex = (decoded.get("omni_payload") or {}).get("payload") or mc["omni_class_c_payloads"][0]["payload"]
         decoded.update(decode_class_c(
-            mc["omni_class_c_payloads"][0]["payload"],
+            payload_hex,
             omni_tx=decoded.get("omni_gettransaction"),
         ))
     mc.update(decoded)
+    dp = mc.get("decoded_payload") or {}
+    if not carriers and "omni_getpeginfo" not in mc and (dp.get("peg") or dp.get("peg_operation")):
+        peg_pid = dp.get("property")
+        peg_info = _fetch_peg_info(peg_pid)
+        if peg_info is not None:
+            mc["omni_getpeginfo"] = peg_info
+            mc["omni_getpegstatus"] = peg_info
     ms = mc_status()
     mc["mastercoin_core_status"] = ms
     if "omni_gettransaction" not in mc and mc["omni_class_c_payloads"]:
         rec = recordtx_lookup(txid)
         if rec is not None:
             mc["consensus_valid"] = rec
-    dp = mc.get("decoded_payload") or {}
+    if not carriers and dp.get("mcpr1"):
+        vin0_addr = rep["inputs"][0].get("address") if rep["inputs"] and not rep["inputs"][0].get("coinbase") else None
+        verify_mcpr1_on_node(dp["mcpr1"], tx, mc, vin0_addr)
     if not mc["omni_class_c_payloads"] and not carriers and "omni_gettransaction" not in mc:
         mc["summary"] = "No Mastercoin-layer payload detected (plain Bitcoin Signet transaction)"
     elif carriers:
@@ -1139,8 +1429,13 @@ def tx_report(txid):
             c.get("mode_name"), c.get("property"), c.get("delta"), c.get("consensus_verdict"))
     elif dp.get("mcpr1"):
         por = dp["mcpr1"]
-        mc["summary"] = "Mastercoin Proof-of-Reserve Anchor (MCPR1), property #%s, epoch %s, reserves %s >= circulating %s (%s bps)" % (
-            por["property"], por["epoch"], por["offchain_reserves"], por["l1_circulating"], por["reserve_ratio_bps"])
+        status_tag = (
+            "issuer & L1 supply verified"
+            if por.get("l1_anchor_verified")
+            else ("REJECTED/UNVERIFIED (%s)" % (por.get("verification_warnings") or ["unverified"])[0])
+        )
+        mc["summary"] = "Mastercoin Proof-of-Reserve Anchor (MCPR1), property #%s, epoch %s, claimed reserves %s / circulating %s (%s bps) — %s" % (
+            por["property"], por["epoch"], por["offchain_reserves"], por["l1_circulating"], por["reserve_ratio_bps"], status_tag)
     elif "omni_gettransaction" in mc:
         mc["summary"] = _format_omni_summary(mc["omni_gettransaction"])
     elif dp:
@@ -1163,10 +1458,6 @@ def address_report(addr):
         raise
     if stats is None:
         return None
-    try:
-        rpc("btc", "validateaddress", [addr])
-    except Exception:
-        pass
     try:
         valid = rpc("btc", "validateaddress", [addr]).get("isvalid", False)
     except Exception:
@@ -1210,14 +1501,14 @@ def address_report(addr):
                 item["block_on_local_node"] = hdr.get("confirmations", 0) > 0
             except Exception:
                 item["block_on_local_node"] = False
-        # role
+        # role (guard against coinbase inputs where Esplora sets "prevout": null)
         recv = sum(o["value"] for o in t["vout"] if o.get("scriptpubkey_address") == addr)
-        spent = sum(i["prevout"]["value"] for i in t["vin"] if i.get("prevout", {}).get("scriptpubkey_address") == addr)
+        spent = sum((i.get("prevout") or {}).get("value", 0) for i in t["vin"] if (i.get("prevout") or {}).get("scriptpubkey_address") == addr)
         item["received_sats"] = recv
         item["spent_sats"] = spent
         sp = []
         for i in t["vin"]:
-            if i.get("prevout", {}).get("scriptpubkey_address") == addr:
+            if (i.get("prevout") or {}).get("scriptpubkey_address") == addr:
                 w = i.get("witness", [])
                 if w and len(w[-1]) // 2 >= 1000:
                     sp.append("large witness script (%d bytes)" % (len(w[-1]) // 2))
@@ -1274,7 +1565,9 @@ def verify_report(txid):
         v["proof_of_reserve_mcpr1"] = dp["mcpr1"]
     if dp.get("peg") or dp.get("peg_operation"):
         v["peg_payload"] = dp
-    if "omni_getpegstatus" in rep["mastercoin"]:
+    if "omni_getpeginfo" in rep["mastercoin"]:
+        v["peg_status"] = rep["mastercoin"]["omni_getpeginfo"]
+    elif "omni_getpegstatus" in rep["mastercoin"]:
         v["peg_status"] = rep["mastercoin"]["omni_getpegstatus"]
     if "consensus_valid" in rep["mastercoin"]:
         v["mastercoin_consensus_valid"] = rep["mastercoin"]["consensus_valid"]
@@ -1413,12 +1706,13 @@ def faucet_claim(addr, ip):
     ok, why = is_signet_address(addr)
     if not ok:
         return 400, {"ok": False, "error": why}
+    norm_addr = addr.lower() if addr.lower().startswith("tb1") else addr
     with _faucet_lock:
         now = time.time()
         s = faucet_state()
         s["claims"] = [c for c in s["claims"] if now - c["t"] < 7 * WINDOW_S]
         recent = [c for c in s["claims"] if now - c["t"] < WINDOW_S and c.get("ok")]
-        if any(c["address"] == addr for c in recent):
+        if any((c["address"].lower() if c["address"].lower().startswith("tb1") else c["address"]) == norm_addr for c in recent):
             return 429, {"ok": False, "error": "this address already claimed in the last 24h"}
         if any(c["ip"] == ip for c in recent):
             return 429, {"ok": False, "error": "this IP already claimed in the last 24h"}
@@ -1431,12 +1725,12 @@ def faucet_claim(addr, ip):
         if bal < DRIP_SATS + MIN_RESERVE_SATS:
             return 503, {"ok": False, "error": "faucet is low on Signet sats", "status": faucet_status()}
         try:
-            txid = rpc("btc", "sendtoaddress", [addr, "%.8f" % (DRIP_SATS / 1e8)], wallet=FAUCET_WALLET, timeout=60)
+            txid = rpc("btc", "sendtoaddress", [norm_addr, "%.8f" % (DRIP_SATS / 1e8)], wallet=FAUCET_WALLET, timeout=60)
         except RpcError as e:
             return 500, {"ok": False, "error": "send failed: %s" % e.msg}
-        s["claims"].append({"t": now, "address": addr, "ip": ip, "sats": DRIP_SATS, "txid": txid, "ok": True})
+        s["claims"].append({"t": now, "address": norm_addr, "ip": ip, "sats": DRIP_SATS, "txid": txid, "ok": True})
         save_faucet_state(s)
-        return 200, {"ok": True, "txid": txid, "amount_sats": DRIP_SATS, "address": addr,
+        return 200, {"ok": True, "txid": txid, "amount_sats": DRIP_SATS, "address": norm_addr,
                      "explorer": "https://signet.mastercoin.org/#/tx/" + txid,
                      "cross_check": "https://mempool.space/signet/tx/" + txid}
 
@@ -1529,8 +1823,10 @@ class ApiHandler(BaseHTTPRequestHandler):
         m = re.match(r"^/address/([^/]+)(/txs|/utxo)?$", p)
         if m:
             addr = m.group(1)
-            if PRIVATE_ADDR_RE.match(addr):
-                return self._send(200, private_address_response(addr))
+            if PRIVATE_ADDR_PREFIX_RE.match(addr):
+                if is_valid_private_address(addr):
+                    return self._send(200, private_address_response(addr))
+                return self._send(400, {"error": "invalid Mastercoin private address checksum or format"})
             if not ADDR_RE.match(addr):
                 return self._send(400, {"error": "invalid address"})
             if m.group(2):

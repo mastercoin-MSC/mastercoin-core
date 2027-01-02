@@ -88,7 +88,9 @@ class TestSignetVerifierPegAndMcpr1Decoding(unittest.TestCase):
         dec_good = self.verifier.decode_class_c(p200_good)["decoded_payload"]
         self.assertEqual(dec_good["type"], "Proof-of-Reserve Anchor (MCPR1)")
         self.assertEqual(dec_good["mcpr1"]["reserve_ratio_bps"], 10500)
-        self.assertTrue(dec_good["mcpr1"]["solvency_verified"])
+        self.assertTrue(dec_good["mcpr1"]["self_reported_solvent"])
+        self.assertFalse(dec_good["mcpr1"]["solvency_verified"])
+        self.assertFalse(dec_good["mcpr1"]["l1_anchor_verified"])
 
         # Insolvent MCPR1 (reserves < circulating) must NOT mark mcpr1 decoded/solvent
         mcpr_bad = (
@@ -242,6 +244,30 @@ class TestSignetMusdDemoGuardrailsAndRehearsal(unittest.TestCase):
             self.assertEqual(len(out["transactions"]), 4)
             self.assertEqual(len(posted_raw), 4)
             self.assertTrue(fjson.is_file())
+
+            # Invalid property_id_hint (< 3) and omitted --property-id on CLI must fail closed!
+            with self.assertRaises(ValueError):
+                signet_musd_demo.broadcast_signet_musd_lifecycle(
+                    bins,
+                    f"{'55' * 32}:0:50000:p2wpkh",
+                    wif_override=actor["wif"],
+                    sender_address=None,
+                    recipient_address=None,
+                    property_id_hint=2,
+                    fee_rate_sat_vb=2,
+                    tx_post_url="https://example.invalid/tx",
+                    write_featured_json=None,
+                    post_fn=lambda _url, _raw_hex: "ok",
+                )
+            rc_missing_pid = signet_musd_demo.main([
+                "--no-cargo",
+                "--rust-bin-dir",
+                str(bin_dir),
+                "--broadcast-signet",
+                "--utxo",
+                f"{'55' * 32}:0:50000:p2wpkh",
+            ])
+            self.assertNotEqual(rc_missing_pid, 0)
 
             # Mismatched --sender-address must fail closed before broadcasting anything
             with self.assertRaises(ValueError):

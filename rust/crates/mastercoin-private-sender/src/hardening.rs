@@ -941,7 +941,12 @@ impl Wallet {
             let Ok(Some(memo)) = decrypt_note_memo(view_sk.as_bytes(), rec) else {
                 continue;
             };
-            if memo.network != self.network || memo.asset != pt.statement.asset || memo.amount == 0 {
+            if memo.network != self.network
+                || memo.asset != pt.statement.asset
+                || memo.asset == 0
+                || memo.amount == 0
+                || memo.amount > i64::MAX as u64
+            {
                 continue;
             }
             let expected_digest = OutputNoteWitness {
