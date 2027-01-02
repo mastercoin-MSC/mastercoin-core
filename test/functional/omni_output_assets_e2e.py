@@ -268,7 +268,13 @@ class OmniOutputAssetsE2ETest(BitcoinTestFramework):
             raise AssertionError(f"CLI {subcmd} failed: {proc.stderr}")
         if not expect_ok and proc.returncode == 0:
             raise AssertionError(f"CLI {subcmd} unexpectedly succeeded: {proc.stdout}")
-        return proc.stdout.strip(), proc.stderr.strip()
+        kv = {}
+        if expect_ok:
+            for line in proc.stdout.strip().splitlines():
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    kv[k] = v
+        return kv, proc.stderr.strip()
 
     def sign_and_send(self, unsigned_hex: str) -> tuple[str, str]:
         node = self.nodes[0]
