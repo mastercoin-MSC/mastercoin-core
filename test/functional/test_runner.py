@@ -371,6 +371,7 @@ BASE_SCRIPTS = [
     'omni_capture_checkpoints.py',
     'omni_privatetransfer.py',
     'omni_privatepool_cli.py',
+    'omni_output_assets_e2e.py',
     'omni_addresstxhistory.py',
     'omni_exoduscrowdsale.py',
     'omni_safeaddress.py',

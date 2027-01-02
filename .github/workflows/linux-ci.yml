@@ -23,6 +23,9 @@ on:
       - 'rust/crates/mastercoin-wire/**'
       - 'rust/crates/mastercoin-stark/**'
       - 'rust/crates/mastercoin-private-sender/**'
+      - 'rust/crates/mastercoin-output-assets/**'
+      - 'rust/crates/mastercoin-tx/**'
+      - 'rust/crates/mastercoin-shielded/**'
       - 'configure.ac'
       - 'Makefile.am'
       - 'build-aux/**'
@@ -90,6 +93,12 @@ jobs:
         run: |
           cargo build --release --locked -p mastercoin-private-sender --bin mcpt-gen
           echo "MCPT_GEN=${CARGO_TARGET_DIR:-$GITHUB_WORKSPACE/rust/target}/release/mcpt-gen" >> "$GITHUB_ENV"
+
+      - name: Build mastercoin-output-assets CLI for omni_output_assets_e2e.py
+        working-directory: rust
+        run: |
+          cargo build --release --locked -p mastercoin-output-assets --bin mastercoin-output-assets
+          echo "MASTERCOIN_OUTPUT_ASSETS=${CARGO_TARGET_DIR:-$GITHUB_WORKSPACE/rust/target}/release/mastercoin-output-assets" >> "$GITHUB_ENV"
 
       - name: Restore ccache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
