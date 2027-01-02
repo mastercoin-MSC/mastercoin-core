@@ -1,10 +1,14 @@
 //! `mastercoin-batcher` — Zero-Fee Off-Chain Mastercoin Sequencer, Micro-PoW Anti-Spam,
-//! Trustless STARK Batch Aggregator, and Sponsored Bitcoin L1 Settlement Engine (Issue #381).
+//! STARK Batch Aggregator, and Sponsored Bitcoin L1 Settlement Engine (Issue #381).
 //!
 //! Enables users to conduct private Mastercoin transactions at **0 satoshis (zero BTC required)**
-//! with instant off-chain receipts, cryptographic Merkle inclusion proofs, an on-demand
-//! unilateral Bitcoin L1 escape hatch, and batched sponsored Bitcoin settlement (< 2 vB per
-//! transfer at batch 1,000).
+//! with instant off-chain receipts, cryptographic Merkle inclusion proofs, an L1 escape-carrier
+//! path, and batched sponsored Bitcoin settlement (< 2 vB per transfer at batch 1,000).
+//!
+//! **Current trust boundary:** `mastercoin-batcher` maintains its own sequencer pool and does
+//! **not** yet ingest Bitcoin L1 shielded nullifiers automatically. Commitment-only anchoring
+//! therefore does not enforce cross-layer L1/sequencer nullifier exclusion on its own until
+//! L1 nullifier synchronization and full proof-carrying settlement are wired end to end.
 
 #![forbid(unsafe_code)]
 

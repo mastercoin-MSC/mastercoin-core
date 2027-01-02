@@ -344,6 +344,16 @@ impl SpentRegistry {
     pub fn is_rotation_retired(&self, nullifier_j: &[u8; 33]) -> bool {
         self.rotation_retired.contains(nullifier_j)
     }
+    /// True iff `nullifier_j` is currently held by an unsettled adaptor swap
+    /// lock reservation (clears on settlement, release, or confirmed L1 exit).
+    pub fn is_swap_reserved(&self, nullifier_j: &[u8; 33]) -> bool {
+        self.swap_reservations.contains(nullifier_j)
+    }
+    /// True iff `nullifier_j` is the pinned canonical nullifier of a
+    /// vault-bound note.
+    pub fn is_pinned_nullifier(&self, nullifier_j: &[u8; 33]) -> bool {
+        self.note_by_nullifier.contains_key(nullifier_j)
+    }
     /// Spent, queued, or rotation-retired: the pool admission
     /// predicate, answered by the one registry. A retired
     /// nullifier is not "spent" for exit purposes — the L1 exit

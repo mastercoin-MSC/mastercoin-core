@@ -57,6 +57,7 @@ const WAL_REC_SWAP_REFUND: u8 = 0x06;
 const WAL_REC_VAULT_BIND: u8 = 0x07;
 const WAL_REC_VAULT_ROTATE: u8 = 0x08;
 const WAL_REC_L1_EXIT_IMPORT: u8 = 0x09;
+const WAL_REC_L1_EXIT_INSOLVENCY: u8 = 0x0A;
 
 const SCHNORR_PROOF_LEN: usize = 65;
 
@@ -237,6 +238,14 @@ pub struct ShieldedPoolState {
     /// Pinned canonical vault descriptors keyed by `(tx_hash, vout)` so rotation
     /// can never substitute a forged `old_vault` descriptor.
     pub vault_descriptors: BTreeMap<([u8; 32], u32), VaultDescriptor>,
+    /// When true, refuse direct in-pool spends / swap locks of vault-bound notes
+    /// whose L1 vault has not been atomically rotated/retired (GHSA #1171 F1).
+    pub require_vault_rotation_before_pool_spend: bool,
+    /// Cumulative satoshis lost to confirmed L1 unilateral exits of already
+    /// pool-spent vault-bound notes, audited via `record_unbacked_l1_exit` (#1171 F1).
+    pub unbacked_exit_shortfall_sats: u64,
+    /// Individual unbacked L1 exits recorded by exit nullifier -> lost denomination sats.
+    pub unbacked_exits: BTreeMap<[u8; 32], u64>,
 }
 
 impl ShieldedPoolState {
@@ -269,7 +278,16 @@ impl ShieldedPoolState {
             exit_registry: BindingRegistry::new(0),
             exit_ledger: ExitLedger::new(),
             vault_descriptors: BTreeMap::new(),
+            require_vault_rotation_before_pool_spend: false,
+            unbacked_exit_shortfall_sats: 0,
+            unbacked_exits: BTreeMap::new(),
         })
+    }
+
+    /// Enable or disable fail-closed refusal of direct in-pool spends of
+    /// unrotated vault-bound notes (GHSA #1171 F1).
+    pub fn set_require_vault_rotation_before_pool_spend(&mut self, enabled: bool) {
+        self.require_vault_rotation_before_pool_spend = enabled;
     }
 
     /// The one canonical spent registry (owned by `exit_ledger`).
@@ -379,19 +397,28 @@ impl ShieldedPoolState {
             for note_cm in self.exit_ledger.spent_notes() {
                 h.update(note_cm);
             }
-            // Commit to the canonical pin table and rotation
-            // retirements too: they change future spend/exit
-            // transitions, so a pinned and an unpinned replay of
-            // the same WAL must not share a state root.
+            // Commit to the pinned note commitments (NOT raw `J` nullifiers) and
+            // rotation retirements: pinned vs unpinned WAL replays still produce
+            // distinct deterministic roots, while unauthenticated observers polling
+            // `/v2/status` + `/v2/notes` cannot brute-force `(cm, vault, J)` links
+            // against the public state root (GHSA #1171 F4).
             let registry = self.spent_registry();
             h.update(&(registry.pins().len() as u64).to_be_bytes());
-            for (cm, j) in registry.pins() {
+            for cm in registry.pins().keys() {
                 h.update(cm);
-                h.update(j);
             }
             h.update(&(registry.rotation_retired_nullifiers().len() as u64).to_be_bytes());
             for j in registry.rotation_retired_nullifiers() {
                 h.update(j);
+            }
+        }
+        if !self.unbacked_exits.is_empty() {
+            h.update(b"Mastercoin:UnbackedExitShortfall:v1");
+            h.update(&self.unbacked_exit_shortfall_sats.to_be_bytes());
+            h.update(&(self.unbacked_exits.len() as u64).to_be_bytes());
+            for (nf, denom) in &self.unbacked_exits {
+                h.update(nf);
+                h.update(&denom.to_be_bytes());
             }
         }
         h.finalize()
@@ -596,6 +623,14 @@ impl ShieldedPoolState {
             if self.spent_registry().is_spent_or_queued(&inp.nullifier) {
                 return Err(format!("input {} nullifier already spent or queued (double-spend rejected)", i));
             }
+            if self.require_vault_rotation_before_pool_spend
+                && self.spent_registry().is_pinned_nullifier(&inp.nullifier)
+            {
+                return Err(format!(
+                    "input {} vault-bound note cannot be spent in-pool without atomic vault rotation/retirement",
+                    i
+                ));
+            }
         }
         let out_cms: Vec<[u8; 33]> = tx.outputs.iter().map(|o| o.commitment).collect();
         self.ensure_new_commitments_unused(&out_cms)?;
@@ -628,6 +663,14 @@ impl ShieldedPoolState {
             self.ensure_ring_not_exited(i, &inp.ring_indices)?;
             if self.spent_registry().is_spent_or_queued(&inp.nullifier) {
                 return Err(format!("input {} nullifier already spent or queued (double-spend rejected)", i));
+            }
+            if self.require_vault_rotation_before_pool_spend
+                && self.spent_registry().is_pinned_nullifier(&inp.nullifier)
+            {
+                return Err(format!(
+                    "input {} vault-bound note cannot be spent in-pool without atomic vault rotation/retirement",
+                    i
+                ));
             }
         }
         let ring_pts = self.ring_points()?;
@@ -710,6 +753,9 @@ impl ShieldedPoolState {
             exit_registry: self.exit_registry.clone(),
             exit_ledger: staged_ledger,
             vault_descriptors: self.vault_descriptors.clone(),
+            require_vault_rotation_before_pool_spend: self.require_vault_rotation_before_pool_spend,
+            unbacked_exit_shortfall_sats: self.unbacked_exit_shortfall_sats,
+            unbacked_exits: self.unbacked_exits.clone(),
         };
         for tx_bytes in &batch {
             staged.apply_transfer_m2_inner(tx_bytes, false)?;
@@ -770,6 +816,14 @@ impl ShieldedPoolState {
             if self.spent_registry().is_spent_or_queued(&inp.nullifier) {
                 return Err(format!(
                     "swap input {} nullifier already spent or queued",
+                    i
+                ));
+            }
+            if self.require_vault_rotation_before_pool_spend
+                && self.spent_registry().is_pinned_nullifier(&inp.nullifier)
+            {
+                return Err(format!(
+                    "swap input {} vault-bound note cannot be locked in-pool without atomic vault rotation/retirement",
                     i
                 ));
             }
@@ -841,6 +895,14 @@ impl ShieldedPoolState {
             if self.spent_registry().is_spent_or_queued(&inp.nullifier) {
                 return Err(format!(
                     "swap input {} nullifier already spent or queued",
+                    i
+                ));
+            }
+            if self.require_vault_rotation_before_pool_spend
+                && self.spent_registry().is_pinned_nullifier(&inp.nullifier)
+            {
+                return Err(format!(
+                    "swap input {} vault-bound note cannot be locked in-pool without atomic vault rotation/retirement",
                     i
                 ));
             }
@@ -929,9 +991,27 @@ impl ShieldedPoolState {
         }
         for (i, inp) in rec.lock.claim_tx_unsigned.inputs.iter().enumerate() {
             self.ensure_ring_not_exited(i, &inp.ring_indices)?;
+            if (self.spent_registry().is_canonical_spent(&inp.nullifier)
+                && !self.spent_registry().is_swap_reserved(&inp.nullifier))
+                || self.spent_registry().is_rotation_retired(&inp.nullifier)
+            {
+                return Err(format!(
+                    "swap claim input {} nullifier already spent or retired outside swap reservation",
+                    i
+                ));
+            }
         }
         for (i, inp) in rec.lock.refund_tx.inputs.iter().enumerate() {
             self.ensure_ring_not_exited(i, &inp.ring_indices)?;
+            if (self.spent_registry().is_canonical_spent(&inp.nullifier)
+                && !self.spent_registry().is_swap_reserved(&inp.nullifier))
+                || self.spent_registry().is_rotation_retired(&inp.nullifier)
+            {
+                return Err(format!(
+                    "swap refund input {} nullifier already spent or retired outside swap reservation",
+                    i
+                ));
+            }
         }
         // Verify completed balance signature AND valid adaptor secret extraction against T_secp
         let _secret_check = extract_adaptor_balance_secret(
@@ -1015,9 +1095,27 @@ impl ShieldedPoolState {
         }
         for (i, inp) in rec.lock.refund_tx.inputs.iter().enumerate() {
             self.ensure_ring_not_exited(i, &inp.ring_indices)?;
+            if (self.spent_registry().is_canonical_spent(&inp.nullifier)
+                && !self.spent_registry().is_swap_reserved(&inp.nullifier))
+                || self.spent_registry().is_rotation_retired(&inp.nullifier)
+            {
+                return Err(format!(
+                    "swap refund input {} nullifier already spent or retired outside swap reservation",
+                    i
+                ));
+            }
         }
         for (i, inp) in rec.lock.claim_tx_unsigned.inputs.iter().enumerate() {
             self.ensure_ring_not_exited(i, &inp.ring_indices)?;
+            if (self.spent_registry().is_canonical_spent(&inp.nullifier)
+                && !self.spent_registry().is_swap_reserved(&inp.nullifier))
+                || self.spent_registry().is_rotation_retired(&inp.nullifier)
+            {
+                return Err(format!(
+                    "swap claim input {} nullifier already spent or retired outside swap reservation",
+                    i
+                ));
+            }
         }
         let refund_digest = rec.refund_digest;
         let claim_nullifiers: Vec<[u8; 33]> = rec
@@ -1416,11 +1514,11 @@ impl ShieldedPoolState {
             for tx_bytes in std::mem::take(&mut self.pending_epoch_txs) {
                 let keep = match ShieldedTransferM2::deserialize(&tx_bytes) {
                     Ok(tx) => {
-                        let clean = tx
-                            .inputs
-                            .iter()
-                            .enumerate()
-                            .all(|(i, inp)| self.ensure_ring_not_exited(i, &inp.ring_indices).is_ok());
+                        let clean = tx.inputs.iter().enumerate().all(|(i, inp)| {
+                            self.ensure_ring_not_exited(i, &inp.ring_indices).is_ok()
+                                && !self.spent_registry().is_canonical_spent(&inp.nullifier)
+                                && !self.spent_registry().is_rotation_retired(&inp.nullifier)
+                        });
                         if clean {
                             for inp in &tx.inputs {
                                 rebuilt_pending_nfs.insert(inp.nullifier);
@@ -1454,14 +1552,20 @@ impl ShieldedPoolState {
                     .inputs
                     .iter()
                     .enumerate()
-                    .all(|(i, inp)| self.ensure_ring_not_exited(i, &inp.ring_indices).is_ok());
+                    .all(|(i, inp)| {
+                        self.ensure_ring_not_exited(i, &inp.ring_indices).is_ok()
+                            && self.spent_registry().is_swap_reserved(&inp.nullifier)
+                    });
                 let refund_ok = rec
                     .lock
                     .refund_tx
                     .inputs
                     .iter()
                     .enumerate()
-                    .all(|(i, inp)| self.ensure_ring_not_exited(i, &inp.ring_indices).is_ok());
+                    .all(|(i, inp)| {
+                        self.ensure_ring_not_exited(i, &inp.ring_indices).is_ok()
+                            && self.spent_registry().is_swap_reserved(&inp.nullifier)
+                    });
                 if !claim_ok || !refund_ok {
                     doomed_swaps.push(*swap_id);
                 }
@@ -1482,6 +1586,72 @@ impl ShieldedPoolState {
         }
 
         Ok(true)
+    }
+
+    /// Record an auditable L1 backing shortfall when a confirmed L1 unilateral
+    /// exit occurs for a vault whose bound note was already spent in-pool
+    /// (GHSA #1171 F1). Unlike `import_confirmed_l1_exit` (which rejects as
+    /// `DoubleClaim`), this records the lost denomination into `unbacked_exits`,
+    /// `unbacked_exit_shortfall_sats`, the WAL, and `state_root()`.
+    pub fn record_unbacked_l1_exit(
+        &mut self,
+        evidence: &ConfirmedExitEvidence,
+    ) -> Result<u64, String> {
+        self.apply_unbacked_l1_exit_inner(evidence, true)
+    }
+
+    fn apply_unbacked_l1_exit_inner(
+        &mut self,
+        evidence: &ConfirmedExitEvidence,
+        write_wal: bool,
+    ) -> Result<u64, String> {
+        let bound_note = self
+            .exit_registry
+            .bound_note_for_vault(&evidence.vault_outpoint)
+            .ok_or_else(|| "unbacked exit refused: unknown vault outpoint".to_string())?;
+        let expected_nf = crate::force_exit::derive_nullifier(&bound_note, &evidence.vault_outpoint);
+        if evidence.nullifier != expected_nf {
+            return Err("unbacked exit refused: nullifier mismatch".to_string());
+        }
+        let mut expected_op = Vec::with_capacity(EXIT_MARKER.len() + 32);
+        expected_op.extend_from_slice(EXIT_MARKER);
+        expected_op.extend_from_slice(&expected_nf);
+        if evidence.nullifier_opreturn != expected_op {
+            return Err("unbacked exit refused: MCEX payload mismatch".to_string());
+        }
+        if !self.spent_registry().pool_spent_notes().contains(&bound_note) {
+            return Err(
+                "unbacked exit refused: bound note was not pool-spent (use import_confirmed_l1_exit)"
+                    .to_string(),
+            );
+        }
+        if self.unbacked_exits.contains_key(&evidence.nullifier) {
+            return Err("unbacked exit already recorded".to_string());
+        }
+        let denom = self
+            .vault_descriptors
+            .get(&(evidence.vault_outpoint.tx_hash, evidence.vault_outpoint.vout))
+            .map(|v| v.denomination_sats())
+            .ok_or_else(|| "unbacked exit refused: missing vault descriptor".to_string())?;
+        let new_shortfall = self
+            .unbacked_exit_shortfall_sats
+            .checked_add(denom)
+            .ok_or_else(|| "unbacked exit shortfall overflow".to_string())?;
+
+        if write_wal {
+            if let Some(ref path) = self.wal_path {
+                let mut rec = Vec::with_capacity(1 + 32 + 4 + 32);
+                rec.push(WAL_REC_L1_EXIT_INSOLVENCY);
+                rec.extend_from_slice(&evidence.vault_outpoint.tx_hash);
+                rec.extend_from_slice(&evidence.vault_outpoint.vout.to_be_bytes());
+                rec.extend_from_slice(&evidence.nullifier);
+                append_wal_record(path, &rec)?;
+            }
+        }
+
+        self.unbacked_exits.insert(evidence.nullifier, denom);
+        self.unbacked_exit_shortfall_sats = new_shortfall;
+        Ok(new_shortfall)
     }
 
     /// Reconstruct pool state deterministically from a WAL file (truncating any torn crash tail).
@@ -1659,6 +1829,23 @@ impl ShieldedPoolState {
                         nullifier_opreturn: opret,
                     };
                     state.apply_l1_exit_import_inner(&ev, false)?;
+                }
+                WAL_REC_L1_EXIT_INSOLVENCY => {
+                    if rec.len() != 1 + 32 + 4 + 32 {
+                        return Err("WAL L1 exit insolvency length mismatch".to_string());
+                    }
+                    let tx_hash: [u8; 32] = rec[1..33].try_into().unwrap();
+                    let vout = u32::from_be_bytes(rec[33..37].try_into().unwrap());
+                    let nullifier: [u8; 32] = rec[37..69].try_into().unwrap();
+                    let mut opret = Vec::with_capacity(EXIT_MARKER.len() + 32);
+                    opret.extend_from_slice(EXIT_MARKER);
+                    opret.extend_from_slice(&nullifier);
+                    let ev = ConfirmedExitEvidence {
+                        vault_outpoint: Outpoint { tx_hash, vout },
+                        nullifier,
+                        nullifier_opreturn: opret,
+                    };
+                    state.apply_unbacked_l1_exit_inner(&ev, false)?;
                 }
                 WAL_REC_EPOCH => {
                     let (batch, cp) = decode_wal_epoch_record(&rec, state.pool_id)?;
@@ -1950,7 +2137,7 @@ fn handle_pool_http(
         };
         let assets: Vec<String> = st.allowed_assets.iter().map(|a| a.to_string()).collect();
         let resp = format!(
-            r#"{{"pool_id":"{}","epoch":{},"note_count":{},"nullifier_count":{},"decoy_ring_size":{},"pending_epoch_txs":{},"min_batch_size":{},"flush_interval_secs":{},"batch_only":{},"response_pad_ms":{},"admin_pad_ms":{},"response_tick_ms":{},"allowed_assets":[{}],"state_root":"{}"}}"#,
+            r#"{{"pool_id":"{}","epoch":{},"note_count":{},"nullifier_count":{},"decoy_ring_size":{},"pending_epoch_txs":{},"min_batch_size":{},"flush_interval_secs":{},"batch_only":{},"response_pad_ms":{},"admin_pad_ms":{},"response_tick_ms":{},"unbacked_exit_shortfall_sats":{},"allowed_assets":[{}],"state_root":"{}"}}"#,
             hex::encode(&st.pool_id),
             st.epoch,
             st.notes.len(),
@@ -1963,6 +2150,7 @@ fn handle_pool_http(
             timing.transfer_pad_ms,
             timing.admin_pad_ms,
             timing.tick_ms,
+            st.unbacked_exit_shortfall_sats,
             assets.join(","),
             hex::encode(&st.state_root())
         );
@@ -2572,6 +2760,17 @@ fn process_transfer(
                 format!(r#"{{"error":"input {} nullifier already spent or queued"}}"#, i),
             );
         }
+        if st.require_vault_rotation_before_pool_spend
+            && st.spent_registry().is_pinned_nullifier(&inp.nullifier)
+        {
+            return (
+                "400 Bad Request",
+                format!(
+                    r#"{{"error":"input {} vault-bound note cannot be spent in-pool without atomic vault rotation/retirement"}}"#,
+                    i
+                ),
+            );
+        }
     }
     if let Err(e) = st.check_output_commitments(tx.outputs.iter().map(|o| o.commitment)) {
         return ("400 Bad Request", format!(r#"{{"error":"{e}"}}"#));
@@ -2694,6 +2893,17 @@ fn process_epoch_submit(
             return (
                 "400 Bad Request",
                 format!(r#"{{"error":"input {} nullifier already spent or queued"}}"#, i),
+            );
+        }
+        if st.require_vault_rotation_before_pool_spend
+            && st.spent_registry().is_pinned_nullifier(&inp.nullifier)
+        {
+            return (
+                "400 Bad Request",
+                format!(
+                    r#"{{"error":"input {} vault-bound note cannot be spent in-pool without atomic vault rotation/retirement"}}"#,
+                    i
+                ),
             );
         }
     }
