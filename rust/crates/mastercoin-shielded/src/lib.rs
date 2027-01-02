@@ -43,6 +43,7 @@ pub mod shielded;
 pub mod spent_registry;
 pub mod shielded_m2;
 pub mod shielded_v2;
+pub mod signet_vault_drill;
 pub mod subaddress;
 pub mod surjection;
 pub mod swap_lock;
