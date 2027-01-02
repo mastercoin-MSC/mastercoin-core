@@ -1,0 +1,73 @@
+# Mastercoin (mastercoin.org)
+
+> Bitcoin's original token protocol (founded August 2013, formerly Omni Layer). Maintained in the open under MIT license with Omni v0.12.0.1 consensus parity on Bitcoin Core 24.1, hash-based post-quantum authorization (QSB/PQSB), Plonky3 STARK shielded transfers on Signet, and a 27-crate Rust workspace.
+
+## Ground Truth (Verified as of January 2027)
+
+- **Mainnet consensus parity:** Full Bitcoin mainnet replay on Mastercoin Core matched Omni Core `v0.12.0.1` at every checkpoint (including block `980,413`). New L1 consensus features remain parked behind `NEVER_ACTIVATED_BLOCK`.
+- **Latest pre-release:** [`v24.1.0rc1`](https://github.com/mastercoin-MSC/mastercoin-core/releases/tag/v24.1.0rc1) (GPG-signed 1 Jan 2027; independent builder verification continues before final `v24.1.0`).
+- **Rust workspace (`rust/`, 27 crates):** 13 pure-`std` zero-`crates.io` crates, 7 RustCrypto-custody crates (via `mastercoin-shielded`'s `chacha20poly1305` + `argon2`), and 7 isolated Plonky3 STARK boundary crates (`mastercoin-ledger-core` itself has zero `[dependencies]`).
+- **Recorded contributor award #1:** Award `2027-001` (Alexis / `hypothesis-next`, 1 MSC promised), GPG-signed and anchored in Bitcoin mainnet block `#982,651` via OpenTimestamps: https://mastercoin.org/contributors/awards/2027-001-alexis/
+- **Experimental / Signet-only:** Plonky3 STARK `MCPT` shielded pool, Web Wallet PWA, Signet Verifier, Signet Faucet, and Record Vault Demo are for testing on public Signet (zero real value). Do not deposit real funds.
+
+## Live Sites & Endpoints
+
+- [Mastercoin Portal](https://mastercoin.org/): Protocol overview, live telemetry, Wire Inspector, architecture diagram
+- [Docs & Specifications Hub](https://mastercoin.org/docs/): 27 rendered specifications and builder guides
+- [Updates Archive](https://mastercoin.org/updates/): PGP-signed engineering dispatches ([Atom feed](https://mastercoin.org/updates/feed.xml))
+- [Download v24.1.0rc1](https://mastercoin.org/download.html): Signed binaries, SHA-256 checksums, browser-local Web Crypto verifier
+- [Security & PGP Keys](https://mastercoin.org/security.html): Release key `5E2B CEFB ED00 B4FE 2F58  0628 11C9 6EA5 94D5 694D`, Updates/Awards key `1507 464E 0565 3535 9A5A  B43F 3A9B F5AC 2D33 12B6`, [security.txt](https://mastercoin.org/.well-known/security.txt)
+- [Live Network Status](https://mastercoin.org/status.html): Signet node sync, shielded supply, and faucet balance
+- [Web Wallet (Signet Preview)](https://wallet.mastercoin.org/): Self-custodial WASM PWA with isolated mainnet lookup at `/lookup.html`
+- [Signet Verifier](https://signet.mastercoin.org/): Read-only explorer for Class C, QSB spends, and MCPT proofs ([API](https://signet-api.mastercoin.org/summary))
+- [Signet Faucet](https://faucet.mastercoin.org/): Free test sats for `tb1...` addresses and community refill instructions ([API](https://faucet.mastercoin.org/status))
+- [Record Vault Demo](https://records-demo.mastercoin.org/): Client-side encrypted attestations anchored via OpenTimestamps and Signet Class C
+- [Integrate in 5 Minutes](https://mastercoin.org/integrate.html): Omni RPCs, verified checkpoint, zero-dep Rust indexer
+- [Contribute](https://mastercoin.org/contribute.html): Testing, code/consensus review, audits, and sponsorship
+- [Hall of Contributors](https://mastercoin.org/contributors.html): Historical & revival contributors and primary-source archive
+
+## Protocol & Consensus Docs
+
+- [Mastercoin Protocol Specification](https://mastercoin.org/docs/mastercoin-spec.html)
+- [Address Formats](https://mastercoin.org/docs/address-formats.html)
+- [Unified msc1 Address Spec](https://mastercoin.org/docs/unified-msc1.html)
+- [Fee Model & Dust Physics](https://mastercoin.org/docs/fees.html)
+- [Feature Gate Inventory](https://mastercoin.org/docs/feature-gates.html)
+- [Whitepaper Audit](https://mastercoin.org/docs/whitepaper-audit.html)
+
+## Privacy & Post-Quantum Docs
+
+- [Privacy Foundation](https://mastercoin.org/docs/privacy-foundation.html)
+- [Plonky3 STARK Private Transfers](https://mastercoin.org/docs/stark-private-transfer.html)
+- [Quantum-Safe Bitcoin (QSB) Adoption](https://mastercoin.org/docs/qsb-adoption.html)
+- [PQSB-SegWit Design](https://mastercoin.org/docs/pqsb-segwit.html)
+- [Hash-Only Crypto Resilience](https://mastercoin.org/docs/hash-only-crypto.html)
+
+## Roadmap, Pegs & Commerce Docs
+
+- [Revival Roadmap](https://mastercoin.org/docs/revival-roadmap.html)
+- [Commerce Primitives](https://mastercoin.org/docs/commerce-primitives.html)
+- [Pegged Currencies Design](https://mastercoin.org/docs/peg-design.html)
+- [L1 Anchor Specification](https://mastercoin.org/docs/l1-anchor-spec.html)
+- [BitVM Bridge Profile](https://mastercoin.org/docs/bitvm-bridge.html)
+- [Clearinghouse & Private Linking](https://mastercoin.org/docs/clearinghouse-private-link.html)
+- [Transfer Cost Model](https://mastercoin.org/docs/cost-model.html)
+
+## Guides & Security Docs
+
+- [Issuer Quickstart](https://mastercoin.org/docs/issuer-quickstart.html)
+- [Desktop, Privacy & QSB Guide](https://mastercoin.org/docs/desktop-quantum-guide.html)
+- [Explorer Integration Guide](https://mastercoin.org/docs/explorer-integration.html)
+- [Operator Configuration Inventory](https://mastercoin.org/docs/operator-config.html)
+- [Try Post-Quantum Signet](https://mastercoin.org/docs/signet-pq-try-it.html)
+- [Verify Milestones](https://mastercoin.org/docs/verify-milestones.html)
+- [Reproducible Builds (Guix)](https://mastercoin.org/docs/reproducible-build.html)
+- [Security Review Checklist](https://mastercoin.org/docs/security-review-checklist.html)
+- [Your First PR](https://mastercoin.org/docs/first-pr.html)
+
+## Active GitHub Repositories
+
+- [mastercoin-MSC/mastercoin-core](https://github.com/mastercoin-MSC/mastercoin-core): Reference C++ L1 node + 27-crate Rust workspace + website source
+- [mastercoin-MSC/why-mastercoin-matters](https://github.com/mastercoin-MSC/why-mastercoin-matters): Evidence-graded research and briefing record
+- [mastercoin-MSC/records-demo](https://github.com/mastercoin-MSC/records-demo): Record Vault browser demo + `@mastercoin/records` SDK + Signet recorder
+- [mastercoin-MSC/.github](https://github.com/mastercoin-MSC/.github): Organization profile, community health defaults, and daily maintenance checks

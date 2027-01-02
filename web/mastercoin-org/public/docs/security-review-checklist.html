@@ -23,10 +23,11 @@
   <meta name="twitter:title" content="Security Review Checklist — Mastercoin Docs" />
   <meta name="twitter:description" content="Adversarial checklist for reviewers auditing consensus, cryptographic, and wallet PRs." />
   <meta name="twitter:image" content="https://mastercoin.org/og/docs.png" />
+  <link rel="alternate" type="application/atom+xml" title="Mastercoin Updates" href="/updates/feed.xml" />
   <link rel="apple-touch-icon" href="/logo-256.png" />
   <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
   <link rel="stylesheet" href="/styles.css?v=20270102c" />
-  <link rel="stylesheet" href="/docs/docs.css?v=20270102c" />
+  <link rel="stylesheet" href="/docs/docs.css?v=20270102d" />
 </head>
 <body>
 <header class="nav-wrap">
@@ -81,8 +82,35 @@
     </div>
   </header>
   <main id="top">
-    <div class="container">
+    <div class="container doc-container">
       <div class="doc-layout">
+<aside class="doc-sidebar" aria-label="All documentation"><p class="doc-toc-title">All Docs (27)</p><div class="doc-nav-group"><p class="doc-nav-cat">Protocol &amp; Consensus</p><ul><li><a href="/docs/mastercoin-spec.html">Mastercoin Protocol Specification</a></li>
+<li><a href="/docs/address-formats.html">Address Formats</a></li>
+<li><a href="/docs/unified-msc1.html">Unified msc1 Address Spec</a></li>
+<li><a href="/docs/fees.html">Fee Model &amp; Dust Physics</a></li>
+<li><a href="/docs/feature-gates.html">Feature Gate Inventory</a></li>
+<li><a href="/docs/whitepaper-audit.html">Whitepaper Audit</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Privacy &amp; Post-Quantum</p><ul><li><a href="/docs/privacy-foundation.html">Privacy Foundation</a></li>
+<li><a href="/docs/stark-private-transfer.html">Plonky3 STARK Private Transfers</a></li>
+<li><a href="/docs/qsb-adoption.html">Quantum-Safe Bitcoin (QSB) Adoption</a></li>
+<li><a href="/docs/pqsb-segwit.html">PQSB-SegWit Design</a></li>
+<li><a href="/docs/hash-only-crypto.html">Hash-Only Crypto Resilience</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Roadmap, Pegs &amp; Commerce</p><ul><li><a href="/docs/revival-roadmap.html">Revival Roadmap</a></li>
+<li><a href="/docs/commerce-primitives.html">Commerce Primitives</a></li>
+<li><a href="/docs/peg-design.html">Pegged Currencies Design</a></li>
+<li><a href="/docs/l1-anchor-spec.html">L1 Anchor Specification</a></li>
+<li><a href="/docs/bitvm-bridge.html">BitVM Bridge Profile</a></li>
+<li><a href="/docs/clearinghouse-private-link.html">Clearinghouse &amp; Private Linking</a></li>
+<li><a href="/docs/cost-model.html">Transfer Cost Model</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Guides &amp; Security</p><ul><li><a href="/docs/issuer-quickstart.html">Issuer Quickstart</a></li>
+<li><a href="/docs/desktop-quantum-guide.html">Desktop, Privacy &amp; QSB Guide</a></li>
+<li><a href="/docs/explorer-integration.html">Explorer Integration Guide</a></li>
+<li><a href="/docs/operator-config.html">Operator Configuration Inventory</a></li>
+<li><a href="/docs/signet-pq-try-it.html">Try Post-Quantum Signet</a></li>
+<li><a href="/docs/verify-milestones.html">Verify Milestones</a></li>
+<li><a href="/docs/reproducible-build.html">Reproducible Builds (Guix)</a></li>
+<li><a href="/docs/security-review-checklist.html" aria-current="page">Security Review Checklist</a></li>
+<li><a href="/docs/first-pr.html">Your First PR</a></li></ul></div></aside>
         <article class="doc-article">
           <nav class="doc-crumb" aria-label="Breadcrumb">
             <a href="/">mastercoin.org</a><span>/</span><a href="/docs/">Docs</a><span>/</span><span>Guides &amp; Security</span>
@@ -92,22 +120,52 @@
             <span>~2 min read</span>
             <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/SECURITY-REVIEW-CHECKLIST.md" target="_blank" rel="noopener">Source on GitHub →</a>
           </div>
+<div class="doc-mobile-controls"><details class="doc-mobile-drawer doc-mobile-toc"><summary>On this page (4)</summary><div class="doc-mobile-panel"><ul><li><a href="#1-attack-tests">1. Attack tests</a></li>
+<li><a href="#2-omni-pitfalls">2. Omni pitfalls</a></li>
+<li><a href="#3-pr-descriptions">3. PR descriptions</a></li>
+<li><a href="#status">Status</a></li></ul></div></details><details class="doc-mobile-drawer doc-mobile-browse"><summary>Browse all 27 docs</summary><div class="doc-mobile-panel"><div class="doc-nav-group"><p class="doc-nav-cat">Protocol &amp; Consensus</p><ul><li><a href="/docs/mastercoin-spec.html">Mastercoin Protocol Specification</a></li>
+<li><a href="/docs/address-formats.html">Address Formats</a></li>
+<li><a href="/docs/unified-msc1.html">Unified msc1 Address Spec</a></li>
+<li><a href="/docs/fees.html">Fee Model &amp; Dust Physics</a></li>
+<li><a href="/docs/feature-gates.html">Feature Gate Inventory</a></li>
+<li><a href="/docs/whitepaper-audit.html">Whitepaper Audit</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Privacy &amp; Post-Quantum</p><ul><li><a href="/docs/privacy-foundation.html">Privacy Foundation</a></li>
+<li><a href="/docs/stark-private-transfer.html">Plonky3 STARK Private Transfers</a></li>
+<li><a href="/docs/qsb-adoption.html">Quantum-Safe Bitcoin (QSB) Adoption</a></li>
+<li><a href="/docs/pqsb-segwit.html">PQSB-SegWit Design</a></li>
+<li><a href="/docs/hash-only-crypto.html">Hash-Only Crypto Resilience</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Roadmap, Pegs &amp; Commerce</p><ul><li><a href="/docs/revival-roadmap.html">Revival Roadmap</a></li>
+<li><a href="/docs/commerce-primitives.html">Commerce Primitives</a></li>
+<li><a href="/docs/peg-design.html">Pegged Currencies Design</a></li>
+<li><a href="/docs/l1-anchor-spec.html">L1 Anchor Specification</a></li>
+<li><a href="/docs/bitvm-bridge.html">BitVM Bridge Profile</a></li>
+<li><a href="/docs/clearinghouse-private-link.html">Clearinghouse &amp; Private Linking</a></li>
+<li><a href="/docs/cost-model.html">Transfer Cost Model</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Guides &amp; Security</p><ul><li><a href="/docs/issuer-quickstart.html">Issuer Quickstart</a></li>
+<li><a href="/docs/desktop-quantum-guide.html">Desktop, Privacy &amp; QSB Guide</a></li>
+<li><a href="/docs/explorer-integration.html">Explorer Integration Guide</a></li>
+<li><a href="/docs/operator-config.html">Operator Configuration Inventory</a></li>
+<li><a href="/docs/signet-pq-try-it.html">Try Post-Quantum Signet</a></li>
+<li><a href="/docs/verify-milestones.html">Verify Milestones</a></li>
+<li><a href="/docs/reproducible-build.html">Reproducible Builds (Guix)</a></li>
+<li><a href="/docs/security-review-checklist.html" aria-current="page">Security Review Checklist</a></li>
+<li><a href="/docs/first-pr.html">Your First PR</a></li></ul></div></div></details></div>
           <div class="doc-body">
 <h1 id="security-review-checklist-for-contributors">Security review checklist for contributors</h1>
 <p>Use this checklist when you open or review a pull request that touches funds, consensus, bridges, the shielded pool, HTLC/swap scripts, the reserve or indexer state.</p>
 <p>The lessons below come from outside reviews by hypothesis-next (Alexis) on 16 Dec 2026 of four draft pull requests: #340 (shielded v3 settlement), #345 (reserve turnstile), and #353 and #368 (P2SH HTLC swap legs). Those reviews found bugs while the PRs were still drafts. Thank you, Alexis.</p>
-<h2 id="1-attack-tests">1. Attack tests</h2>
+<h2 id="1-attack-tests">1. Attack tests <a class="doc-h-anchor" href="#1-attack-tests" aria-label="Permalink to 1. Attack tests">#</a></h2>
 <p>A PR in the areas above needs adversarial attack tests before it counts as reviewed. Each attack test tries a concrete attack and shows the code refusing it. Tests that only show the happy path are not enough.</p>
-<h2 id="2-omni-pitfalls">2. Omni pitfalls</h2>
+<h2 id="2-omni-pitfalls">2. Omni pitfalls <a class="doc-h-anchor" href="#2-omni-pitfalls" aria-label="Permalink to 2. Omni pitfalls">#</a></h2>
 <p>Reviewers and QA go through every item and record pass, fail or not applicable, with a short reason.</p>
 <ol><li><strong>Balances belong to addresses, not coins.</strong> A per-coin timelock such as <code>OP_CSV</code> does not protect an address balance, because an older coin at the same address can satisfy the delay. Refund paths use an absolute deadline (<code>OP_CHECKLOCKTIMEVERIFY</code>).</li><li><strong>Destination address types.</strong> On mainnet, Omni ignores witness outputs (SegWit and Taproot). Token destinations must be P2PKH or P2SH, checked by address type and network. Reject the Exodus address, the lock address and empty scripts.</li><li><strong>Reorgs and rollbacks.</strong> Every credit, accepted anchor root or other state record rolls back together with the journal. If state is inconsistent after a rollback, fail closed.</li><li><strong>Replay and single use.</strong> Deposits, bundles and signature leaves cannot be used twice.</li><li><strong>Nullifiers and seeds.</strong> Nullifiers and PRF seeds are bound to the note, so choosing a new seed cannot spend the same note again.</li><li><strong>Anchors.</strong> Anchors are checked against the real note tree or the roots the registry has accepted.</li><li><strong>Network binding.</strong> The network (mainnet, testnet, signet, regtest) is bound into the data and compared.</li><li><strong>Untrusted counts.</strong> Counts read from untrusted bytes are capped before any allocation.</li><li><strong>Crash consistency.</strong> Reserve or record state before broadcast, and never release it on an error or a lost reply. Treat uncertain outcomes as spent.</li><li><strong>Bounds.</strong> Check for overflow or wrap at boundary values such as <code>0xffff</code>, <code>i64::MAX</code>, zero amounts, property 0 and out-of-range amounts. Boundary tests use literal values, not the constant under test.</li><li><strong>Exact script encodings.</strong> Script pushes use the exact encoding (<code>OP_FALSE</code> is the empty push, one <code>0x00</code> byte), and preimage sizes are pinned.</li><li><strong>Mutation check.</strong> Remove or revert a critical increment or check and confirm that a test fails. If none fails, the tests do not cover it.</li></ol>
-<h2 id="3-pr-descriptions">3. PR descriptions</h2>
+<h2 id="3-pr-descriptions">3. PR descriptions <a class="doc-h-anchor" href="#3-pr-descriptions" aria-label="Permalink to 3. PR descriptions">#</a></h2>
 <p>Do not claim audit or red-team results in a PR description, for example &quot;found Low findings only&quot;. You may say which tests exist and what they check.</p>
-<h2 id="status">Status</h2>
+<h2 id="status">Status <a class="doc-h-anchor" href="#status" aria-label="Permalink to Status">#</a></h2>
 <p>This checklist describes a review process. It is not an audit, and following it does not mean the code is free of bugs.</p>
           </div>
 <nav class="doc-pager" aria-label="Adjacent documents">
-      <a class="doc-pager-link" href="/docs/verify-milestones.html"><span class="doc-pager-label">← Previous</span><span class="doc-pager-title">Verify Milestones</span></a>
+      <a class="doc-pager-link" href="/docs/reproducible-build.html"><span class="doc-pager-label">← Previous</span><span class="doc-pager-title">Reproducible Builds (Guix)</span></a>
       <a class="doc-pager-link doc-pager-next" href="/docs/first-pr.html"><span class="doc-pager-label">Next →</span><span class="doc-pager-title">Your First PR</span></a>
     </nav>
         </article>
@@ -172,7 +230,7 @@
     </div>
   </footer>
   <script src="/updates/theme.js?v=20270102c"></script>
-  <script src="/ux.js?v=20270102c"></script>
-  <script src="/docs/docs.js?v=20270102c"></script>
+  <script src="/ux.js?v=20270102d"></script>
+  <script src="/docs/docs.js?v=20270102d"></script>
 </body>
 </html>

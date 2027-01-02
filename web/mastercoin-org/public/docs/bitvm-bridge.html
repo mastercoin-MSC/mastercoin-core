@@ -1,0 +1,296 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>BitVM Bridge Profile — Mastercoin Docs</title>
+  <meta name="description" content="Wrapped-BTC BitVM bridge design profile and trust assumptions for the peg design." />
+  <meta name="theme-color" content="#005b99" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="referrer" content="no-referrer" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'" />
+  <script src="/theme-init.js"></script>
+  <link rel="canonical" href="https://mastercoin.org/docs/bitvm-bridge.html" />
+  <meta property="og:type" content="article" />
+  <meta property="og:site_name" content="Mastercoin" />
+  <meta property="og:title" content="BitVM Bridge Profile — Mastercoin Docs" />
+  <meta property="og:description" content="Wrapped-BTC BitVM bridge design profile and trust assumptions for the peg design." />
+  <meta property="og:url" content="https://mastercoin.org/docs/bitvm-bridge.html" />
+  <meta property="og:image" content="https://mastercoin.org/og/docs.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="BitVM Bridge Profile — Mastercoin Docs" />
+  <meta name="twitter:description" content="Wrapped-BTC BitVM bridge design profile and trust assumptions for the peg design." />
+  <meta name="twitter:image" content="https://mastercoin.org/og/docs.png" />
+  <link rel="alternate" type="application/atom+xml" title="Mastercoin Updates" href="/updates/feed.xml" />
+  <link rel="apple-touch-icon" href="/logo-256.png" />
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="/styles.css?v=20270102c" />
+  <link rel="stylesheet" href="/docs/docs.css?v=20270102d" />
+</head>
+<body>
+<header class="nav-wrap">
+    <div class="container">
+      <nav class="nav" aria-label="Primary navigation">
+        <a class="brand" href="/">
+          <span class="brand-mark"><img src="/logo.svg" alt="Mastercoin emblem" width="32" height="32" /></span>
+          <span>Mastercoin</span>
+        </a>
+        <div class="nav-links">
+          <a href="/docs/" aria-current="page">Docs</a>
+          <a href="/updates/">Updates</a>
+          <a href="/download.html">Download</a>
+          <a href="/security.html">Security</a>
+          <a href="/contribute.html">Contribute</a>
+          <a href="https://signet.mastercoin.org/">Signet</a>
+        </div>
+        <div class="nav-actions">
+          <button type="button" class="icon-btn" id="btn-theme" aria-label="Switch color theme" title="Switch color theme">
+            <svg class="icon-sun" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4"></circle>
+              <path d="M12 2.5v2M12 19.5v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2.5 12h2M19.5 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+            </svg>
+            <svg class="icon-moon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true">
+              <path d="M15.2 3.2A8.8 8.8 0 1 0 20.8 15 7 7 0 0 1 15.2 3.2z"></path>
+            </svg>
+          </button>
+          <a class="btn btn-primary btn-wallet-nav" href="https://wallet.mastercoin.org/">Open Wallet</a>
+          <button type="button" class="icon-btn menu-toggle" id="btn-menu" aria-label="Toggle menu" aria-expanded="false" aria-controls="mobile-drawer">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+              <path d="M4 7h16M4 12h16M4 17h16"></path>
+            </svg>
+          </button>
+        </div>
+      </nav>
+    </div>
+    <div class="mobile-drawer" id="mobile-drawer">
+      <a href="/">Overview</a>
+      <a href="/docs/">Docs &amp; Specs</a>
+      <a href="/updates/">Updates</a>
+      <a href="/download.html">Download</a>
+      <a href="/security.html">Security &amp; PGP</a>
+      <a href="/integrate.html">Integrate</a>
+      <a href="/contribute.html">Contribute</a>
+      <a href="/contributors.html">Hall of Contributors</a>
+      <a href="/status.html">Live Status</a>
+      <span class="mobile-drawer-sep">Apps &amp; Live Networks</span>
+      <a href="https://wallet.mastercoin.org/">Web Wallet →</a>
+      <a href="https://faucet.mastercoin.org/">Signet Faucet →</a>
+      <a href="https://signet.mastercoin.org/">Signet Verifier →</a>
+      <a href="https://records-demo.mastercoin.org/">Record Vault Demo →</a>
+    </div>
+  </header>
+  <main id="top">
+    <div class="container doc-container">
+      <div class="doc-layout">
+<aside class="doc-sidebar" aria-label="All documentation"><p class="doc-toc-title">All Docs (27)</p><div class="doc-nav-group"><p class="doc-nav-cat">Protocol &amp; Consensus</p><ul><li><a href="/docs/mastercoin-spec.html">Mastercoin Protocol Specification</a></li>
+<li><a href="/docs/address-formats.html">Address Formats</a></li>
+<li><a href="/docs/unified-msc1.html">Unified msc1 Address Spec</a></li>
+<li><a href="/docs/fees.html">Fee Model &amp; Dust Physics</a></li>
+<li><a href="/docs/feature-gates.html">Feature Gate Inventory</a></li>
+<li><a href="/docs/whitepaper-audit.html">Whitepaper Audit</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Privacy &amp; Post-Quantum</p><ul><li><a href="/docs/privacy-foundation.html">Privacy Foundation</a></li>
+<li><a href="/docs/stark-private-transfer.html">Plonky3 STARK Private Transfers</a></li>
+<li><a href="/docs/qsb-adoption.html">Quantum-Safe Bitcoin (QSB) Adoption</a></li>
+<li><a href="/docs/pqsb-segwit.html">PQSB-SegWit Design</a></li>
+<li><a href="/docs/hash-only-crypto.html">Hash-Only Crypto Resilience</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Roadmap, Pegs &amp; Commerce</p><ul><li><a href="/docs/revival-roadmap.html">Revival Roadmap</a></li>
+<li><a href="/docs/commerce-primitives.html">Commerce Primitives</a></li>
+<li><a href="/docs/peg-design.html">Pegged Currencies Design</a></li>
+<li><a href="/docs/l1-anchor-spec.html">L1 Anchor Specification</a></li>
+<li><a href="/docs/bitvm-bridge.html" aria-current="page">BitVM Bridge Profile</a></li>
+<li><a href="/docs/clearinghouse-private-link.html">Clearinghouse &amp; Private Linking</a></li>
+<li><a href="/docs/cost-model.html">Transfer Cost Model</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Guides &amp; Security</p><ul><li><a href="/docs/issuer-quickstart.html">Issuer Quickstart</a></li>
+<li><a href="/docs/desktop-quantum-guide.html">Desktop, Privacy &amp; QSB Guide</a></li>
+<li><a href="/docs/explorer-integration.html">Explorer Integration Guide</a></li>
+<li><a href="/docs/operator-config.html">Operator Configuration Inventory</a></li>
+<li><a href="/docs/signet-pq-try-it.html">Try Post-Quantum Signet</a></li>
+<li><a href="/docs/verify-milestones.html">Verify Milestones</a></li>
+<li><a href="/docs/reproducible-build.html">Reproducible Builds (Guix)</a></li>
+<li><a href="/docs/security-review-checklist.html">Security Review Checklist</a></li>
+<li><a href="/docs/first-pr.html">Your First PR</a></li></ul></div></aside>
+        <article class="doc-article">
+          <nav class="doc-crumb" aria-label="Breadcrumb">
+            <a href="/">mastercoin.org</a><span>/</span><a href="/docs/">Docs</a><span>/</span><span>Roadmap, Pegs &amp; Commerce</span>
+          </nav>
+          <div class="doc-meta-bar">
+            <span><strong>Roadmap, Pegs &amp; Commerce</strong></span>
+            <span>~15 min read</span>
+            <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/BITVM-BRIDGE.md" target="_blank" rel="noopener">Source on GitHub →</a>
+          </div>
+<div class="doc-mobile-controls"><details class="doc-mobile-drawer doc-mobile-toc"><summary>On this page (12)</summary><div class="doc-mobile-panel"><ul><li><a href="#1-state-of-the-art-stated-plainly">1. State of the art, stated plainly</a></li>
+<li><a href="#11-bitvm-2023-and-bitvm2-2024" class="doc-toc-h3">1.1 BitVM (2023) and BitVM2 (2024)</a></li>
+<li><a href="#12-bitvm3-garbled-circuits-202526" class="doc-toc-h3">1.2 BitVM3 (garbled circuits, 2025–26)</a></li>
+<li><a href="#2-implementation-survey-as-of-12-dec-2026-sources-dated">2. Implementation survey (as of 12 Dec 2026, sources dated)</a></li>
+<li><a href="#3-the-wrapped-btc-property-profile">3. The wrapped-BTC property profile</a></li>
+<li><a href="#4-eligibility-against-peg-designmd-42">4. Eligibility against PEG-DESIGN.md §4.2</a></li>
+<li><a href="#5-interaction-with-the-peg">5. Interaction with the peg</a></li>
+<li><a href="#6-failure-modes-priced-against-the-axiom">6. Failure modes, priced against the axiom</a></li>
+<li><a href="#7-the-build-we-would-actually-do-a-watcherchallenger-service">7. The build we would actually do: a watcher/challenger service</a></li>
+<li><a href="#8-hash-signature-kinship-bitvm-and-qsb">8. Hash-signature kinship: BitVM and QSB</a></li>
+<li><a href="#9-recommendation-and-maintainer-decisions">9. Recommendation and maintainer decisions</a></li>
+<li><a href="#sources">Sources</a></li></ul></div></details><details class="doc-mobile-drawer doc-mobile-browse"><summary>Browse all 27 docs</summary><div class="doc-mobile-panel"><div class="doc-nav-group"><p class="doc-nav-cat">Protocol &amp; Consensus</p><ul><li><a href="/docs/mastercoin-spec.html">Mastercoin Protocol Specification</a></li>
+<li><a href="/docs/address-formats.html">Address Formats</a></li>
+<li><a href="/docs/unified-msc1.html">Unified msc1 Address Spec</a></li>
+<li><a href="/docs/fees.html">Fee Model &amp; Dust Physics</a></li>
+<li><a href="/docs/feature-gates.html">Feature Gate Inventory</a></li>
+<li><a href="/docs/whitepaper-audit.html">Whitepaper Audit</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Privacy &amp; Post-Quantum</p><ul><li><a href="/docs/privacy-foundation.html">Privacy Foundation</a></li>
+<li><a href="/docs/stark-private-transfer.html">Plonky3 STARK Private Transfers</a></li>
+<li><a href="/docs/qsb-adoption.html">Quantum-Safe Bitcoin (QSB) Adoption</a></li>
+<li><a href="/docs/pqsb-segwit.html">PQSB-SegWit Design</a></li>
+<li><a href="/docs/hash-only-crypto.html">Hash-Only Crypto Resilience</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Roadmap, Pegs &amp; Commerce</p><ul><li><a href="/docs/revival-roadmap.html">Revival Roadmap</a></li>
+<li><a href="/docs/commerce-primitives.html">Commerce Primitives</a></li>
+<li><a href="/docs/peg-design.html">Pegged Currencies Design</a></li>
+<li><a href="/docs/l1-anchor-spec.html">L1 Anchor Specification</a></li>
+<li><a href="/docs/bitvm-bridge.html" aria-current="page">BitVM Bridge Profile</a></li>
+<li><a href="/docs/clearinghouse-private-link.html">Clearinghouse &amp; Private Linking</a></li>
+<li><a href="/docs/cost-model.html">Transfer Cost Model</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Guides &amp; Security</p><ul><li><a href="/docs/issuer-quickstart.html">Issuer Quickstart</a></li>
+<li><a href="/docs/desktop-quantum-guide.html">Desktop, Privacy &amp; QSB Guide</a></li>
+<li><a href="/docs/explorer-integration.html">Explorer Integration Guide</a></li>
+<li><a href="/docs/operator-config.html">Operator Configuration Inventory</a></li>
+<li><a href="/docs/signet-pq-try-it.html">Try Post-Quantum Signet</a></li>
+<li><a href="/docs/verify-milestones.html">Verify Milestones</a></li>
+<li><a href="/docs/reproducible-build.html">Reproducible Builds (Guix)</a></li>
+<li><a href="/docs/security-review-checklist.html">Security Review Checklist</a></li>
+<li><a href="/docs/first-pr.html">Your First PR</a></li></ul></div></div></details></div>
+          <div class="doc-body">
+<h1 id="bitvm-bridges-and-mastercoin-a-wrapped-btc-profile-for-the-peg-design">BitVM bridges and Mastercoin: a wrapped-BTC profile for the peg design</h1>
+<p>Status: research and design profile, December 2026. No code. This document specifies how a BitVM-class bridge could one day supply the peg design (<code>PEG-DESIGN.md</code>) with its long-horizon bond asset — real BTC, locked on Bitcoin, represented as a property on this protocol — and records the maintainer's adopted posture: <strong>spec the profile now, build a watcher/challenger service first when building starts, do not build a BitVM verifier.</strong> Candidate amendments to <code>PEG-DESIGN.md</code> are listed as maintainer questions in §9 (subsequently decided on 12 Dec 2026 and folded into <code>PEG-DESIGN.md</code>); this document itself does not edit the peg spec.</p>
+<p>The governing axiom (Antony Vo, 11 Dec 2026) applies to every section: <em>we have to make it more costly to be dishonest than it is to be honest.</em> A bridge design, or a failure mode, that punishes honesty or makes dishonesty cheap fails this project's test whatever its other merits.</p>
+<hr />
+<h2 id="1-state-of-the-art-stated-plainly">1. State of the art, stated plainly <a class="doc-h-anchor" href="#1-state-of-the-art-stated-plainly" aria-label="Permalink to 1. State of the art, stated plainly">#</a></h2>
+<h3 id="11-bitvm-2023-and-bitvm2-2024">1.1 BitVM (2023) and BitVM2 (2024) <a class="doc-h-anchor" href="#11-bitvm-2023-and-bitvm2-2024" aria-label="Permalink to 1.1 BitVM (2023) and BitVM2 (2024)">#</a></h3>
+<p>BitVM (Robin Linus, Oct 2023) showed that arbitrary computation can be <em>verified</em> on Bitcoin without changing Bitcoin: the computation runs off-chain, and Bitcoin Script adjudicates only a disputed single step. Version 1 compiled programs to NAND-gate circuits with Lamport-style hash-lock bit commitments, required a pre-designated verifier, and priced a full dispute at roughly 70 on-chain transactions over weeks. It was never deployed.</p>
+<p>BitVM2 (Linus et al., Aug 2024; IACR ePrint 2025/1158) is the design that matters:</p>
+<ul><li>The verified program is a <strong>SNARK verifier</strong> (Groth16). The operator commits on-chain to the intermediate states of the verifier's execution; the program is split into sequential chunks, each executable inside one Bitcoin transaction.</li><li><strong>Challenging is permissionless.</strong> Anyone can dispute a claim; the game takes ~3 on-chain transactions. A cheating operator necessarily has at least one incorrect intermediate state, and the challenger disproves the claim by executing just that chunk on-chain.</li><li><strong>Covenants are emulated by pre-commitment.</strong> A signer committee pre-signs the complete tree of permitted transactions for each bridge instance before funds move. After setup, no signer can authorize any other spend; the signers' ongoing honesty is not required.</li><li><strong>Roles:</strong> signers (setup only), operators (run the bridge, front withdrawal capital, post claims), watchtowers (monitor both chains, supply header proofs in disputes), challengers (permissionless).</li><li><strong>Trust model, in the paper's own terms:</strong> safety needs <em>one</em> honest signer at setup, <em>one</em> honest challenger, and liveness needs <em>one</em> active rational operator. This is <strong>trust-minimized under a 1-of-n honesty assumption. It is never &quot;trustless,&quot;</strong> and this document does not use that word for it.</li></ul>
+<p>Two economic facts from the paper's own evaluation (full challenge sequence executed on Bitcoin mainnet, 3 June 2025): a dispute took 42 blocks and cost <strong>~14.9M satoshis (~US$14,000)</strong> in fees; the happy path cost ~50,000 sats. The dispute cost is the economic floor under every &quot;anyone can challenge&quot; claim — see §6.</p>
+<h3 id="12-bitvm3-garbled-circuits-202526">1.2 BitVM3 (garbled circuits, 2025–26) <a class="doc-h-anchor" href="#12-bitvm3-garbled-circuits-202526" aria-label="Permalink to 1.2 BitVM3 (garbled circuits, 2025–26)">#</a></h3>
+<p>BitVM3 (Linus &amp; Woll) replaces on-chain SNARK verification with garbled circuits: a disproof shrinks from megabytes of script chunks to a few hundred bytes, and worst-case dispute cost falls toward ~US$10 (BOB reports ~$10.91, project-reported). The costs move off-chain: setup data per bridge instance is enormous (figures from ~40 GiB per vault to ~5 TB per operator, depending on the construction), and the cryptography is younger — Fairgate researchers have published attacks against the RSA-based garbling scheme in the BitVM3 paper, with a toy implementation. Every major team in §2, including BitVM2's production operators, has publicly adopted the garbled-circuit direction for its next version. Nothing BitVM3 is in production as of December 2026.</p>
+<hr />
+<h2 id="2-implementation-survey-as-of-12-dec-2026-sources-dated">2. Implementation survey (as of 12 Dec 2026, sources dated) <a class="doc-h-anchor" href="#2-implementation-survey-as-of-12-dec-2026-sources-dated" aria-label="Permalink to 2. Implementation survey (as of 12 Dec 2026, sources dated)">#</a></h2>
+<div class="table-scroll"><table><thead><tr><th>Project</th><th>Design</th><th>Status</th><th>Licence</th><th>Reusable by us?</th></tr></thead><tbody><tr><td>Citrea <strong>Clementine</strong></td><td>BitVM2, Groth16 chunking</td><td><strong>Mainnet since 27 Jan 2026</strong> — the only production BitVM2 bridge. ~210 BTC cumulative volume (Citrea, 10 Dec 2026)</td><td>GPL-3.0</td><td>Design yes; code no (GPL into an MIT tree)</td></tr>
+<tr><td>Clementine <strong>V2</strong></td><td>BitVM3 garbled circuits</td><td>Announced 10 Dec 2026; in audit, regtest</td><td>GPL-3.0 (repo)</td><td>Watch</td></tr>
+<tr><td><strong>Fiamma</strong> Bridge</td><td>BitVM2, per-user vaults</td><td>Mainnet since 6 Aug 2025; no reliable minted-volume figure</td><td>Not verified</td><td>Operated as a service; design reference</td></tr>
+<tr><td><strong>GOAT Network</strong></td><td>BitVM2 → BitVM3</td><td>Bridge <strong>testnet</strong> (V3, 29 Jan 2026); chain live, bridge not carrying mainnet BTC (GOAT newsletter, Nov 2026)</td><td>MIT</td><td>Most licence-compatible code; untested with real BTC</td></tr>
+<tr><td><strong>BitVMX</strong> / Union (Fairgate, RootstockLabs)</td><td>Virtual-CPU disputable computing (sibling design)</td><td>Testnet V1.5, May 2026 — <strong>dispute game not yet implemented</strong> in the live build</td><td>Mostly MIT</td><td>Best framework ergonomics; the trust-minimizing part doesn't exist yet</td></tr>
+<tr><td><strong>Bitlayer</strong> YBTC</td><td>BitVM2, broker model</td><td>Mainnet Jul 2025 → <strong>discontinued May 2026</strong></td><td>Not public</td><td>No — and see §5</td></tr>
+<tr><td>BOB, Strata (Alpen)</td><td>BitVM2/3 variants</td><td>Testnet</td><td>—</td><td>BOB's operator/LP role split is a design worth borrowing</td></tr></tbody></table></div>
+<p>Clementine as <em>deployed</em> adds a 3-of-5 security council with a spend path able to move bridge funds unilaterally, an N-of-N signer set, and currently two operators. The gap between the paper's 1-of-n and the deployments' actual trust surface is the single most important fact in this survey.</p>
+<p><strong>Adopt-vs-build shortlist.</strong> Build nothing in the verifier line. Adopt, in order of readiness when the peg needs collateral: (1) the <em>design</em> of whichever bridge is in audited production at that time (today: Clementine, with its council documented as an added trust assumption, not hidden); (2) GOAT's MIT code as the reference if a BitVM3-generation implementation must be run or forked; (3) BitVMX if its dispute game ships and audits. Our own build surface is §3 and §7 of this document — the property profile and the watcher service — not the bridge.</p>
+<hr />
+<h2 id="3-the-wrapped-btc-property-profile">3. The wrapped-BTC property profile <a class="doc-h-anchor" href="#3-the-wrapped-btc-property-profile" aria-label="Permalink to 3. The wrapped-BTC property profile">#</a></h2>
+<p>A BitVM-bridged BTC asset reaches this protocol as an ordinary Omni property with a specific operational profile:</p>
+<ul><li><strong>Issuance mapping.</strong> Peg-in: BTC is locked into the bridge's pre-signed vault graph on Bitcoin; the wrapped property is credited 1:1 on Mastercoin. Peg-out: the wrapped property is burned/surrendered; an operator fronts the BTC on Bitcoin immediately and reclaims from the vault after the challenge window (~1.5 days in Clementine's parameters; ~2 weeks at BitVM2 paper parameters).</li><li><strong>Supply semantics.</strong> Supply is <em>mechanically</em> tied to locked BTC: it changes only on bridge events, never at an issuer's discretion. There is no issuer key that can print unbacked units in a correct bridge; printing unbacked units <em>is</em> the fraud the challenge game exists to disprove.</li><li><strong>Operator set.</strong> Bridge operators (fronting + claims), watchtowers, and the setup signer committee are bridge-side roles. The property's <em>issuer of record</em> on Mastercoin — the address that created the property and through which mint/burn events are expressed — is a distinct, bridge-controlled role, and §4 turns on keeping it separate from any peg issuer.</li><li><strong>Denomination.</strong> Deployed BitVM2 bridges use fixed denominations (Clementine: exactly 10 BTC per operation, a consequence of the pre-signed graph). Bond deposits (§5 of <code>PEG-DESIGN.md</code>, type 57) in large tranches are compatible with fixed denominations; retail-scale bond movement is not, and the profile assumes tranche-sized deposits.</li></ul>
+<h2 id="4-eligibility-against-peg-designmd-42">4. Eligibility against <code>PEG-DESIGN.md</code> §4.2 <a class="doc-h-anchor" href="#4-eligibility-against-peg-designmd-42" aria-label="Permalink to 4. Eligibility against PEG-DESIGN.md §4.2">#</a></h2>
+<p>§4.2's rules, applied to a wrapped-BTC property as profiled in §3:</p>
+<ol><li><em>Bond ≠ the flagged property itself.</em> Satisfied trivially.</li><li><em>Bond must not itself be a flagged peg.</em> Satisfied — the wrapped property carries no peg flag.</li><li><em>Fixed-supply (type 50), or managed by an issuer who is not the peg's issuer/delegate.</em> <strong>This is the hard rule.</strong> A bridge property is not fixed-supply: its supply moves with peg-ins and peg-outs. It passes rule 3 only in its managed form, with the bridge's issuer-of-record independent of the peg issuer — and the <em>reason</em> rule 3 exists (no discretionary inflation by an interested party) is satisfied by construction: supply changes are mechanical and fraud-provable, not discretionary. Verdict: <strong>conditional pass</strong>, on the conditions below.</li><li><em>USDT not special-cased.</em> Noted; the wrapped property is assessed by the same rules, as here.</li><li><em>Freezing-enabled bond is ineligible.</em> <strong>Condition:</strong> the wrapped property must never have freezing enabled. A bridge property has no legitimate freeze use; any freeze capability in its management surface disqualifies it.</li><li><em>Bond-supply dilution freezes issuance.</em> <strong>Conflict — see §9, question 1.</strong> As written, rule 6 freezes the peg's issuance on <em>any</em> increase in the bond property's total supply. A wrapped-BTC bond's supply increases on every peg-in, by design and fully backed. Read literally, rule 6 makes a bridge-backed bond unusable; read by intent (discretionary grants dilute; mechanical backed issuance does not), it needs an amendment distinguishing the two, with the backing attested rather than asserted.</li><li><em>Divisibility match (Phase A).</em> BTC-denominated wrapped property is divisible to the satoshi; a Phase A flagged property must match that divisibility, or the bond is Phase B only.</li></ol>
+<p><strong>Eligibility verdict: CONDITIONAL PASS for Phase B</strong> (Phase A only with matching divisibility), under four conditions: (i) issuer-of-record independent of the peg issuer and its delegates; (ii) freezing never enabled; (iii) mint/burn mechanically bound to bridge events, with the binding verifiable from Bitcoin-side data (vault balances vs property supply is a public equality anyone can check); (iv) the rule 6 amendment in §9 question 1 adopted, so mechanical supply changes are handled by attestation of backing rather than by the dilution freeze.</p>
+<h2 id="5-interaction-with-the-peg">5. Interaction with the peg <a class="doc-h-anchor" href="#5-interaction-with-the-peg" aria-label="Permalink to 5. Interaction with the peg">#</a></h2>
+<ul><li><strong>Settlement pays bond units, not BTC.</strong> A redeeming holder receives wrapped-BTC property (§7.2 of the peg spec), and converting that to actual BTC is a peg-out: operator-fronted, fast for the user, but the <em>system's</em> BTC liquidity moves at the challenge window's pace. In a stress epoch, redemption volume can exceed operator fronting capacity; holders then hold a wrapped asset whose exit is queued. The peg's own settlement is unaffected (it settles in bond units, on time, pro rata) — what degrades is the bond asset's convertibility, which is a market fact the attested price must reflect, next point.</li><li><strong>Attested price must price the wrapped property, not BTC.</strong> The type 61 heartbeat prices the bond property. If oracles attest the BTC price while the wrapped property trades at a discount (bridge halted, peg-outs queued), coverage is overstated exactly when it matters. Oracles must attest the wrapped property's own market price against the peg's numéraire; a bridge halt is <em>also</em> a staleness event for pricing purposes. See §9, question 2.</li><li><strong>Challenge window vs epoch length.</strong> With <code>epoch_blocks</code> = 6 (~1 hour) and a peg-out challenge window of ~1.5 days, roughly 36 epochs can settle against a bond whose BTC leg has not moved. This is sound <em>if</em> the bond units themselves remain liquid and honestly priced — the peg never waits on the bridge. It fails if the market treats a halted bridge's units as BTC-equivalent; §11 of the peg spec already refuses to guarantee the bond's worth, and the next bullet below adds the bridge-specific case.</li><li><strong>Bridge failure is not §11.5.</strong> Peg §11.5 covers the bond asset going to zero (issuer failure, market vanishing). A bridge failure is different in kind: the BTC still exists, locked in the vault graph; the wrapped units are claims on a <em>recovery process</em>, not on a market. Bitlayer's May 2026 wind-down is the precedent: the bridge's Security Council executed a direct withdrawal to return funds, outside the BitVM claim process, because the native process was too slow for an orderly shutdown. A bridge-backed bond therefore needs its own disclosed residual — recovery depends on the bridge's unwind path, which in every deployment to date includes a council. See §9, question 3.</li></ul>
+<h2 id="6-failure-modes-priced-against-the-axiom">6. Failure modes, priced against the axiom <a class="doc-h-anchor" href="#6-failure-modes-priced-against-the-axiom" aria-label="Permalink to 6. Failure modes, priced against the axiom">#</a></h2>
+<p>The axiom: dishonesty must cost more than honesty. BitVM's economics, honestly assessed:</p>
+<ul><li><strong>Operator fraud (claiming unhonored withdrawals).</strong> Disprovable by any challenger; the operator loses its claim path and its posted bond (~1–2 BTC in Clementine). <em>Priced correctly — if a challenger acts.</em></li><li><strong>Challenger economics.</strong> A BitVM2 dispute costs the challenger ~$14k in fees against recovery from the slashed bond. The design needs S &gt; M &gt; K (operator stake &gt; challenger cost &gt; operator's defense cost); at BitVM2 prices that inequality squeezes operator collateral upward and narrows the effective challenger set to the well-funded. BitVM3's ~$10 dispute cost is what makes the axiom hold <em>broadly</em> rather than for a few rich watchers. This is the strongest technical argument for waiting for the garbled-circuit generation.</li><li><strong>Honest-operator ruin (the axiom's hard case).</strong> An operator that cannot front <em>all</em> withdrawals in an epoch — from nothing more than a liquidity shortfall — can be challenged and lose the funds it already fronted. The design can punish honesty here. Mitigations (withdrawal throttling, multiple parallel operators, BOB's operator/LP split so fronting capital is a separate, priced role) each cost something; a bridge profile we adopt must have one, and the peg must not assume operator liquidity it cannot see.</li><li><strong>Setup collusion.</strong> If <em>all</em> setup signers collude, a secret alternative spend path can be signed; it is undetectable until used. 1-of-n honesty at setup is a real assumption, not a formality, and it is why signer-set composition (public, independent, ≥10 in Clementine) belongs in any adoption checklist.</li><li><strong>Watcher liveness.</strong> Challenging requires the challenge <em>data</em> (assert data, graph, header proofs) to be available off-chain. A challenger who cannot obtain the data cannot dispute, whatever the protocol promises. Watchtowers are an always-on duty that is assumed, not enforced — the gap §7 builds into.</li><li><strong>Challenge griefing.</strong> Forcing an honest operator to publish assert data on-chain is expensive for the operator; the S &gt; M &gt; K tuning above is the only defense, and at BitVM2 costs it is a narrow ledge.</li><li><strong>Relay dependence.</strong> Challenge transactions are non-standard; Bitlayer contracted Antpool, F2Pool and SpiderPool for relay. A dispute path that needs a mining pool's cooperation is a censorship surface the 1-of-n headline omits.</li></ul>
+<h2 id="7-the-build-we-would-actually-do-a-watcherchallenger-service">7. The build we would actually do: a watcher/challenger service <a class="doc-h-anchor" href="#7-the-build-we-would-actually-do-a-watcherchallenger-service" aria-label="Permalink to 7. The build we would actually do: a watcher/challenger service">#</a></h2>
+<p>Mastercoin's contribution to a bridge it depends on is not a second verifier implementation — it is being the honest watcher the security model presupposes. Scope, when the maintainer green-lights building:</p>
+<ul><li>A Rust service (per the roadmap's Rust-first policy) that follows Bitcoin and the adopted bridge's operator claims, obtains and pins the assert/challenge data for every claim touching the wrapped-BTC property, verifies claims against peg-in/peg-out records, and can construct and broadcast a disproof within the challenge window.</li><li>Bonded operating capital for challenge fees, sized to the adopted bridge's dispute cost (BitVM2: ≥ ~0.15 BTC per dispute at the measured mainnet cost; BitVM3: negligible) — held as an operating expense of the peg's infrastructure, disclosed as such.</li><li>Public status output: claims observed, claims verified, disputes filed. The watcher's existence and track record are part of the bond's credibility; secrecy would defeat the purpose.</li></ul>
+<p>This is also where the QSB kinship lands (§8 below): the watcher's own keys, and the bridge property's management surface, are long-lived high-value targets — exactly the class of key QSB-style hash-based authorization exists to protect.</p>
+<h2 id="8-hash-signature-kinship-bitvm-and-qsb">8. Hash-signature kinship: BitVM and QSB <a class="doc-h-anchor" href="#8-hash-signature-kinship-bitvm-and-qsb" aria-label="Permalink to 8. Hash-signature kinship: BitVM and QSB">#</a></h2>
+<p>BitVM's circuits are built on hash-based one-time signatures (Lamport commitments in v1; hash commitments throughout v2/v3). QSB (issue #41; <code>QSB_BLOCK</code> / <code>QSB_ID_V2_BLOCK</code> and PQSB-SegWit have since landed on <code>main</code>, parked at <code>NEVER_ACTIVATED_BLOCK</code> on mainnet) authorizes spends with HORS — a hash-based few-time signature scheme. Same family, different jobs: BitVM uses hash commitments to make <em>computation</em> disputable; QSB uses them to make <em>authorization</em> quantum-safe. Consequences for the bridge profile:</p>
+<ul><li>The bridge's Bitcoin-side machinery is already hash-based and therefore comparatively post-quantum-friendly in structure; the quantum exposure sits in Bitcoin's ECDSA/Schnorr layer and in the Groth16 verifier's assumptions, not in the commitment layer.</li><li>QSB-style authorization has a concrete role on <em>our</em> side: the wrapped property's issuer-of-record operations, bond deposits by the peg issuer, and the watcher service's dispute keys are all candidates for QSB-authorized addresses once QSB activates.</li><li>QSB's ~9.65 KB bare spends do not fit inside a BitVM pre-signed graph (which is Taproot-shaped); QSB does not carry the bridge itself. The composition is at the property layer, not the bridge layer.</li></ul>
+<p><strong>Written questions for David Johnston's side</strong> (for the maintainer to raise; no outreach is made by this document): (1) HORS one-time-ness vs bridge-adjacent key reuse — the watcher and issuer-of-record keys sign rarely but for years; does the QSB pool model fit low-frequency, high-value operational keys? (2) Does the QSB roadmap contemplate authorization for <em>service</em> keys (watchers, attesters) as a first-class use, or only value-holding addresses? (3) The provider-blindness verdict (QSB-PROVIDER-PRIVACY-001) — does it constrain a watcher service that outsources challenge-data storage or proving?</p>
+<h2 id="9-recommendation-and-maintainer-decisions">9. Recommendation and maintainer decisions <a class="doc-h-anchor" href="#9-recommendation-and-maintainer-decisions" aria-label="Permalink to 9. Recommendation and maintainer decisions">#</a></h2>
+<p><strong>Adopted posture (maintainer decision, 12 Dec 2026):</strong></p>
+<ol><li><strong>Spec now</strong> — this document is the profile. No bridge code.</li><li><strong>First build, when green-lit: the watcher/challenger service</strong> (§7), against whichever bridge the peg actually adopts. Not a verifier.</li><li><strong>Operate later</strong> — an operator seat is a Phase B business decision, taken when the peg is ready to consume bridge collateral and a BitVM3-generation bridge is in audited production.</li><li><strong>Phase order is unchanged:</strong> Phase A of the peg needs no bridge at all; the Phase 5 pilot's own bond remains the pilot order. The bridge is the long-horizon collateral answer, not the first one.</li></ol>
+<p><strong>Maintainer questions carried to <code>PEG-DESIGN.md</code></strong> (asked here on 12 Dec 2026; decided the same day and folded into <code>PEG-DESIGN.md</code> §4.2 rule 8, §8.5, and §11.11):</p>
+<ol><li>§4.2 rule 6: distinguish mechanical, fully-backed supply changes of a bridge property from discretionary grants, with backing attested (vault BTC vs property supply, publicly checkable) in place of the dilution freeze for that class.</li><li>§8 (heartbeat): for a bridge-backed bond, the attested price is the wrapped property's own market price, and a bridge halt counts as a staleness event.</li><li>§11: add a bridge-failure residual distinct from §11.5 — the BTC exists but recovery runs through the bridge's unwind path, which in every current deployment includes a council acting outside the claim process (Bitlayer, May 2026).</li></ol>
+<p><strong>Follow-up status (28 Dec 2026):</strong> the §7 watcher/challenger service is specified in <code>doc/mastercoin/BITVM-WATCHER-DESIGN.md</code> (issue #59). Separately, BitVM was evaluated as a claim track for the shielded BTC / federation pool's force-exit (issue #306) with verdict <strong>DEFER</strong> (<code>doc/mastercoin/design/FORCE-EXIT.md</code> §10.8); that verdict does not change the long-horizon wrapped-BTC bond profile here. To address BitVM2's ~14.9M sat dispute floor, BitVM3's 40 GiB–5 TB setup wall, and the quantum exposure of <code>P2TR</code> and <code>BN254</code> witness encryption (<code>BABE</code>), a post-v2 dual-lane hybrid R&amp;D design (<code>P2WSH</code> + <code>BABE</code> ~22 MiB fast lane</p>
+<ul><li>hash-only Garbled-STARK PQ backstop + pluggable covenant backend) is</li></ul>
+<p>specified in <code>doc/mastercoin/design/PQ-HYBRID-BITVM-VAULT.md</code>.</p>
+<p><strong>The user-facing trust statement</strong> (the honest paragraph, for any future user documentation):</p>
+<blockquote><p>Wrapped BTC in this design is not Bitcoin. It is a claim on Bitcoin<br />locked in a bridge that stays honest as long as at least one watcher<br />is honest and able to act, operators can front withdrawals, and the<br />bridge's own unwind path works if the operators fail. Those are real<br />assumptions, they are listed in full in this document, and they are<br />weaker than holding Bitcoin yourself and stronger than trusting a<br />company to hold it for you.</p></blockquote>
+<h2 id="sources">Sources <a class="doc-h-anchor" href="#sources" aria-label="Permalink to Sources">#</a></h2>
+<p>BitVM2 paper (Linus et al., 2024; IACR ePrint 2025/1158) — protocol, roles, dispute evaluation on mainnet 3 June 2025. BitVM/ACC Status Report #2 (June 2025) — challenge windows, non-standard relay, graph setup costs. Citrea / Clementine documentation and Clementine V2 announcement (10 Dec 2026) — production status, volumes, operator parameters, council structure (also L2Beat-style analysis via janusz.cash, Dec 2026, and Guardian's L2 security review, Nov 2026). Bitlayer discontinuation notice (May 2026) — wind-down by council. GOAT Network newsletter (Nov 2026) and BitVM3 whitepaper (May 2026) — testnet status, garbled-circuit migration. BitVMX / Union review (rsk.zone, Dec 2026) — testnet without dispute game. Fairgate note on the BitVM3 garbling scheme (2026) — cryptanalysis. Spark BitVM implementation comparison (Oct 2026) — cross-project status and dispute cost estimates. Full survey with per-claim citations: the research brief behind this document, retained with issue #38's working papers.</p>
+          </div>
+<nav class="doc-pager" aria-label="Adjacent documents">
+      <a class="doc-pager-link" href="/docs/l1-anchor-spec.html"><span class="doc-pager-label">← Previous</span><span class="doc-pager-title">L1 Anchor Specification</span></a>
+      <a class="doc-pager-link doc-pager-next" href="/docs/clearinghouse-private-link.html"><span class="doc-pager-label">Next →</span><span class="doc-pager-title">Clearinghouse &amp; Private Linking</span></a>
+    </nav>
+        </article>
+<aside class="doc-toc" aria-label="On this page"><p class="doc-toc-title">On this page</p><ul><li><a href="#1-state-of-the-art-stated-plainly">1. State of the art, stated plainly</a></li>
+<li><a href="#11-bitvm-2023-and-bitvm2-2024" class="doc-toc-h3">1.1 BitVM (2023) and BitVM2 (2024)</a></li>
+<li><a href="#12-bitvm3-garbled-circuits-202526" class="doc-toc-h3">1.2 BitVM3 (garbled circuits, 2025–26)</a></li>
+<li><a href="#2-implementation-survey-as-of-12-dec-2026-sources-dated">2. Implementation survey (as of 12 Dec 2026, sources dated)</a></li>
+<li><a href="#3-the-wrapped-btc-property-profile">3. The wrapped-BTC property profile</a></li>
+<li><a href="#4-eligibility-against-peg-designmd-42">4. Eligibility against PEG-DESIGN.md §4.2</a></li>
+<li><a href="#5-interaction-with-the-peg">5. Interaction with the peg</a></li>
+<li><a href="#6-failure-modes-priced-against-the-axiom">6. Failure modes, priced against the axiom</a></li>
+<li><a href="#7-the-build-we-would-actually-do-a-watcherchallenger-service">7. The build we would actually do: a watcher/challenger service</a></li>
+<li><a href="#8-hash-signature-kinship-bitvm-and-qsb">8. Hash-signature kinship: BitVM and QSB</a></li>
+<li><a href="#9-recommendation-and-maintainer-decisions">9. Recommendation and maintainer decisions</a></li>
+<li><a href="#sources">Sources</a></li></ul></aside>
+      </div>
+    </div>
+  </main>
+<footer>
+    <div class="container">
+      <div class="footer-grid">
+        <div>
+          <div class="brand footer-brand">
+            <span class="brand-mark"><img src="/logo.svg" alt="Mastercoin emblem" width="28" height="28" /></span>
+            <span>Mastercoin</span>
+          </div>
+          <p class="footer-copy">
+            Bitcoin's original token protocol (founded 2013, formerly Omni Layer). Maintained in the open with MIT-licensed C++ consensus and zero-dependency Rust tooling.
+          </p>
+          <div class="footer-social">
+            <a class="footer-social-link" href="https://github.com/mastercoin-MSC" target="_blank" rel="noopener" aria-label="Mastercoin on GitHub">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M12 .5a12 12 0 0 0-3.79 23.39c.6.11.82-.26.82-.58v-2.04c-3.34.73-4.04-1.61-4.04-1.61-.55-1.39-1.34-1.76-1.34-1.76-1.09-.75.08-.73.08-.73 1.2.09 1.84 1.24 1.84 1.24 1.07 1.84 2.81 1.31 3.5 1 .11-.78.42-1.31.76-1.61-2.66-.3-5.47-1.33-5.47-5.93 0-1.31.47-2.38 1.24-3.22-.13-.3-.54-1.52.12-3.18 0 0 1.01-.32 3.3 1.23a11.5 11.5 0 0 1 6 0c2.29-1.55 3.3-1.23 3.3-1.23.66 1.66.25 2.88.12 3.18.77.84 1.24 1.91 1.24 3.22 0 4.61-2.81 5.63-5.48 5.92.43.37.81 1.1.81 2.22v3.29c0 .32.22.7.82.58A12 12 0 0 0 12 .5z"/></svg>
+            </a>
+            <a class="footer-social-link" href="https://discord.gg/MDj3gHpMA9" target="_blank" rel="noopener" aria-label="Mastercoin Discord">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M20.32 4.37A19.8 19.8 0 0 0 15.43 2.85a.07.07 0 0 0-.08.04c-.21.38-.44.87-.61 1.25a18.3 18.3 0 0 0-5.49 0 12.6 12.6 0 0 0-.62-1.25.08.08 0 0 0-.08-.04A19.7 19.7 0 0 0 3.68 4.37a.07.07 0 0 0-.03.03C.53 9.05-.32 13.58.1 18.06a.08.08 0 0 0 .03.06 19.9 19.9 0 0 0 5.99 3.03.08.08 0 0 0 .08-.03c.46-.63.87-1.3 1.23-1.99a.08.08 0 0 0-.04-.11 13.1 13.1 0 0 1-1.87-.89.08.08 0 0 1-.01-.13c.13-.09.25-.19.37-.29a.07.07 0 0 1 .08-.01c3.93 1.79 8.18 1.79 12.06 0a.07.07 0 0 1 .08.01c.12.1.25.2.37.29a.08.08 0 0 1-.01.13c-.6.35-1.22.64-1.87.89a.08.08 0 0 0-.04.11c.36.7.77 1.36 1.22 1.99a.08.08 0 0 0 .08.03 19.8 19.8 0 0 0 6-3.03.08.08 0 0 0 .03-.06c.5-5.18-.84-9.68-3.55-13.66a.06.06 0 0 0-.03-.03zM8.02 15.33c-1.18 0-2.16-1.08-2.16-2.42 0-1.33.96-2.42 2.16-2.42 1.21 0 2.18 1.1 2.16 2.42 0 1.34-.96 2.42-2.16 2.42zm7.97 0c-1.18 0-2.16-1.08-2.16-2.42 0-1.33.96-2.42 2.16-2.42 1.21 0 2.18 1.1 2.16 2.42 0 1.34-.95 2.42-2.16 2.42z"/></svg>
+            </a>
+          </div>
+        </div>
+        <div class="footer-cols">
+          <div class="footer-col">
+            <h4>Site</h4>
+            <a href="/docs/">Docs &amp; Specs</a>
+            <a href="/updates/">Updates</a>
+            <a href="/download.html">Download</a>
+            <a href="/security.html">Security &amp; PGP</a>
+            <a href="/status.html">Live Status</a>
+          </div>
+          <div class="footer-col">
+            <h4>Build</h4>
+            <a href="/contribute.html">Contribute</a>
+            <a href="/integrate.html">Integrate</a>
+            <a href="/contributors.html">Hall of Contributors</a>
+            <a href="https://github.com/mastercoin-MSC/mastercoin-core" target="_blank" rel="noopener">GitHub</a>
+            <a href="https://github.com/mastercoin-MSC/mastercoin-core/releases" target="_blank" rel="noopener">Releases</a>
+          </div>
+          <div class="footer-col">
+            <h4>Live Apps</h4>
+            <a href="https://wallet.mastercoin.org/">Web Wallet</a>
+            <a href="https://signet.mastercoin.org/">Signet Verifier</a>
+            <a href="https://faucet.mastercoin.org/">Signet Faucet</a>
+            <a href="https://records-demo.mastercoin.org/">Records Demo</a>
+            <a href="/updates/feed.xml">Atom Feed</a>
+          </div>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span>© 2013–2027 Mastercoin Core contributors · MIT License · Zero analytics or trackers.</span>
+        <a href="#top">Back to top ↑</a>
+      </div>
+    </div>
+  </footer>
+  <script src="/updates/theme.js?v=20270102c"></script>
+  <script src="/ux.js?v=20270102d"></script>
+  <script src="/docs/docs.js?v=20270102d"></script>
+</body>
+</html>

@@ -23,10 +23,11 @@
   <meta name="twitter:title" content="Fee Model &amp; Dust Physics — Mastercoin Docs" />
   <meta name="twitter:description" content="Bitcoin miner fees, dust lockups, Send-To-Owners fee behavior, and Phase 3 reduction design." />
   <meta name="twitter:image" content="https://mastercoin.org/og/docs.png" />
+  <link rel="alternate" type="application/atom+xml" title="Mastercoin Updates" href="/updates/feed.xml" />
   <link rel="apple-touch-icon" href="/logo-256.png" />
   <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
   <link rel="stylesheet" href="/styles.css?v=20270102c" />
-  <link rel="stylesheet" href="/docs/docs.css?v=20270102c" />
+  <link rel="stylesheet" href="/docs/docs.css?v=20270102d" />
 </head>
 <body>
 <header class="nav-wrap">
@@ -81,8 +82,35 @@
     </div>
   </header>
   <main id="top">
-    <div class="container">
+    <div class="container doc-container">
       <div class="doc-layout">
+<aside class="doc-sidebar" aria-label="All documentation"><p class="doc-toc-title">All Docs (27)</p><div class="doc-nav-group"><p class="doc-nav-cat">Protocol &amp; Consensus</p><ul><li><a href="/docs/mastercoin-spec.html">Mastercoin Protocol Specification</a></li>
+<li><a href="/docs/address-formats.html">Address Formats</a></li>
+<li><a href="/docs/unified-msc1.html">Unified msc1 Address Spec</a></li>
+<li><a href="/docs/fees.html" aria-current="page">Fee Model &amp; Dust Physics</a></li>
+<li><a href="/docs/feature-gates.html">Feature Gate Inventory</a></li>
+<li><a href="/docs/whitepaper-audit.html">Whitepaper Audit</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Privacy &amp; Post-Quantum</p><ul><li><a href="/docs/privacy-foundation.html">Privacy Foundation</a></li>
+<li><a href="/docs/stark-private-transfer.html">Plonky3 STARK Private Transfers</a></li>
+<li><a href="/docs/qsb-adoption.html">Quantum-Safe Bitcoin (QSB) Adoption</a></li>
+<li><a href="/docs/pqsb-segwit.html">PQSB-SegWit Design</a></li>
+<li><a href="/docs/hash-only-crypto.html">Hash-Only Crypto Resilience</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Roadmap, Pegs &amp; Commerce</p><ul><li><a href="/docs/revival-roadmap.html">Revival Roadmap</a></li>
+<li><a href="/docs/commerce-primitives.html">Commerce Primitives</a></li>
+<li><a href="/docs/peg-design.html">Pegged Currencies Design</a></li>
+<li><a href="/docs/l1-anchor-spec.html">L1 Anchor Specification</a></li>
+<li><a href="/docs/bitvm-bridge.html">BitVM Bridge Profile</a></li>
+<li><a href="/docs/clearinghouse-private-link.html">Clearinghouse &amp; Private Linking</a></li>
+<li><a href="/docs/cost-model.html">Transfer Cost Model</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Guides &amp; Security</p><ul><li><a href="/docs/issuer-quickstart.html">Issuer Quickstart</a></li>
+<li><a href="/docs/desktop-quantum-guide.html">Desktop, Privacy &amp; QSB Guide</a></li>
+<li><a href="/docs/explorer-integration.html">Explorer Integration Guide</a></li>
+<li><a href="/docs/operator-config.html">Operator Configuration Inventory</a></li>
+<li><a href="/docs/signet-pq-try-it.html">Try Post-Quantum Signet</a></li>
+<li><a href="/docs/verify-milestones.html">Verify Milestones</a></li>
+<li><a href="/docs/reproducible-build.html">Reproducible Builds (Guix)</a></li>
+<li><a href="/docs/security-review-checklist.html">Security Review Checklist</a></li>
+<li><a href="/docs/first-pr.html">Your First PR</a></li></ul></div></aside>
         <article class="doc-article">
           <nav class="doc-crumb" aria-label="Breadcrumb">
             <a href="/">mastercoin.org</a><span>/</span><a href="/docs/">Docs</a><span>/</span><span>Protocol &amp; Consensus</span>
@@ -92,6 +120,33 @@
             <span>~11 min read</span>
             <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/FEES.md" target="_blank" rel="noopener">Source on GitHub →</a>
           </div>
+<div class="doc-mobile-controls"><details class="doc-mobile-drawer doc-mobile-toc"><summary>On this page (1)</summary><div class="doc-mobile-panel"><ul><li><a href="#script-output">Script output</a></li></ul></div></details><details class="doc-mobile-drawer doc-mobile-browse"><summary>Browse all 27 docs</summary><div class="doc-mobile-panel"><div class="doc-nav-group"><p class="doc-nav-cat">Protocol &amp; Consensus</p><ul><li><a href="/docs/mastercoin-spec.html">Mastercoin Protocol Specification</a></li>
+<li><a href="/docs/address-formats.html">Address Formats</a></li>
+<li><a href="/docs/unified-msc1.html">Unified msc1 Address Spec</a></li>
+<li><a href="/docs/fees.html" aria-current="page">Fee Model &amp; Dust Physics</a></li>
+<li><a href="/docs/feature-gates.html">Feature Gate Inventory</a></li>
+<li><a href="/docs/whitepaper-audit.html">Whitepaper Audit</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Privacy &amp; Post-Quantum</p><ul><li><a href="/docs/privacy-foundation.html">Privacy Foundation</a></li>
+<li><a href="/docs/stark-private-transfer.html">Plonky3 STARK Private Transfers</a></li>
+<li><a href="/docs/qsb-adoption.html">Quantum-Safe Bitcoin (QSB) Adoption</a></li>
+<li><a href="/docs/pqsb-segwit.html">PQSB-SegWit Design</a></li>
+<li><a href="/docs/hash-only-crypto.html">Hash-Only Crypto Resilience</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Roadmap, Pegs &amp; Commerce</p><ul><li><a href="/docs/revival-roadmap.html">Revival Roadmap</a></li>
+<li><a href="/docs/commerce-primitives.html">Commerce Primitives</a></li>
+<li><a href="/docs/peg-design.html">Pegged Currencies Design</a></li>
+<li><a href="/docs/l1-anchor-spec.html">L1 Anchor Specification</a></li>
+<li><a href="/docs/bitvm-bridge.html">BitVM Bridge Profile</a></li>
+<li><a href="/docs/clearinghouse-private-link.html">Clearinghouse &amp; Private Linking</a></li>
+<li><a href="/docs/cost-model.html">Transfer Cost Model</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Guides &amp; Security</p><ul><li><a href="/docs/issuer-quickstart.html">Issuer Quickstart</a></li>
+<li><a href="/docs/desktop-quantum-guide.html">Desktop, Privacy &amp; QSB Guide</a></li>
+<li><a href="/docs/explorer-integration.html">Explorer Integration Guide</a></li>
+<li><a href="/docs/operator-config.html">Operator Configuration Inventory</a></li>
+<li><a href="/docs/signet-pq-try-it.html">Try Post-Quantum Signet</a></li>
+<li><a href="/docs/verify-milestones.html">Verify Milestones</a></li>
+<li><a href="/docs/reproducible-build.html">Reproducible Builds (Guix)</a></li>
+<li><a href="/docs/security-review-checklist.html">Security Review Checklist</a></li>
+<li><a href="/docs/first-pr.html">Your First PR</a></li></ul></div></div></details></div>
           <div class="doc-body">
 <h1 id="fees">Fees</h1>
 <p>Miner fees below come from <code>contrib/mastercoin/size.py</code>. Run it again with:</p>
@@ -101,7 +156,7 @@
 <p>Send-to-many of 7 receivers on a P2SH-P2WPKH input is 446 vB in this script. Seven separate simple sends of that input are 1,379 vB. An earlier one-liner of the same model printed about 445 vB for the batch, because it dropped one byte of the <code>OP_PUSHDATA1</code> header once the payload passed 75 bytes. The serialized output is 88 bytes, not 87. N=10 and N=50 do not fit this repository's 83-byte null-data script limit (<code>MAX_OP_RETURN_RELAY</code> in <code>src/script/standard.h</code>). Their rows are sizes only. Bitcoin Core 30.0 raised the default <code>-datacarriersize</code> to 100,000 (<a href="https://bitcoincore.org/en/releases/30.0/" target="_blank" rel="noopener">release notes</a>), which is above those scripts. Omni still has to activate send-to-many: on <code>develop</code> commit <code>9352212e8</code>, mainnet <code>MSC_SEND_TO_MANY_BLOCK</code> is 999,999.</p>
 <p>The two Mastercoin anchors are both 154 vB. A 32-byte OP_RETURN output serializes to 43 bytes, and a P2TR output is also 43 bytes, so a P2TR input plus that OP_RETURN plus a P2TR change weighs the same as a P2TR input and two P2TR outputs. The fees match. The privacy does not: the OP_RETURN commitment is visible, and the tapret commitment, as the RGB v0.12 note describes it, is not. Neither anchor is a measured RGB, Taproot Assets, or Ark transaction. Real witnesses can be larger, which would raise the estimate.</p>
 <p>Dust in the output is bitcoin that must be placed in a spendable output. It is not the miner fee. No euro figure is computed. A euro amount needs a BTC price, and this page does not pick one.</p>
-<h2 id="script-output">Script output</h2>
+<h2 id="script-output">Script output <a class="doc-h-anchor" href="#script-output" aria-label="Permalink to Script output">#</a></h2>
 <p>contrib/mastercoin/size.py Assumptions: 1 input, SIG=72 bytes, recipient output plus change, Class C simple send data = 20 bytes, OP_RETURN output = 31 bytes. Fees are vsize * sat/vB, in satoshis. A parenthesized number is the even split of that transaction fee across the transfers in the row. Splits are accounting, not a second miner fee. Estimates are marked.</p>
 <p>Today: Omni Class C simple send (one recipient)</p>
 <div class="table-scroll"><table><thead><tr><th>Case</th><th>Tx vB</th><th>Per transfer vB</th><th>2 sat/vB tx (split)</th><th>10 sat/vB tx (split)</th><th>20 sat/vB tx (split)</th><th>50 sat/vB tx (split)</th></tr></thead><tbody><tr><td>Simple send P2PKH</td><td>257</td><td>257</td><td>514</td><td>2570</td><td>5140</td><td>12850</td></tr>
@@ -155,7 +210,7 @@
           </div>
 <nav class="doc-pager" aria-label="Adjacent documents">
       <a class="doc-pager-link" href="/docs/unified-msc1.html"><span class="doc-pager-label">← Previous</span><span class="doc-pager-title">Unified msc1 Address Spec</span></a>
-      <a class="doc-pager-link doc-pager-next" href="/docs/whitepaper-audit.html"><span class="doc-pager-label">Next →</span><span class="doc-pager-title">Whitepaper Audit</span></a>
+      <a class="doc-pager-link doc-pager-next" href="/docs/feature-gates.html"><span class="doc-pager-label">Next →</span><span class="doc-pager-title">Feature Gate Inventory</span></a>
     </nav>
         </article>
 <aside class="doc-toc" aria-label="On this page"><p class="doc-toc-title">On this page</p><ul><li><a href="#script-output">Script output</a></li></ul></aside>
@@ -216,7 +271,7 @@
     </div>
   </footer>
   <script src="/updates/theme.js?v=20270102c"></script>
-  <script src="/ux.js?v=20270102c"></script>
-  <script src="/docs/docs.js?v=20270102c"></script>
+  <script src="/ux.js?v=20270102d"></script>
+  <script src="/docs/docs.js?v=20270102d"></script>
 </body>
 </html>

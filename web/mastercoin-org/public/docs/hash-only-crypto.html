@@ -1,0 +1,302 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Hash-Only Crypto Resilience — Mastercoin Docs</title>
+  <meta name="description" content="Tier-by-tier program removing elliptic-curve assumptions in favor of hash-based cryptography." />
+  <meta name="theme-color" content="#005b99" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="referrer" content="no-referrer" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'" />
+  <script src="/theme-init.js"></script>
+  <link rel="canonical" href="https://mastercoin.org/docs/hash-only-crypto.html" />
+  <meta property="og:type" content="article" />
+  <meta property="og:site_name" content="Mastercoin" />
+  <meta property="og:title" content="Hash-Only Crypto Resilience — Mastercoin Docs" />
+  <meta property="og:description" content="Tier-by-tier program removing elliptic-curve assumptions in favor of hash-based cryptography." />
+  <meta property="og:url" content="https://mastercoin.org/docs/hash-only-crypto.html" />
+  <meta property="og:image" content="https://mastercoin.org/og/docs.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Hash-Only Crypto Resilience — Mastercoin Docs" />
+  <meta name="twitter:description" content="Tier-by-tier program removing elliptic-curve assumptions in favor of hash-based cryptography." />
+  <meta name="twitter:image" content="https://mastercoin.org/og/docs.png" />
+  <link rel="alternate" type="application/atom+xml" title="Mastercoin Updates" href="/updates/feed.xml" />
+  <link rel="apple-touch-icon" href="/logo-256.png" />
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="/styles.css?v=20270102c" />
+  <link rel="stylesheet" href="/docs/docs.css?v=20270102d" />
+</head>
+<body>
+<header class="nav-wrap">
+    <div class="container">
+      <nav class="nav" aria-label="Primary navigation">
+        <a class="brand" href="/">
+          <span class="brand-mark"><img src="/logo.svg" alt="Mastercoin emblem" width="32" height="32" /></span>
+          <span>Mastercoin</span>
+        </a>
+        <div class="nav-links">
+          <a href="/docs/" aria-current="page">Docs</a>
+          <a href="/updates/">Updates</a>
+          <a href="/download.html">Download</a>
+          <a href="/security.html">Security</a>
+          <a href="/contribute.html">Contribute</a>
+          <a href="https://signet.mastercoin.org/">Signet</a>
+        </div>
+        <div class="nav-actions">
+          <button type="button" class="icon-btn" id="btn-theme" aria-label="Switch color theme" title="Switch color theme">
+            <svg class="icon-sun" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4"></circle>
+              <path d="M12 2.5v2M12 19.5v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2.5 12h2M19.5 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+            </svg>
+            <svg class="icon-moon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true">
+              <path d="M15.2 3.2A8.8 8.8 0 1 0 20.8 15 7 7 0 0 1 15.2 3.2z"></path>
+            </svg>
+          </button>
+          <a class="btn btn-primary btn-wallet-nav" href="https://wallet.mastercoin.org/">Open Wallet</a>
+          <button type="button" class="icon-btn menu-toggle" id="btn-menu" aria-label="Toggle menu" aria-expanded="false" aria-controls="mobile-drawer">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+              <path d="M4 7h16M4 12h16M4 17h16"></path>
+            </svg>
+          </button>
+        </div>
+      </nav>
+    </div>
+    <div class="mobile-drawer" id="mobile-drawer">
+      <a href="/">Overview</a>
+      <a href="/docs/">Docs &amp; Specs</a>
+      <a href="/updates/">Updates</a>
+      <a href="/download.html">Download</a>
+      <a href="/security.html">Security &amp; PGP</a>
+      <a href="/integrate.html">Integrate</a>
+      <a href="/contribute.html">Contribute</a>
+      <a href="/contributors.html">Hall of Contributors</a>
+      <a href="/status.html">Live Status</a>
+      <span class="mobile-drawer-sep">Apps &amp; Live Networks</span>
+      <a href="https://wallet.mastercoin.org/">Web Wallet →</a>
+      <a href="https://faucet.mastercoin.org/">Signet Faucet →</a>
+      <a href="https://signet.mastercoin.org/">Signet Verifier →</a>
+      <a href="https://records-demo.mastercoin.org/">Record Vault Demo →</a>
+    </div>
+  </header>
+  <main id="top">
+    <div class="container doc-container">
+      <div class="doc-layout">
+<aside class="doc-sidebar" aria-label="All documentation"><p class="doc-toc-title">All Docs (27)</p><div class="doc-nav-group"><p class="doc-nav-cat">Protocol &amp; Consensus</p><ul><li><a href="/docs/mastercoin-spec.html">Mastercoin Protocol Specification</a></li>
+<li><a href="/docs/address-formats.html">Address Formats</a></li>
+<li><a href="/docs/unified-msc1.html">Unified msc1 Address Spec</a></li>
+<li><a href="/docs/fees.html">Fee Model &amp; Dust Physics</a></li>
+<li><a href="/docs/feature-gates.html">Feature Gate Inventory</a></li>
+<li><a href="/docs/whitepaper-audit.html">Whitepaper Audit</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Privacy &amp; Post-Quantum</p><ul><li><a href="/docs/privacy-foundation.html">Privacy Foundation</a></li>
+<li><a href="/docs/stark-private-transfer.html">Plonky3 STARK Private Transfers</a></li>
+<li><a href="/docs/qsb-adoption.html">Quantum-Safe Bitcoin (QSB) Adoption</a></li>
+<li><a href="/docs/pqsb-segwit.html">PQSB-SegWit Design</a></li>
+<li><a href="/docs/hash-only-crypto.html" aria-current="page">Hash-Only Crypto Resilience</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Roadmap, Pegs &amp; Commerce</p><ul><li><a href="/docs/revival-roadmap.html">Revival Roadmap</a></li>
+<li><a href="/docs/commerce-primitives.html">Commerce Primitives</a></li>
+<li><a href="/docs/peg-design.html">Pegged Currencies Design</a></li>
+<li><a href="/docs/l1-anchor-spec.html">L1 Anchor Specification</a></li>
+<li><a href="/docs/bitvm-bridge.html">BitVM Bridge Profile</a></li>
+<li><a href="/docs/clearinghouse-private-link.html">Clearinghouse &amp; Private Linking</a></li>
+<li><a href="/docs/cost-model.html">Transfer Cost Model</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Guides &amp; Security</p><ul><li><a href="/docs/issuer-quickstart.html">Issuer Quickstart</a></li>
+<li><a href="/docs/desktop-quantum-guide.html">Desktop, Privacy &amp; QSB Guide</a></li>
+<li><a href="/docs/explorer-integration.html">Explorer Integration Guide</a></li>
+<li><a href="/docs/operator-config.html">Operator Configuration Inventory</a></li>
+<li><a href="/docs/signet-pq-try-it.html">Try Post-Quantum Signet</a></li>
+<li><a href="/docs/verify-milestones.html">Verify Milestones</a></li>
+<li><a href="/docs/reproducible-build.html">Reproducible Builds (Guix)</a></li>
+<li><a href="/docs/security-review-checklist.html">Security Review Checklist</a></li>
+<li><a href="/docs/first-pr.html">Your First PR</a></li></ul></div></aside>
+        <article class="doc-article">
+          <nav class="doc-crumb" aria-label="Breadcrumb">
+            <a href="/">mastercoin.org</a><span>/</span><a href="/docs/">Docs</a><span>/</span><span>Privacy &amp; Post-Quantum</span>
+          </nav>
+          <div class="doc-meta-bar">
+            <span><strong>Privacy &amp; Post-Quantum</strong></span>
+            <span>~12 min read</span>
+            <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/HASH-ONLY-CRYPTO-RESILIENCE.md" target="_blank" rel="noopener">Source on GitHub →</a>
+          </div>
+<div class="doc-mobile-controls"><details class="doc-mobile-drawer doc-mobile-toc"><summary>On this page (11)</summary><div class="doc-mobile-panel"><ul><li><a href="#1-threat-hierarchy-beyond-ecc-rsa-and-structured-lattices">1. Threat Hierarchy: Beyond ECC, RSA, and Structured Lattices</a></li>
+<li><a href="#2-honest-layer-by-layer-survival-audit">2. Honest Layer-by-Layer Survival Audit</a></li>
+<li><a href="#3-l1-commerce-protections-shipped-on-main-mastercoin-wire-mastercoin-tx-mastercoin-issuer-mastercoin-indexer-mastercoin-proxy-mastercoin-escrow-mastercoin-sponsor">3. L1 &amp; Commerce Protections Shipped on main (mastercoin-wire, mastercoin-tx, mastercoin-issuer, mastercoin-indexer, mastercoin-proxy, mastercoin-escrow, mastercoin-sponsor)</a></li>
+<li><a href="#31-strict-at-rest-quantum-hygiene-mastercoin-tx-mastercoin-issuer-mastercoin-sponsor" class="doc-toc-h3">3.1 Strict At-Rest Quantum Hygiene (mastercoin-tx, mastercoin-issuer &amp; mastercoin-sponsor)</a></li>
+<li><a href="#32-pure-hash-wots-sha256-hashmerkle-signatures-mastercoin-wirepqhash" class="doc-toc-h3">3.2 Pure-Hash WOTS+-SHA256 &amp; HashMerkle Signatures (mastercoin-wire::pqhash)</a></li>
+<li><a href="#33-l1-quantum-emergency-recovery-binding-mcqr-v1-over-type-200-anydata" class="doc-toc-h3">3.3 L1 Quantum-Emergency Recovery Binding (MCQR v1 over Type 200 AnyData)</a></li>
+<li><a href="#34-post-algebraic-web-of-trust-overlay-cryptographic-bond-delegation-mastercoin-escrowwotpq-mastercoin-wot" class="doc-toc-h3">3.4 Post-Algebraic Web-of-Trust Overlay &amp; Cryptographic Bond Delegation (mastercoin-escrow::wotpq, mastercoin-wot)</a></li>
+<li><a href="#35-hardened-hmac-sha256-gasless-sponsor-change-key-ratchet-mastercoin-sponsor" class="doc-toc-h3">3.5 Hardened HMAC-SHA256 Gasless Sponsor Change-Key Ratchet (mastercoin-sponsor)</a></li>
+<li><a href="#4-l2-post-algebraic-hardening-roadmap-mastercoin-shielded">4. L2 Post-Algebraic Hardening Roadmap (mastercoin-shielded)</a></li>
+<li><a href="#41-psk-mixed-hybrid-envelopes-tier-3-hndl-protection" class="doc-toc-h3">4.1 PSK-Mixed Hybrid Envelopes (Tier-3 HNDL Protection)</a></li>
+<li><a href="#42-pinning-shielded-v3-strictly-to-hash-only-soundness" class="doc-toc-h3">4.2 Pinning shielded v3 Strictly to Hash-Only Soundness</a></li></ul></div></details><details class="doc-mobile-drawer doc-mobile-browse"><summary>Browse all 27 docs</summary><div class="doc-mobile-panel"><div class="doc-nav-group"><p class="doc-nav-cat">Protocol &amp; Consensus</p><ul><li><a href="/docs/mastercoin-spec.html">Mastercoin Protocol Specification</a></li>
+<li><a href="/docs/address-formats.html">Address Formats</a></li>
+<li><a href="/docs/unified-msc1.html">Unified msc1 Address Spec</a></li>
+<li><a href="/docs/fees.html">Fee Model &amp; Dust Physics</a></li>
+<li><a href="/docs/feature-gates.html">Feature Gate Inventory</a></li>
+<li><a href="/docs/whitepaper-audit.html">Whitepaper Audit</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Privacy &amp; Post-Quantum</p><ul><li><a href="/docs/privacy-foundation.html">Privacy Foundation</a></li>
+<li><a href="/docs/stark-private-transfer.html">Plonky3 STARK Private Transfers</a></li>
+<li><a href="/docs/qsb-adoption.html">Quantum-Safe Bitcoin (QSB) Adoption</a></li>
+<li><a href="/docs/pqsb-segwit.html">PQSB-SegWit Design</a></li>
+<li><a href="/docs/hash-only-crypto.html" aria-current="page">Hash-Only Crypto Resilience</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Roadmap, Pegs &amp; Commerce</p><ul><li><a href="/docs/revival-roadmap.html">Revival Roadmap</a></li>
+<li><a href="/docs/commerce-primitives.html">Commerce Primitives</a></li>
+<li><a href="/docs/peg-design.html">Pegged Currencies Design</a></li>
+<li><a href="/docs/l1-anchor-spec.html">L1 Anchor Specification</a></li>
+<li><a href="/docs/bitvm-bridge.html">BitVM Bridge Profile</a></li>
+<li><a href="/docs/clearinghouse-private-link.html">Clearinghouse &amp; Private Linking</a></li>
+<li><a href="/docs/cost-model.html">Transfer Cost Model</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Guides &amp; Security</p><ul><li><a href="/docs/issuer-quickstart.html">Issuer Quickstart</a></li>
+<li><a href="/docs/desktop-quantum-guide.html">Desktop, Privacy &amp; QSB Guide</a></li>
+<li><a href="/docs/explorer-integration.html">Explorer Integration Guide</a></li>
+<li><a href="/docs/operator-config.html">Operator Configuration Inventory</a></li>
+<li><a href="/docs/signet-pq-try-it.html">Try Post-Quantum Signet</a></li>
+<li><a href="/docs/verify-milestones.html">Verify Milestones</a></li>
+<li><a href="/docs/reproducible-build.html">Reproducible Builds (Guix)</a></li>
+<li><a href="/docs/security-review-checklist.html">Security Review Checklist</a></li>
+<li><a href="/docs/first-pr.html">Your First PR</a></li></ul></div></div></details></div>
+          <div class="doc-body">
+<h1 id="post-algebraic-hash-only-cryptographic-resilience">Post-Algebraic &amp; Hash-Only Cryptographic Resilience</h1>
+<p><strong>Status:</strong> Normative Threat Model, Migration Playbook &amp; PR-1 Implementation Specification (<code>main</code> — issue #271). <strong>Companion specs:</strong> <a href="/docs/qsb-adoption.html">QSB-ADOPTION.md</a>, <a href="/docs/privacy-foundation.html">PRIVACY-FOUNDATION.md</a>, <a href="/docs/desktop-quantum-guide.html">DESKTOP-AND-QUANTUM-GUIDE.md</a>.</p>
+<hr />
+<h2 id="1-threat-hierarchy-beyond-ecc-rsa-and-structured-lattices">1. Threat Hierarchy: Beyond ECC, RSA, and Structured Lattices <a class="doc-h-anchor" href="#1-threat-hierarchy-beyond-ecc-rsa-and-structured-lattices" aria-label="Permalink to 1. Threat Hierarchy: Beyond ECC, RSA, and Structured Lattices">#</a></h2>
+<p>Most post-quantum roadmaps assume only Shor's algorithm against elliptic-curve (<code>secp256k1</code>, <code>Ed25519</code>, <code>X25519</code>) and integer-factorization (<code>RSA</code>) groups while trusting structured module-lattice problems (<code>ML-KEM</code>, <code>ML-DSA</code>) indefinitely. Mastercoin Core adopts a stricter <strong>four-tier cryptographic survival model</strong>:</p>
+<div class="table-scroll"><table><thead><tr><th>Tier</th><th>Adversary Capability</th><th>Broken Assumptions</th><th>Surviving Primitives</th></tr></thead><tbody><tr><td><strong>Tier 0</strong> <em>(Today)</em></td><td>Classical polynomial-time compute</td><td>Weak PRNGs, nonce reuse, timing leaks</td><td><code>secp256k1</code>, <code>X25519</code>, <code>ML-KEM-768</code>, <code>SHA-256</code>, <code>SHA-3</code>/<code>SHAKE256</code>, <code>RIPEMD-160</code></td></tr>
+<tr><td><strong>Tier 1</strong> <em>(Slow ECC Break — hours/days per key)</em></td><td>Early CRQC or sub-exponential ECC advance</td><td>Exposed raw ECC public keys at rest (<code>P2TR</code>, reused <code>P2PKH</code>/<code>P2SH</code>, static stealth keys)</td><td>Single-use <code>HASH160</code>/<code>SHA-256</code> UTXOs (<code>10</code>-min mempool window &lt; break time), <code>QSB</code>, <code>ML-KEM-768</code>, symmetric hashes</td></tr>
+<tr><td><strong>Tier 2</strong> <em>(Fast ECC Break — seconds/minutes per key)</em></td><td>Mature Shor CRQC</td><td><strong>All</strong> ECDSA/Schnorr signatures (including in-flight mempool spends) and <strong>Pedersen commitment computational binding</strong> (<code>log_G(H)</code>)</td><td><code>QSB</code> (<code>HORS</code>), <code>ML-KEM-768</code>, <code>SLH-DSA</code>/WOTS+-Merkle, STARKs, symmetric hashes, Pedersen <em>hiding</em> (unconditional)</td></tr>
+<tr><td><strong>Tier 3</strong> <em>(Post-Algebraic — ECC + RSA + Lattice Failure)</em></td><td>Simultaneous CRQC + algebraic lattice cryptanalysis</td><td><code>secp256k1</code>, <code>Ed25519</code>, <code>X25519</code>, <code>RSA</code>, <strong>and</strong> <code>ML-KEM</code> / <code>ML-DSA</code></td><td><strong>Cryptographic hashes &amp; symmetric primitives only:</strong> <code>SHA-256</code>, <code>HMAC-SHA256</code>, <code>SHA-3</code>/<code>SHAKE256</code>, <code>RIPEMD-160</code>, <code>QSB</code>, <code>WOTS+</code>/<code>SLH-DSA</code>, STARKs, PSK-mixed envelopes</td></tr></tbody></table></div>
+<p><strong>Core design principle:</strong> Unstructured cryptographic hash functions (<code>SHA-256</code>, <code>SHA-3</code>/<code>SHAKE256</code>) possess no hidden abelian group or module-lattice ring structure. Even against a fault-tolerant quantum computer, Grover's search yields at most a quadratic $\sqrt{N}$ speedup — leaving 256-bit preimage and MAC keys at <strong>128-bit post-quantum security</strong> and 256-bit collision resistance against classical/BHT bounds well above operational thresholds.</p>
+<hr />
+<h2 id="2-honest-layer-by-layer-survival-audit">2. Honest Layer-by-Layer Survival Audit <a class="doc-h-anchor" href="#2-honest-layer-by-layer-survival-audit" aria-label="Permalink to 2. Honest Layer-by-Layer Survival Audit">#</a></h2>
+<div class="table-scroll"><table><thead><tr><th>Component</th><th>Tier 1 (Slow ECC Break)</th><th>Tier 2 (Fast ECC Break)</th><th>Tier 3 (ECC + Lattice Break)</th><th>Required Action / Mitigation</th></tr></thead><tbody><tr><td><strong>Taproot (<code>P2TR</code>, <code>bc1p...</code>) &amp; reused L1 addresses</strong></td><td><strong>BROKEN at rest</strong> (raw 32B/33B pubkey sits on-chain)</td><td><strong>BROKEN</strong></td><td><strong>BROKEN</strong></td><td>Enforce <strong>Strict At-Rest Quantum Hygiene</strong> (<code>mastercoin-tx --quantum-safe-hygiene</code>): never park funds in <code>P2TR</code> or reuse a spent <code>vin</code> address as <code>change</code>.</td></tr>
+<tr><td><strong>Fresh single-use <code>P2PKH</code> / <code>P2SH</code> / <code>P2WPKH</code> / <code>P2WSH</code></strong></td><td><strong>SAFE at rest</strong> (<code>HASH160</code> / <code>SHA-256</code> hides pubkey until spend)</td><td><strong>VULNERABLE in mempool</strong> (pubkey revealed in <code>scriptSig</code>/witness)</td><td><strong>VULNERABLE in mempool</strong></td><td>Rotate addresses on every spend today; migrate long-term reserves to <code>QSB</code> (<code>qs1...</code>) or pre-bind <code>MCQR</code> hash-only recovery roots (§3.2).</td></tr>
+<tr><td><strong>L1 QSB (<code>src/omnicore/qsb/</code>, <code>qs1...</code>)</strong></td><td><strong>SAFE</strong></td><td><strong>SAFE</strong></td><td><strong>SAFE (100% hash-based)</strong></td><td>Complete #65 Signet milestone &amp; #118 audit so <code>QSB_BLOCK</code> is ready for mainnet activation without delay.</td></tr>
+<tr><td><strong><code>mastercoin-shielded</code> note confidentiality (retroactive HNDL)</strong></td><td><strong>SAFE</strong> (<code>ML-KEM-768 + X25519</code>)</td><td><strong>SAFE</strong> (<code>ML-KEM-768</code> survives Shor)</td><td><strong>DEGRADES without PSK</strong> (if <code>ML-KEM-768</code> also falls)</td><td>Mix optional 256-bit symmetric Pre-Shared Key (<code>psk</code>) into envelope KDF (<code>derive_psk_hybrid_key</code>, §4.1) so peer/co-op traffic remains <code>HMAC-SHA256</code> / <code>SHAKE256</code>-hard under Tier 3.</td></tr>
+<tr><td><strong><code>mastercoin-shielded</code> Pedersen hiding (<code>C = v*H + r*G</code>)</strong></td><td><strong>SAFE</strong></td><td><strong>SAFE (Unconditional)</strong></td><td><strong>SAFE (Unconditional)</strong></td><td>Information-theoretically hiding: every candidate value $v'$ has an opening $r'$ for the same point $C$.</td></tr>
+<tr><td><strong><code>mastercoin-shielded</code> soundness (Bulletproofs / Triptych binding)</strong></td><td><strong>SAFE</strong> unless discrete log solved live during epoch</td><td><strong>BROKEN</strong> (knowing $\log_G(H_{\text{asset}})$ forges in-pool supply)</td><td><strong>BROKEN</strong></td><td>Capped at L1 reserve boundary (<code>src/omnicore/tally.cpp</code> + issuer <code>Type 185</code> freeze). Upgrade pool soundness to <strong>hash-only <code>shielded v3</code></strong> (<code>SLH-DSA</code>/WOTS+ + hash commitments + STARKs, §4.2).</td></tr>
+<tr><td><strong>L2 Multisig Escrow, Mode A1 DLCs &amp; Adaptor Swaps</strong></td><td><strong>SAFE at rest</strong> in <code>P2SH-P2WSH</code> (<code>SHA-256</code> script hash); <strong>Taproot swaps exposed while locked</strong></td><td><strong>BROKEN</strong> (ECDSA/Schnorr forgery)</td><td><strong>BROKEN</strong></td><td>ENFORCED in <code>mastercoin-escrow::funding_policy</code>: escrow/DLC long-lived lock funding must stay in <code>P2SH-P2WSH</code> (<code>3...</code>); <code>P2TR</code> funding is hard-rejected (Tier-1 raw-key-at-rest exposure) unless the loud override flag <code>--allow-taproot-funding-i-understand-the-quantum-exposure</code> is explicitly passed; transition long-lived locks to hash-locked / QSB / covenant scripts as L1 activates them.</td></tr></tbody></table></div>
+<hr />
+<h2 id="3-l1-commerce-protections-shipped-on-main-mastercoin-wire-mastercoin-tx-mastercoin-issuer-mastercoin-indexer-mastercoin-proxy-mastercoin-escrow-mastercoin-sponsor">3. L1 &amp; Commerce Protections Shipped on <code>main</code> (<code>mastercoin-wire</code>, <code>mastercoin-tx</code>, <code>mastercoin-issuer</code>, <code>mastercoin-indexer</code>, <code>mastercoin-proxy</code>, <code>mastercoin-escrow</code>, <code>mastercoin-sponsor</code>) <a class="doc-h-anchor" href="#3-l1-commerce-protections-shipped-on-main-mastercoin-wire-mastercoin-tx-mastercoin-issuer-mastercoin-indexer-mastercoin-proxy-mastercoin-escrow-mastercoin-sponsor" aria-label="Permalink to 3. L1 &amp; Commerce Protections Shipped on main (mastercoin-wire, mastercoin-tx, mastercoin-issuer, mastercoin-indexer, mastercoin-proxy, mastercoin-escrow, mastercoin-sponsor)">#</a></h2>
+<h3 id="31-strict-at-rest-quantum-hygiene-mastercoin-tx-mastercoin-issuer-mastercoin-sponsor">3.1 Strict At-Rest Quantum Hygiene (<code>mastercoin-tx</code>, <code>mastercoin-issuer</code> &amp; <code>mastercoin-sponsor</code>) <a class="doc-h-anchor" href="#31-strict-at-rest-quantum-hygiene-mastercoin-tx-mastercoin-issuer-mastercoin-sponsor" aria-label="Permalink to 3.1 Strict At-Rest Quantum Hygiene (mastercoin-tx, mastercoin-issuer &amp; mastercoin-sponsor)">#</a></h3>
+<p>Before any L1 consensus change activates on mainnet, wallet, holder, managed-property issuer, and gasless fee-sponsor transaction builders can eliminate <strong>100% of Tier-1 at-rest ECC exposure</strong> by enforcing two deterministic rules (<code>QuantumHygienePolicy::StrictAtRest</code>, <code>--quantum-safe-hygiene</code> on <code>mastercoin-tx</code>, <code>mastercoin-issuer</code>, and <code>mastercoin-sponsor</code>):</p>
+<ol><li><strong>Reject Raw-Pubkey-At-Rest (<code>P2TR</code>) Outputs &amp; Inputs:</strong> Taproot (<code>OP_1 &lt;32-byte x-only pubkey&gt;</code>) publishes the spendable elliptic-curve point directly in <code>scriptPubKey</code> at funding time, giving an attacker unlimited offline time to run Shor's algorithm before the owner ever spends. Under <code>StrictAtRest</code>, outputs must commit via <code>HASH160</code> (<code>P2PKH</code>, <code>P2SH</code>, <code>P2WPKH</code>), <code>SHA-256</code> (<code>P2WSH</code>), or <code>QSB</code> (<code>qs1...</code>).</li><li><strong>Reject Sender-to-Change Address Reuse &amp; Rotate Issuer Authority:</strong> Spending an input reveals its raw <code>secp256k1</code> public key on-chain forever. Sending BTC change or Mastercoin reference outputs back to any input's address turns a hashed-at-rest address into a permanently exposed-key address. <code>StrictAtRest</code> hard-rejects transactions whose <code>change_address</code> or recipient <code>scriptPubKey</code> matches any input address; managed-property / stablecoin co-op issuers rotate single-use authority to a fresh hashed-at-rest address via <code>mastercoin-issuer change-issuer --property &lt;id&gt; --new-issuer &lt;addr&gt; --quantum-safe-hygiene</code>.</li></ol>
+<p>Offline audit command for any raw transaction:</p>
+<div class="doc-code-wrap"><div class="doc-code-lang">sh</div><pre><code>mastercoin-tx audit-quantum --tx &lt;raw_tx_hex&gt;</code></pre></div>
+<p>Wallet-level exposure scan and unsigned migration plan (job 20261215-0949, #271): <code>audit-wallet-quantum</code> scans an imported address/UTXO set (JSON array, CSV with header, or plain address list; fields <code>address,txid,vout,sats,spent_from,first_reveal_txid,mcqr_bound,script_hex</code>) and produces a severity-ranked report classifying every entry as exposed-key-at-rest (P2TR, or any address already spent from — a spend anywhere in the set flips every entry for that address to exposed), hashed-at-rest, or hash-only post-quantum (QSB), with MCQR binding status and a prescribed action per entry. The import is fail-closed and rejects any field that looks like secret material (WIF/seed/private key/xprv): the scanner accepts no keys, makes no network calls, and never signs or broadcasts. <code>plan-wallet-migration</code> then builds the UNSIGNED migration artifacts: sweep skeletons moving each exposed UTXO to a user-supplied fresh hashed-at-rest destination (an exposed or non-hashed destination is rejected fail-closed; exposed entries lacking outpoint data are listed as incomplete, never silently dropped), plus an MCQR bind plan for unbound hashed entries naming <code>build-pq-recovery-bind</code> — the holder supplies their own PQ recovery root in wallet tooling, the plan fabricates no binding material. Signing and broadcasting always happen in the holder's own wallet, never here.</p>
+<div class="doc-code-wrap"><div class="doc-code-lang">sh</div><pre><code>mastercoin-tx audit-wallet-quantum --import &lt;file&gt; [--format json|text]
+mastercoin-tx plan-wallet-migration --import &lt;file&gt; --destination &lt;address&gt; [--format json|text]</code></pre></div>
+<h3 id="32-pure-hash-wots-sha256-hashmerkle-signatures-mastercoin-wirepqhash">3.2 Pure-Hash <code>WOTS+-SHA256</code> &amp; <code>HashMerkle</code> Signatures (<code>mastercoin-wire::pq_hash</code>) <a class="doc-h-anchor" href="#32-pure-hash-wots-sha256-hashmerkle-signatures-mastercoin-wirepqhash" aria-label="Permalink to 3.2 Pure-Hash WOTS+-SHA256 &amp; HashMerkle Signatures (mastercoin-wire::pqhash)">#</a></h3>
+<p>To ensure Mastercoin has an in-tree, zero-dependency (<code>std</code>-only) signature and commitment layer that relies <strong>exclusively on <code>SHA-256</code> and <code>HMAC-SHA256</code></strong> (zero ECC, zero RSA, zero lattices), <code>mastercoin-wire::pq_hash</code> implements:</p>
+<ol><li><strong><code>WOTS+-SHA256</code> (<code>w = 16</code>, <code>n = 32</code>, <code>len = 67</code> chains: <code>len_1 = 64</code> base-16 message digits + <code>len_2 = 3</code> base-16 checksum digits):</strong> - Domain-separated tweakable chain function (<code>Mastercoin:WOTS+:Chain:v1</code>) binding the 32-byte <code>pub_seed</code>, leaf index (<code>u32</code>), chain index (<code>u8</code>), and step index (<code>u8</code>) — preventing multi-target and cross-tree preimage reuse (RFC 8391 / NIST FIPS 205 <code>SLH-DSA-SHA2</code> design). - Secret seeds are zeroized with volatile writes + <code>SeqCst</code> compiler fence on <code>Drop</code> and carry a fail-closed one-time-use latch (<code>WotsPlusSecretKey::sign_once</code>).</li><li><strong>Many-Time <code>HashMerkleKeypair</code> (XMSS-style binary Merkle tree, height <code>h in 1..=10</code>, up to <code>1,024</code> signatures per 32-byte root):</strong> - Compresses <code>2^h</code> deterministic <code>WOTS+-SHA256</code> public keys into a single <strong>32-byte <code>root</code></strong> (<code>Mastercoin:HashMerkle:Node:v1</code>), tracking a monotonic <code>next_leaf</code> cursor so no one-time leaf is ever reused. - Signature size: <code>1 (height) + 4 (leaf_idx) + 32 (pub_seed) + 2,144 (WOTS+) + 32 * h (auth_path)</code> bytes (<code>2,309</code> bytes at <code>h = 4</code>; <code>2,501</code> bytes at <code>h = 10</code>), verifiable in ~0.2 ms in pure Rust using only <code>SHA-256</code>.</li></ol>
+<h3 id="33-l1-quantum-emergency-recovery-binding-mcqr-v1-over-type-200-anydata">3.3 L1 Quantum-Emergency Recovery Binding (<code>MCQR</code> v1 over Type 200 <code>AnyData</code>) <a class="doc-h-anchor" href="#33-l1-quantum-emergency-recovery-binding-mcqr-v1-over-type-200-anydata" aria-label="Permalink to 3.3 L1 Quantum-Emergency Recovery Binding (MCQR v1 over Type 200 AnyData)">#</a></h3>
+<p>Because Mastercoin L1 balances live in an explicit node state table (<code>src/omnicore/tally.cpp</code>) rather than opaque Bitcoin scripts, holders and issuers can pre-register a <strong>32-byte pure-hash recovery commitment</strong> on Bitcoin L1 <em>today</em> — with <strong>zero L1 consensus fork</strong> — using mainnet-live Type 200 (<code>MSC_TYPE_ANYDATA</code>):</p>
+<div class="doc-code-wrap"><div class="doc-code-lang">text</div><pre><code>Offset  Size  Field         Description
+0..4    4 B   magic         ASCII &quot;MCQR&quot; (Mastercoin Quantum Recovery)
+4       1 B   version       0x01
+5       1 B   scheme        0x01 = HashMerkle-WOTS+-SHA256 root (32B)
+                            0x02 = Reserved (SLH-DSA-SHA2-128s pk root, 32B)
+                            0x03 = QSB commitment digest SHA256(scriptPubKey) (32B)
+6..38   32 B  pq_root       32-byte pure-hash public root committed by vin[0]</code></pre></div>
+<ul><li><strong>Total <code>AnyData</code> payload:</strong> <code>38</code> bytes (<code>42</code> bytes encoded with Type 200 header <code>0x0000_00c8</code>), fitting easily inside a single standard 80-byte Class C <code>OP_RETURN</code> transaction (<code>mastercoin-tx build-pq-recovery-bind</code> for holders; <code>mastercoin-issuer bind-pq-recovery</code> for managed-property treasuries and federated reserves).</li><li><strong>Binding &amp; Rotation Semantics:</strong> An <code>MCQR</code> v1 transaction binds its authenticated L1 sender (<code>vin[0]</code>) to <code>pq_root</code> as of its confirmation block height <code>H_bind</code>. If an address rotates its <code>MCQR</code> binding while classical ECDSA is still healthy, the latest confirmed binding at or prior to an emergency cutoff height <code>H_cutoff</code> (<code>H_bind &lt;= H_cutoff</code>) governs (with higher <code>position_in_block</code> breaking ties within the same block); any rotation confirmed in <code>block_height &gt; H_cutoff</code> is ignored.</li><li><strong>Indexer, Snapshot Persistence &amp; Proxy Read RPCs (<code>mastercoin-indexer</code>, <code>mastercoin-proxy</code>):</strong></li><li><code>MSCSNAP4</code> binary snapshots persist the full genesis-to-tip <code>PqRecoveryState</code> registry across daemon restarts; indexers loaded from legacy <code>MSCSNAP1..=3</code> snapshots (<code>tip_height &gt; 0</code>) or partial <code>--from-height &gt; 1</code> syncs <strong>fail closed</strong> (JSON-RPC <code>-8</code>) rather than returning false-negative <code>&quot;hasbinding&quot;: false</code> responses.</li><li><code>omni_getpqrecovery &quot;&lt;address&gt;&quot; [cutoff_height]</code> — inspects the reorg-safe L1 <code>MCQR</code> registry (<code>PqRecoveryState</code>) for <code>&lt;address&gt;</code>, returning the active <code>MCQR</code> binding as of <code>cutoff_height</code> (defaulting to current <code>tip_height</code>) alongside full chronological rotation history.</li><li><code>omni_verifypqclaim &quot;&lt;sender_address&gt;&quot; &lt;cutoff_height&gt; &quot;&lt;new_pq_destination&gt;&quot; &quot;&lt;sig_hex&gt;&quot; [&quot;&lt;network&gt;&quot;]</code> — verifies a <code>HashMerkleSignature</code> (<code>WOTS+-SHA256</code>) against the holder's active <code>MCQR</code> root at <code>H_bind &lt;= cutoff_height</code> using <strong>only <code>SHA-256</code></strong>, and returns the holder's deterministic historical L1 property balances at <code>cutoff_height</code>.</li><li><strong>Offline Pure-Hash Claim Signing &amp; Verification CLI (<code>mastercoin-tx</code>):</strong> ``<code>sh mastercoin-tx pq-sign-claim --seed-file ./pq.seed --height 6 --leaf 0 \ --network mainnet --sender &lt;l1_address&gt; --cutoff-height &lt;H_cutoff&gt; --destination &lt;qs1_or_pq_dest&gt; mastercoin-tx pq-verify-claim --root &lt;pq_root_64hex&gt; \ --network mainnet --sender &lt;l1_address&gt; --cutoff-height &lt;H_cutoff&gt; --destination &lt;qs1_or_pq_dest&gt; --sig &lt;sig_hex&gt; </code>``</li><li><strong>Emergency Circuit-Breaker Protocol (if Tier-2/3 Fast ECC Break Strikes Bitcoin L1):</strong> 1. <strong>Snapshot &amp; Bridge Freeze:</strong> Maintainers and issuers freeze L1-exposed federated reserve addresses (<code>mastercoin-issuer freeze --property &lt;id&gt; --target &lt;reserve_addr&gt;</code>, <code>Type 185</code> on managed properties) and pin a pre-break Bitcoin block height <code>H_cutoff</code> (before mempool ECDSA hijacks began). 2. <strong>Hash-Only Ownership Proof:</strong> Any holder or treasury whose address recorded an <code>MCQR</code> commitment at <code>H_bind &lt;= H_cutoff</code> (or holds a <code>qs1...</code> QSB balance) signs the deterministic length-prefixed claim digest <code>SHA256(&quot;Mastercoin:MCQR:Claim:v1&quot; || len16_be(network) || network || len16_be(sender_addr) || sender_addr || H_cutoff_u32_be || len16_be(new_pq_dest) || new_pq_dest)</code> (with <code>network in {&quot;mainnet&quot;, &quot;testnet&quot;, &quot;signet&quot;, &quot;regtest&quot;}</code>) via <code>mastercoin-tx pq-sign-claim</code> — proving ownership of their <code>tally.cpp</code> balance (<code>omni_verifypqclaim</code>) with <strong>zero reliance on ECC, RSA, or lattices</strong>.</li></ul>
+<h3 id="34-post-algebraic-web-of-trust-overlay-cryptographic-bond-delegation-mastercoin-escrowwotpq-mastercoin-wot">3.4 Post-Algebraic Web-of-Trust Overlay &amp; Cryptographic Bond Delegation (<code>mastercoin-escrow::wot_pq</code>, <code>mastercoin-wot</code>) <a class="doc-h-anchor" href="#34-post-algebraic-web-of-trust-overlay-cryptographic-bond-delegation-mastercoin-escrowwotpq-mastercoin-wot" aria-label="Permalink to 3.4 Post-Algebraic Web-of-Trust Overlay &amp; Cryptographic Bond Delegation (mastercoin-escrow::wotpq, mastercoin-wot)">#</a></h3>
+<p>To ensure commerce trust graphs, arbiter/pool-operator revocations, and OG <code>MSC</code> (#1) bond underwriting (<a href="/docs/mastercoin-spec.html">MASTERCOIN-SPEC.md</a> §2.5, <a href="/docs/commerce-primitives.html">COMMERCE-PRIMITIVES.md</a> §1.5) survive <strong>Tier-2/Tier-3 simultaneous ECC + lattice collapse</strong> without breaking v1 <code>IdentityCard</code> or <code>WotAttestation</code> wire compatibility, <code>mastercoin-escrow::wot_pq</code> and the <code>mastercoin-wot</code> CLI provide:</p>
+<ol><li><strong>Shor-Resistant PQ Identity Lineage (<code>PqIdentityBinding</code> &amp; <code>PqWotOverlay</code>):</strong> - Operators bind <code>(identity_pubkey, role)</code> to a 32-byte <code>HashMerkle</code> (<code>WOTS+-SHA256</code>) root (<code>mastercoin-wot pq-bind</code>). - Subsequent rotations (<code>mastercoin-wot pq-rotate</code>) require a <code>HashMerkleSignature</code> from the <em>previous</em> <code>pq_root</code> (not merely ECDSA) and monotonically increasing <code>bound_at</code> timestamps; in <code>PostAlgebraicMode::HashOnlyEmergency</code>, ECDSA-bootstrapped initial bindings (<code>previous_pq_root == None</code>) are rejected so a Shor adversary cannot overwrite or late-bind unanchored <code>secp256k1</code> identities. - <code>PqWotAttestation</code> (<code>mastercoin-wot pq-vouch</code> / <code>mastercoin-wot pq-revoke</code>) supports both <code>HybridDual</code> (<code>ECDSA + WOTS+-SHA256</code>) and 100% pure-<code>SHA-256</code> <code>HashOnlyEmergency</code> signing (<code>--pubkey</code> / <code>--issuer</code> without any <code>secp256k1</code> secret key), tracking consumed <code>(pq_root, leaf_index)</code> pairs against WOTS+ one-time leaf reuse.</li><li><strong>Cryptographic OG Bond Attribution &amp; Anti-Double-Counting (<code>BondDelegationProof</code>, <code>BondRevocationProof</code>, <code>BondCapacityLedger</code>):</strong> - Self-asserted <code>bond_address</code> strings receive <strong>0 willets</strong> of bond credit unless backed by a verified <code>BondDelegationProof</code> (<code>mastercoin-wot bond-delegate</code>) from a public key cryptographically controlling canonical <code>bond_address</code> (<code>P2PKH</code>, <code>P2WPKH</code>, or <code>P2SH-P2WPKH</code>, normalizing BIP-173 Bech32 case and rejecting raw-key-at-rest <code>P2TR</code> bond addresses), optionally dual-signed against the underwriter's L1 <code>MCQR</code> <code>pq_root</code>. - Total active non-expired allocations per <code>(network, canonical_bond_address)</code> are strictly capped at $\sum \text{share\_bps} \le 10{,}000$ (<code>100.00%</code>), preventing 1-to-$N$ Sybil over-leverage, while <code>mastercoin-wot bond-revoke</code> strips delegated credit immediately (including in pure-<code>SHA-256</code> emergency mode via <code>--bond-pubkey</code> + <code>--pq-seed-file</code>).</li><li><strong>Strict Offline Verification CLI (<code>mastercoin-wot pq-verify</code>):</strong> ``<code>sh mastercoin-wot pq-verify --file ./artifact.json --mode hash-only --expected-pq-root &lt;pq_or_mcqr_root_64hex&gt; </code>`<code> Bounded (</code>&lt;= 64 KiB<code>), duplicate/unknown-field-rejecting JSON deserialization that **fails closed** in </code>--mode hash-only<code> unless an explicit </code>--expected-pq-root<code> (or </code>--mcqr-root`) anchor is supplied.</li></ol>
+<h3 id="35-hardened-hmac-sha256-gasless-sponsor-change-key-ratchet-mastercoin-sponsor">3.5 Hardened <code>HMAC-SHA256</code> Gasless Sponsor Change-Key Ratchet (<code>mastercoin-sponsor</code>) <a class="doc-h-anchor" href="#35-hardened-hmac-sha256-gasless-sponsor-change-key-ratchet-mastercoin-sponsor" aria-label="Permalink to 3.5 Hardened HMAC-SHA256 Gasless Sponsor Change-Key Ratchet (mastercoin-sponsor)">#</a></h3>
+<p>In unhardened gasless fee sponsorship, chaining BTC change outputs (<code>vin[1] -&gt; chained_change_vout</code>) back to a static sponsor address permanently parks the sponsor's entire BTC fee pool in a reused, exposed-pubkey address on-chain — while unhardened additive key tweaks ($d_i = d + H(P \parallel i)$) allow a quantum adversary who solves one spent input $d_1 = \log_G(P_1)$ to recover $d$ and compromise every future unspent change output.</p>
+<p>Under <code>--quantum-safe-hygiene</code> (<code>GaslessRelay::enable_quantum_hygiene</code>), <code>mastercoin-sponsor</code> enforces:</p>
+<ol><li><strong>Hardened <code>HMAC-SHA256</code> One-Time Change &amp; Cancellation-Receipt Keys (<code>mastercoin-sponsor::ratchet</code>):</strong> - Derives <code>master_seed = HMAC-SHA256(&quot;Mastercoin:Sponsor:HardenedRatchetSeed:v1&quot;, root_sk)</code>, per-lease one-time change keys <code>sk_step = HMAC-SHA256(master_seed, &quot;Mastercoin:Sponsor:HardenedChangeKey:v1&quot; || step_u64_be || ctr_u32_be)</code> (<code>step &gt;= 1</code>), and a dedicated domain-separated off-chain <code>SponsorCancellationReceipt</code> signing key (<code>&quot;Mastercoin:Sponsor:HardenedCancelReceiptKey:v1&quot;</code>). - Successive sponsor keys and the HTTP <code>422</code> cancellation-receipt key have <strong>zero algebraic linkage</strong>: even if an adversary harvests HTTP <code>422</code> cancellation receipts or solves $\log_G(P_1)$ offline after <code>step 1</code> is spent, inverting $sk_1$ or $sk_{\text{receipt}} \to \text{master\_seed}$ or $sk_2$ requires breaking 256-bit <code>HMAC-SHA256</code> (128-bit Grover post-quantum security), while $P_2$ and <code>root_bond_address</code> remain hidden behind <code>HASH160</code> (<code>P2PKH</code>, <code>P2SH-P2WPKH</code>, or <code>P2WPKH</code>). - <code>StrictAtRest</code> rejects unratcheted <code>step 0</code> sponsor UTXOs so operators keep their <code>MSC</code> (#1) bond on the unspent <code>step 0</code> root address (<code>root_bond_address</code>) and fund their BTC fee pool strictly at <code>step &gt;= 1</code> (<code>mastercoin-sponsor derive-ratchet --network mainnet --sponsor-wif-file ./sponsor.wif --sponsor-kind p2wpkh --start-step 1 --count 8</code>, <code>--utxo &lt;txid:vout:sats:p2wpkh:1&gt;</code>), ensuring the root sponsor public key is <strong>never revealed on-chain or over HTTP</strong>.</li><li><strong>Two-Phase <code>StrictAtRest</code> Enforcement (<code>prepare</code> + Pre-Broadcast <code>finalize</code>):</strong> - Phase 1 (<code>prepare</code> / <code>prepare_batch</code>) rejects <code>P2TR</code> inputs/outputs, direct or cross-format (<code>P2PKH &lt;-&gt; P2WPKH &lt;-&gt; P2SH-P2WPKH</code>) sender-to-recipient reuse, and self-crediting MetaDEx <code>prepare_swap</code> requests without advancing the ratchet counter on failed requests. - Phase 2 (<code>finalize</code>, pre-broadcast) runs <code>mastercoin_tx::quantum_hygiene::audit_tx_quantum_exposure(&amp;tx)</code> across all revealed <code>vin[0]</code> and <code>vin[1]</code> SEC1 public keys (catching even <code>P2SH-P2WPKH -&gt; P2PKH</code> cross-encoding self-sends once <code>redeemScript</code> is revealed) before broadcasting or chaining the ratcheted change UTXO.</li></ol>
+<hr />
+<h2 id="4-l2-post-algebraic-hardening-roadmap-mastercoin-shielded">4. L2 Post-Algebraic Hardening Roadmap (<code>mastercoin-shielded</code>) <a class="doc-h-anchor" href="#4-l2-post-algebraic-hardening-roadmap-mastercoin-shielded" aria-label="Permalink to 4. L2 Post-Algebraic Hardening Roadmap (mastercoin-shielded)">#</a></h2>
+<h3 id="41-psk-mixed-hybrid-envelopes-tier-3-hndl-protection">4.1 PSK-Mixed Hybrid Envelopes (Tier-3 HNDL Protection) <a class="doc-h-anchor" href="#41-psk-mixed-hybrid-envelopes-tier-3-hndl-protection" aria-label="Permalink to 4.1 PSK-Mixed Hybrid Envelopes (Tier-3 HNDL Protection)">#</a></h3>
+<p><code>mastercoin-wire::pq_hash::derive_psk_hybrid_key</code> defines the canonical three-way key combiner (with each secret/context slice bounded to <code>&lt;= 65,536</code> bytes):</p>
+<div class="doc-code-wrap"><div class="doc-code-lang">text</div><pre><code>PRK = HMAC-SHA256(key = &quot;Mastercoin:PSK-Hybrid-KDF:v1&quot;,
+                  msg = len32(classical_ss) || classical_ss
+                     || len32(pq_kem_ss)    || pq_kem_ss
+                     || psk_flag            || psk_32
+                     || len32(context)      || context)
+OKM = HMAC-SHA256(key = PRK, msg = &quot;expand\x01&quot;)</code></pre></div>
+<ul><li>Security holds if <strong>at least one</strong> of <code>(X25519, ML-KEM-768, 256-bit symmetric PSK)</code> remains unbroken.</li><li>Counterparties, enterprise desks, or private stablecoin co-ops that configure a 256-bit out-of-band <code>psk</code> retain 128-bit quantum confidentiality (Grover bound on <code>HMAC-SHA256</code> / <code>SHAKE256</code>) even under full <strong>Tier-3 simultaneous ECC + lattice collapse</strong>.</li><li><strong>PR-2 wiring:</strong> Plumbs <code>--psk-file</code> into <code>mastercoin-shielded</code> (<code>pq_kem.rs</code> + <code>poc-rs</code> mirror) once active <code>mastercoin-shielded</code> PRs (#263/#265/#268) merge.</li></ul>
+<h3 id="42-pinning-shielded-v3-strictly-to-hash-only-soundness">4.2 Pinning <code>shielded v3</code> Strictly to Hash-Only Soundness <a class="doc-h-anchor" href="#42-pinning-shielded-v3-strictly-to-hash-only-soundness" aria-label="Permalink to 4.2 Pinning shielded v3 Strictly to Hash-Only Soundness">#</a></h3>
+<blockquote><p><strong>Removed for v2 (Decision 1A, 20 Dec 2026):</strong> the Wave 5 reference wire layer<br />(<code>rust/crates/mastercoin-wire/src/shielded_v3.rs</code>) and its settlement layer<br />(<code>rust/crates/mastercoin-wire/src/shielded_v3_settlement.rs</code>, issue #271) were<br />deleted. Antony ruled Decision 1A in the Antigravity double-spend surface-area<br />audit 20261220-0110 (Section 4): zero production callers; not the approved<br />Phase 1 design (SHIELDED-CONSENSUS-POOL.md uses the M2 construction in<br /><code>rust/crates/mastercoin-shielded/src/shielded_m2.rs</code>); a third incompatible<br />nullifier derivation. What stays: <code>pq_hash.rs</code> and all WOTS+ / HashMerkle<br />primitives, and the hash-only design requirements below, which constrain any<br />future shielded upgrade but no longer describe shipped reference code.</p></blockquote>
+<p>To eliminate the Tier-2/Tier-3 Pedersen discrete-log forgery vector (<code>log_G(H_asset)</code>), the reserved <code>shielded v3</code> upgrade target (<a href="/docs/privacy-foundation.html">PRIVACY-FOUNDATION.md</a> §4.2) is pinned strictly to <strong>hash-only assumptions</strong> (dropping lattice <code>ML-DSA</code>):</p>
+<ol><li><strong>Hash-Only Value &amp; Asset Commitments:</strong> Replace <code>C = v*H_asset + r*G</code> with <code>C = SHA256(&quot;Mastercoin:NoteCommit:v3&quot; || asset_id_u32_be || amount_u64_be || blinding_32)</code> (<code>mastercoin-wire::pq_hash::hash_commit_256</code>), achieving collision-resistant computational binding against quantum adversaries alongside 256-bit hiding entropy.</li><li><strong>Hash-Only Spend Authorization:</strong> Stateless <code>SLH-DSA-SHA2-128s</code> (NIST FIPS 205 SPHINCS+) or <code>HashMerkle</code> (<code>WOTS+-SHA256</code>) note spend keys — zero lattice or elliptic-curve assumptions.</li><li><strong>Hash-Only Zero-Knowledge Conservation:</strong> Transparent hash-based STARK proofs (FRI over <code>SHA-256</code>/<code>SHA-3</code> Merkle commitments) proving Merkle membership, nullifier uniqueness, and 64-bit multi-asset sum conservation with zero trusted setup and zero discrete-log assumptions.</li></ol>
+          </div>
+<nav class="doc-pager" aria-label="Adjacent documents">
+      <a class="doc-pager-link" href="/docs/pqsb-segwit.html"><span class="doc-pager-label">← Previous</span><span class="doc-pager-title">PQSB-SegWit Design</span></a>
+      <a class="doc-pager-link doc-pager-next" href="/docs/revival-roadmap.html"><span class="doc-pager-label">Next →</span><span class="doc-pager-title">Revival Roadmap</span></a>
+    </nav>
+        </article>
+<aside class="doc-toc" aria-label="On this page"><p class="doc-toc-title">On this page</p><ul><li><a href="#1-threat-hierarchy-beyond-ecc-rsa-and-structured-lattices">1. Threat Hierarchy: Beyond ECC, RSA, and Structured Lattices</a></li>
+<li><a href="#2-honest-layer-by-layer-survival-audit">2. Honest Layer-by-Layer Survival Audit</a></li>
+<li><a href="#3-l1-commerce-protections-shipped-on-main-mastercoin-wire-mastercoin-tx-mastercoin-issuer-mastercoin-indexer-mastercoin-proxy-mastercoin-escrow-mastercoin-sponsor">3. L1 &amp; Commerce Protections Shipped on main (mastercoin-wire, mastercoin-tx, mastercoin-issuer, mastercoin-indexer, mastercoin-proxy, mastercoin-escrow, mastercoin-sponsor)</a></li>
+<li><a href="#31-strict-at-rest-quantum-hygiene-mastercoin-tx-mastercoin-issuer-mastercoin-sponsor" class="doc-toc-h3">3.1 Strict At-Rest Quantum Hygiene (mastercoin-tx, mastercoin-issuer &amp; mastercoin-sponsor)</a></li>
+<li><a href="#32-pure-hash-wots-sha256-hashmerkle-signatures-mastercoin-wirepqhash" class="doc-toc-h3">3.2 Pure-Hash WOTS+-SHA256 &amp; HashMerkle Signatures (mastercoin-wire::pqhash)</a></li>
+<li><a href="#33-l1-quantum-emergency-recovery-binding-mcqr-v1-over-type-200-anydata" class="doc-toc-h3">3.3 L1 Quantum-Emergency Recovery Binding (MCQR v1 over Type 200 AnyData)</a></li>
+<li><a href="#34-post-algebraic-web-of-trust-overlay-cryptographic-bond-delegation-mastercoin-escrowwotpq-mastercoin-wot" class="doc-toc-h3">3.4 Post-Algebraic Web-of-Trust Overlay &amp; Cryptographic Bond Delegation (mastercoin-escrow::wotpq, mastercoin-wot)</a></li>
+<li><a href="#35-hardened-hmac-sha256-gasless-sponsor-change-key-ratchet-mastercoin-sponsor" class="doc-toc-h3">3.5 Hardened HMAC-SHA256 Gasless Sponsor Change-Key Ratchet (mastercoin-sponsor)</a></li>
+<li><a href="#4-l2-post-algebraic-hardening-roadmap-mastercoin-shielded">4. L2 Post-Algebraic Hardening Roadmap (mastercoin-shielded)</a></li>
+<li><a href="#41-psk-mixed-hybrid-envelopes-tier-3-hndl-protection" class="doc-toc-h3">4.1 PSK-Mixed Hybrid Envelopes (Tier-3 HNDL Protection)</a></li>
+<li><a href="#42-pinning-shielded-v3-strictly-to-hash-only-soundness" class="doc-toc-h3">4.2 Pinning shielded v3 Strictly to Hash-Only Soundness</a></li></ul></aside>
+      </div>
+    </div>
+  </main>
+<footer>
+    <div class="container">
+      <div class="footer-grid">
+        <div>
+          <div class="brand footer-brand">
+            <span class="brand-mark"><img src="/logo.svg" alt="Mastercoin emblem" width="28" height="28" /></span>
+            <span>Mastercoin</span>
+          </div>
+          <p class="footer-copy">
+            Bitcoin's original token protocol (founded 2013, formerly Omni Layer). Maintained in the open with MIT-licensed C++ consensus and zero-dependency Rust tooling.
+          </p>
+          <div class="footer-social">
+            <a class="footer-social-link" href="https://github.com/mastercoin-MSC" target="_blank" rel="noopener" aria-label="Mastercoin on GitHub">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M12 .5a12 12 0 0 0-3.79 23.39c.6.11.82-.26.82-.58v-2.04c-3.34.73-4.04-1.61-4.04-1.61-.55-1.39-1.34-1.76-1.34-1.76-1.09-.75.08-.73.08-.73 1.2.09 1.84 1.24 1.84 1.24 1.07 1.84 2.81 1.31 3.5 1 .11-.78.42-1.31.76-1.61-2.66-.3-5.47-1.33-5.47-5.93 0-1.31.47-2.38 1.24-3.22-.13-.3-.54-1.52.12-3.18 0 0 1.01-.32 3.3 1.23a11.5 11.5 0 0 1 6 0c2.29-1.55 3.3-1.23 3.3-1.23.66 1.66.25 2.88.12 3.18.77.84 1.24 1.91 1.24 3.22 0 4.61-2.81 5.63-5.48 5.92.43.37.81 1.1.81 2.22v3.29c0 .32.22.7.82.58A12 12 0 0 0 12 .5z"/></svg>
+            </a>
+            <a class="footer-social-link" href="https://discord.gg/MDj3gHpMA9" target="_blank" rel="noopener" aria-label="Mastercoin Discord">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M20.32 4.37A19.8 19.8 0 0 0 15.43 2.85a.07.07 0 0 0-.08.04c-.21.38-.44.87-.61 1.25a18.3 18.3 0 0 0-5.49 0 12.6 12.6 0 0 0-.62-1.25.08.08 0 0 0-.08-.04A19.7 19.7 0 0 0 3.68 4.37a.07.07 0 0 0-.03.03C.53 9.05-.32 13.58.1 18.06a.08.08 0 0 0 .03.06 19.9 19.9 0 0 0 5.99 3.03.08.08 0 0 0 .08-.03c.46-.63.87-1.3 1.23-1.99a.08.08 0 0 0-.04-.11 13.1 13.1 0 0 1-1.87-.89.08.08 0 0 1-.01-.13c.13-.09.25-.19.37-.29a.07.07 0 0 1 .08-.01c3.93 1.79 8.18 1.79 12.06 0a.07.07 0 0 1 .08.01c.12.1.25.2.37.29a.08.08 0 0 1-.01.13c-.6.35-1.22.64-1.87.89a.08.08 0 0 0-.04.11c.36.7.77 1.36 1.22 1.99a.08.08 0 0 0 .08.03 19.8 19.8 0 0 0 6-3.03.08.08 0 0 0 .03-.06c.5-5.18-.84-9.68-3.55-13.66a.06.06 0 0 0-.03-.03zM8.02 15.33c-1.18 0-2.16-1.08-2.16-2.42 0-1.33.96-2.42 2.16-2.42 1.21 0 2.18 1.1 2.16 2.42 0 1.34-.96 2.42-2.16 2.42zm7.97 0c-1.18 0-2.16-1.08-2.16-2.42 0-1.33.96-2.42 2.16-2.42 1.21 0 2.18 1.1 2.16 2.42 0 1.34-.95 2.42-2.16 2.42z"/></svg>
+            </a>
+          </div>
+        </div>
+        <div class="footer-cols">
+          <div class="footer-col">
+            <h4>Site</h4>
+            <a href="/docs/">Docs &amp; Specs</a>
+            <a href="/updates/">Updates</a>
+            <a href="/download.html">Download</a>
+            <a href="/security.html">Security &amp; PGP</a>
+            <a href="/status.html">Live Status</a>
+          </div>
+          <div class="footer-col">
+            <h4>Build</h4>
+            <a href="/contribute.html">Contribute</a>
+            <a href="/integrate.html">Integrate</a>
+            <a href="/contributors.html">Hall of Contributors</a>
+            <a href="https://github.com/mastercoin-MSC/mastercoin-core" target="_blank" rel="noopener">GitHub</a>
+            <a href="https://github.com/mastercoin-MSC/mastercoin-core/releases" target="_blank" rel="noopener">Releases</a>
+          </div>
+          <div class="footer-col">
+            <h4>Live Apps</h4>
+            <a href="https://wallet.mastercoin.org/">Web Wallet</a>
+            <a href="https://signet.mastercoin.org/">Signet Verifier</a>
+            <a href="https://faucet.mastercoin.org/">Signet Faucet</a>
+            <a href="https://records-demo.mastercoin.org/">Records Demo</a>
+            <a href="/updates/feed.xml">Atom Feed</a>
+          </div>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span>© 2013–2027 Mastercoin Core contributors · MIT License · Zero analytics or trackers.</span>
+        <a href="#top">Back to top ↑</a>
+      </div>
+    </div>
+  </footer>
+  <script src="/updates/theme.js?v=20270102c"></script>
+  <script src="/ux.js?v=20270102d"></script>
+  <script src="/docs/docs.js?v=20270102d"></script>
+</body>
+</html>

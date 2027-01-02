@@ -1,0 +1,378 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Operator Configuration Inventory — Mastercoin Docs</title>
+  <meta name="description" content="Configuration flags, environment variables, and secret-sensitivity guide for node operators." />
+  <meta name="theme-color" content="#005b99" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="referrer" content="no-referrer" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'" />
+  <script src="/theme-init.js"></script>
+  <link rel="canonical" href="https://mastercoin.org/docs/operator-config.html" />
+  <meta property="og:type" content="article" />
+  <meta property="og:site_name" content="Mastercoin" />
+  <meta property="og:title" content="Operator Configuration Inventory — Mastercoin Docs" />
+  <meta property="og:description" content="Configuration flags, environment variables, and secret-sensitivity guide for node operators." />
+  <meta property="og:url" content="https://mastercoin.org/docs/operator-config.html" />
+  <meta property="og:image" content="https://mastercoin.org/og/docs.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Operator Configuration Inventory — Mastercoin Docs" />
+  <meta name="twitter:description" content="Configuration flags, environment variables, and secret-sensitivity guide for node operators." />
+  <meta name="twitter:image" content="https://mastercoin.org/og/docs.png" />
+  <link rel="alternate" type="application/atom+xml" title="Mastercoin Updates" href="/updates/feed.xml" />
+  <link rel="apple-touch-icon" href="/logo-256.png" />
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="/styles.css?v=20270102c" />
+  <link rel="stylesheet" href="/docs/docs.css?v=20270102d" />
+</head>
+<body>
+<header class="nav-wrap">
+    <div class="container">
+      <nav class="nav" aria-label="Primary navigation">
+        <a class="brand" href="/">
+          <span class="brand-mark"><img src="/logo.svg" alt="Mastercoin emblem" width="32" height="32" /></span>
+          <span>Mastercoin</span>
+        </a>
+        <div class="nav-links">
+          <a href="/docs/" aria-current="page">Docs</a>
+          <a href="/updates/">Updates</a>
+          <a href="/download.html">Download</a>
+          <a href="/security.html">Security</a>
+          <a href="/contribute.html">Contribute</a>
+          <a href="https://signet.mastercoin.org/">Signet</a>
+        </div>
+        <div class="nav-actions">
+          <button type="button" class="icon-btn" id="btn-theme" aria-label="Switch color theme" title="Switch color theme">
+            <svg class="icon-sun" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4"></circle>
+              <path d="M12 2.5v2M12 19.5v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2.5 12h2M19.5 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+            </svg>
+            <svg class="icon-moon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true">
+              <path d="M15.2 3.2A8.8 8.8 0 1 0 20.8 15 7 7 0 0 1 15.2 3.2z"></path>
+            </svg>
+          </button>
+          <a class="btn btn-primary btn-wallet-nav" href="https://wallet.mastercoin.org/">Open Wallet</a>
+          <button type="button" class="icon-btn menu-toggle" id="btn-menu" aria-label="Toggle menu" aria-expanded="false" aria-controls="mobile-drawer">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+              <path d="M4 7h16M4 12h16M4 17h16"></path>
+            </svg>
+          </button>
+        </div>
+      </nav>
+    </div>
+    <div class="mobile-drawer" id="mobile-drawer">
+      <a href="/">Overview</a>
+      <a href="/docs/">Docs &amp; Specs</a>
+      <a href="/updates/">Updates</a>
+      <a href="/download.html">Download</a>
+      <a href="/security.html">Security &amp; PGP</a>
+      <a href="/integrate.html">Integrate</a>
+      <a href="/contribute.html">Contribute</a>
+      <a href="/contributors.html">Hall of Contributors</a>
+      <a href="/status.html">Live Status</a>
+      <span class="mobile-drawer-sep">Apps &amp; Live Networks</span>
+      <a href="https://wallet.mastercoin.org/">Web Wallet →</a>
+      <a href="https://faucet.mastercoin.org/">Signet Faucet →</a>
+      <a href="https://signet.mastercoin.org/">Signet Verifier →</a>
+      <a href="https://records-demo.mastercoin.org/">Record Vault Demo →</a>
+    </div>
+  </header>
+  <main id="top">
+    <div class="container doc-container">
+      <div class="doc-layout">
+<aside class="doc-sidebar" aria-label="All documentation"><p class="doc-toc-title">All Docs (27)</p><div class="doc-nav-group"><p class="doc-nav-cat">Protocol &amp; Consensus</p><ul><li><a href="/docs/mastercoin-spec.html">Mastercoin Protocol Specification</a></li>
+<li><a href="/docs/address-formats.html">Address Formats</a></li>
+<li><a href="/docs/unified-msc1.html">Unified msc1 Address Spec</a></li>
+<li><a href="/docs/fees.html">Fee Model &amp; Dust Physics</a></li>
+<li><a href="/docs/feature-gates.html">Feature Gate Inventory</a></li>
+<li><a href="/docs/whitepaper-audit.html">Whitepaper Audit</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Privacy &amp; Post-Quantum</p><ul><li><a href="/docs/privacy-foundation.html">Privacy Foundation</a></li>
+<li><a href="/docs/stark-private-transfer.html">Plonky3 STARK Private Transfers</a></li>
+<li><a href="/docs/qsb-adoption.html">Quantum-Safe Bitcoin (QSB) Adoption</a></li>
+<li><a href="/docs/pqsb-segwit.html">PQSB-SegWit Design</a></li>
+<li><a href="/docs/hash-only-crypto.html">Hash-Only Crypto Resilience</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Roadmap, Pegs &amp; Commerce</p><ul><li><a href="/docs/revival-roadmap.html">Revival Roadmap</a></li>
+<li><a href="/docs/commerce-primitives.html">Commerce Primitives</a></li>
+<li><a href="/docs/peg-design.html">Pegged Currencies Design</a></li>
+<li><a href="/docs/l1-anchor-spec.html">L1 Anchor Specification</a></li>
+<li><a href="/docs/bitvm-bridge.html">BitVM Bridge Profile</a></li>
+<li><a href="/docs/clearinghouse-private-link.html">Clearinghouse &amp; Private Linking</a></li>
+<li><a href="/docs/cost-model.html">Transfer Cost Model</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Guides &amp; Security</p><ul><li><a href="/docs/issuer-quickstart.html">Issuer Quickstart</a></li>
+<li><a href="/docs/desktop-quantum-guide.html">Desktop, Privacy &amp; QSB Guide</a></li>
+<li><a href="/docs/explorer-integration.html">Explorer Integration Guide</a></li>
+<li><a href="/docs/operator-config.html" aria-current="page">Operator Configuration Inventory</a></li>
+<li><a href="/docs/signet-pq-try-it.html">Try Post-Quantum Signet</a></li>
+<li><a href="/docs/verify-milestones.html">Verify Milestones</a></li>
+<li><a href="/docs/reproducible-build.html">Reproducible Builds (Guix)</a></li>
+<li><a href="/docs/security-review-checklist.html">Security Review Checklist</a></li>
+<li><a href="/docs/first-pr.html">Your First PR</a></li></ul></div></aside>
+        <article class="doc-article">
+          <nav class="doc-crumb" aria-label="Breadcrumb">
+            <a href="/">mastercoin.org</a><span>/</span><a href="/docs/">Docs</a><span>/</span><span>Guides &amp; Security</span>
+          </nav>
+          <div class="doc-meta-bar">
+            <span><strong>Guides &amp; Security</strong></span>
+            <span>~13 min read</span>
+            <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/OPERATOR-CONFIG.md" target="_blank" rel="noopener">Source on GitHub →</a>
+          </div>
+<div class="doc-mobile-controls"><details class="doc-mobile-drawer doc-mobile-toc"><summary>On this page (18)</summary><div class="doc-mobile-panel"><ul><li><a href="#1-c-consensus-authority-override-flags-omni">1. C++ Consensus-Authority Override Flags (-omni)</a></li>
+<li><a href="#2-c-general-daemon-flags-omni">2. C++ General Daemon Flags (-omni)</a></li>
+<li><a href="#3-rust-service-configuration-structs">3. Rust Service Configuration Structs</a></li>
+<li><a href="#mastercoin-mcp-mcpconfig-rustcratesmastercoin-mcpsrclibrs173" class="doc-toc-h3">mastercoin-mcp — McpConfig (rust/crates/mastercoin-mcp/src/lib.rs:173)</a></li>
+<li><a href="#mastercoin-sponsor-sponsorpolicy-rustcratesmastercoin-sponsorsrcpolicyrs27" class="doc-toc-h3">mastercoin-sponsor — SponsorPolicy (rust/crates/mastercoin-sponsor/src/policy.rs:27)</a></li>
+<li><a href="#mastercoin-proxy-proxyconfig-rustcratesmastercoin-proxysrcconfigrs114" class="doc-toc-h3">mastercoin-proxy — ProxyConfig (rust/crates/mastercoin-proxy/src/config.rs:114)</a></li>
+<li><a href="#mastercoin-proxy-limitsconfig-rustcratesmastercoin-proxysrcconfigrs59" class="doc-toc-h3">mastercoin-proxy — LimitsConfig (rust/crates/mastercoin-proxy/src/config.rs:59)</a></li>
+<li><a href="#mastercoin-proxy-broadcastconfig-rustcratesmastercoin-proxysrcconfigrs88" class="doc-toc-h3">mastercoin-proxy — BroadcastConfig (rust/crates/mastercoin-proxy/src/config.rs:88)</a></li>
+<li><a href="#mastercoin-proxy-zmqconfig-rustcratesmastercoin-proxysrcconfigrs105" class="doc-toc-h3">mastercoin-proxy — ZmqConfig (rust/crates/mastercoin-proxy/src/config.rs:105)</a></li>
+<li><a href="#mastercoin-proxy-keyentry-rustcratesmastercoin-proxysrcconfigrs15" class="doc-toc-h3">mastercoin-proxy — KeyEntry (rust/crates/mastercoin-proxy/src/config.rs:15)</a></li>
+<li><a href="#mastercoin-shielded-epochflushpolicy-rustcratesmastercoin-shieldedsrcpoolserverrs1699" class="doc-toc-h3">mastercoin-shielded — EpochFlushPolicy (rust/crates/mastercoin-shielded/src/poolserver.rs:1699)</a></li>
+<li><a href="#mastercoin-shielded-operatorendpoint-rustcratesmastercoin-shieldedsrcoperatorrs1166" class="doc-toc-h3">mastercoin-shielded — OperatorEndpoint (rust/crates/mastercoin-shielded/src/operator.rs:1166)</a></li>
+<li><a href="#mastercoin-shielded-quorumcoordinator-rustcratesmastercoin-shieldedsrcoperatorrs1175" class="doc-toc-h3">mastercoin-shielded — QuorumCoordinator (rust/crates/mastercoin-shielded/src/operator.rs:1175)</a></li>
+<li><a href="#mastercoin-shielded-omnirpcclient-rustcratesmastercoin-shieldedsrcl1bridgers99" class="doc-toc-h3">mastercoin-shielded — OmniRpcClient (rust/crates/mastercoin-shielded/src/l1bridge.rs:99)</a></li>
+<li><a href="#mastercoin-shielded-btcmultisigvaultconfig-rustcratesmastercoin-shieldedsrcl1bridgers4590" class="doc-toc-h3">mastercoin-shielded — BtcMultisigVaultConfig (rust/crates/mastercoin-shielded/src/l1bridge.rs:4590)</a></li>
+<li><a href="#mastercoin-indexer-serverconfig-rustcratesmastercoin-indexersrcserverrs51" class="doc-toc-h3">mastercoin-indexer — ServerConfig (rust/crates/mastercoin-indexer/src/server.rs:51)</a></li>
+<li><a href="#4-mcp-secret-redaction-parity-forbiddensecretsubstrings">4. MCP Secret-Redaction Parity (FORBIDDENSECRETSUBSTRINGS)</a></li>
+<li><a href="#unparsed">UNPARSED</a></li></ul></div></details><details class="doc-mobile-drawer doc-mobile-browse"><summary>Browse all 27 docs</summary><div class="doc-mobile-panel"><div class="doc-nav-group"><p class="doc-nav-cat">Protocol &amp; Consensus</p><ul><li><a href="/docs/mastercoin-spec.html">Mastercoin Protocol Specification</a></li>
+<li><a href="/docs/address-formats.html">Address Formats</a></li>
+<li><a href="/docs/unified-msc1.html">Unified msc1 Address Spec</a></li>
+<li><a href="/docs/fees.html">Fee Model &amp; Dust Physics</a></li>
+<li><a href="/docs/feature-gates.html">Feature Gate Inventory</a></li>
+<li><a href="/docs/whitepaper-audit.html">Whitepaper Audit</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Privacy &amp; Post-Quantum</p><ul><li><a href="/docs/privacy-foundation.html">Privacy Foundation</a></li>
+<li><a href="/docs/stark-private-transfer.html">Plonky3 STARK Private Transfers</a></li>
+<li><a href="/docs/qsb-adoption.html">Quantum-Safe Bitcoin (QSB) Adoption</a></li>
+<li><a href="/docs/pqsb-segwit.html">PQSB-SegWit Design</a></li>
+<li><a href="/docs/hash-only-crypto.html">Hash-Only Crypto Resilience</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Roadmap, Pegs &amp; Commerce</p><ul><li><a href="/docs/revival-roadmap.html">Revival Roadmap</a></li>
+<li><a href="/docs/commerce-primitives.html">Commerce Primitives</a></li>
+<li><a href="/docs/peg-design.html">Pegged Currencies Design</a></li>
+<li><a href="/docs/l1-anchor-spec.html">L1 Anchor Specification</a></li>
+<li><a href="/docs/bitvm-bridge.html">BitVM Bridge Profile</a></li>
+<li><a href="/docs/clearinghouse-private-link.html">Clearinghouse &amp; Private Linking</a></li>
+<li><a href="/docs/cost-model.html">Transfer Cost Model</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Guides &amp; Security</p><ul><li><a href="/docs/issuer-quickstart.html">Issuer Quickstart</a></li>
+<li><a href="/docs/desktop-quantum-guide.html">Desktop, Privacy &amp; QSB Guide</a></li>
+<li><a href="/docs/explorer-integration.html">Explorer Integration Guide</a></li>
+<li><a href="/docs/operator-config.html" aria-current="page">Operator Configuration Inventory</a></li>
+<li><a href="/docs/signet-pq-try-it.html">Try Post-Quantum Signet</a></li>
+<li><a href="/docs/verify-milestones.html">Verify Milestones</a></li>
+<li><a href="/docs/reproducible-build.html">Reproducible Builds (Guix)</a></li>
+<li><a href="/docs/security-review-checklist.html">Security Review Checklist</a></li>
+<li><a href="/docs/first-pr.html">Your First PR</a></li></ul></div></div></details></div>
+          <div class="doc-body">
+<h1 id="mastercoin-operator-configuration-secret-sensitivity-inventory">Mastercoin operator configuration &amp; secret-sensitivity inventory</h1>
+<p>Generated by <code>contrib/mastercoin/tools/operator_config_inventory.py</code> from <code>src/init.cpp</code>, <code>src/omnicore/*.cpp</code>, and <code>rust/crates/*/src/*.rs</code>. Do not edit by hand: regenerate with <code>--markdown</code>, and verify with <code>--check doc/mastercoin/OPERATOR-CONFIG.md</code>.</p>
+<blockquote><p>Adopted from Ductor (github.com/ductor-io/ductor, PR #189) by Alex Gibson (realtydev), Apache-2.0, re-implemented in stdlib Python for mastercoin-core.<br /><br />Architecture reference: <code>doc/mastercoin/DUCTOR-ADOPTION.md</code> §1.4.</p></blockquote>
+<p>Inventory summary: <strong>17</strong> C++ <code>-omni*</code> daemon flags (4 consensus-authority overrides, 13 general daemon flags) and <strong>76</strong> public fields across <strong>13</strong> Rust service configuration structs (<strong>7</strong> <code>SECRET</code>, <strong>86</strong> <code>public</code>).</p>
+<h2 id="1-c-consensus-authority-override-flags-omni">1. C++ Consensus-Authority Override Flags (<code>-omni*</code>) <a class="doc-h-anchor" href="#1-c-consensus-authority-override-flags-omni" aria-label="Permalink to 1. C++ Consensus-Authority Override Flags (-omni)">#</a></h2>
+<p>These node-local overrides alter sender authorization for feature activation (Type <code>65534</code>), feature deactivation (Type <code>65533</code>), and protocol alerts / client-expiry shutdowns (Type <code>65535</code>) on top of the active legacy or steward authority set (<code>doc/mastercoin/authority-rotation.md</code>). Never enable them on production mainnet nodes outside explicitly coordinated emergency or test runs.</p>
+<div class="table-scroll"><table><thead><tr><th>Flag</th><th>Kind</th><th>Default</th><th>Lifecycle Scope</th><th>Sensitivity</th><th>Authority Override</th><th>Description</th><th>Source(s)</th></tr></thead><tbody><tr><td><code>-omniactivationallowsender</code></td><td><code>multi_string</code></td><td><code>[]</code></td><td><code>static/startup/restart-required</code></td><td>public</td><td><strong>YES</strong></td><td>Whitelist senders of activations</td><td><code>src/init.cpp:623</code>, <code>src/omnicore/activation.cpp:211</code>, <code>src/omnicore/activation.cpp:212</code>, <code>src/omnicore/activation.cpp:272</code>, <code>src/omnicore/activation.cpp:273</code>, <code>src/omnicore/omnicore.cpp:1509</code></td></tr>
+<tr><td><code>-omniactivationignoresender</code></td><td><code>multi_string</code></td><td><code>[]</code></td><td><code>static/startup/restart-required</code></td><td>public</td><td><strong>YES</strong></td><td>Ignore senders of activations</td><td><code>src/init.cpp:622</code>, <code>src/omnicore/activation.cpp:220</code>, <code>src/omnicore/activation.cpp:221</code>, <code>src/omnicore/activation.cpp:281</code>, <code>src/omnicore/activation.cpp:282</code>, <code>src/omnicore/omnicore.cpp:1509</code></td></tr>
+<tr><td><code>-omnialertallowsender</code></td><td><code>multi_string</code></td><td><code>[]</code></td><td><code>static/startup/restart-required</code></td><td>public</td><td><strong>YES</strong></td><td>Whitelist senders of alerts, can be &quot;any&quot;)</td><td><code>src/init.cpp:620</code>, <code>src/omnicore/notifications.cpp:111</code>, <code>src/omnicore/notifications.cpp:112</code></td></tr>
+<tr><td><code>-omnialertignoresender</code></td><td><code>multi_string</code></td><td><code>[]</code></td><td><code>static/startup/restart-required</code></td><td>public</td><td><strong>YES</strong></td><td>Ignore senders of alerts</td><td><code>src/init.cpp:621</code>, <code>src/omnicore/notifications.cpp:120</code>, <code>src/omnicore/notifications.cpp:121</code></td></tr></tbody></table></div>
+<h2 id="2-c-general-daemon-flags-omni">2. C++ General Daemon Flags (<code>-omni*</code>) <a class="doc-h-anchor" href="#2-c-general-daemon-flags-omni" aria-label="Permalink to 2. C++ General Daemon Flags (-omni)">#</a></h2>
+<div class="table-scroll"><table><thead><tr><th>Flag</th><th>Kind</th><th>Default</th><th>Lifecycle Scope</th><th>Sensitivity</th><th>Description</th><th>Source(s)</th></tr></thead><tbody><tr><td><code>-omnidebug=&lt;category&gt;</code></td><td><code>multi_string</code></td><td><code>[]</code></td><td><code>static/startup/restart-required</code></td><td>public</td><td>Enable an Omni log category in addition to the compiled defaults, or &quot;all&quot; / &quot;none&quot; to set every category. Repeatable; values are applied in order (see src/omnicore/doc/debug.md)</td><td><code>src/init.cpp:617</code>, <code>src/omnicore/log.cpp:230</code>, <code>src/omnicore/log.cpp:234</code></td></tr>
+<tr><td><code>-omniforcefullreplay</code></td><td><code>boolean</code></td><td><code>false</code></td><td><code>static/startup/restart-required</code></td><td>public</td><td>Force a full replay of Omni transactions from genesis, ignoring -omnisnapshot and local persisted state (default: 0)</td><td><code>src/init.cpp:612</code>, <code>src/omnicore/omnicore.cpp:1636</code></td></tr>
+<tr><td><code>-omnilogfile</code></td><td><code>string</code></td><td><code>omnicore.log</code></td><td><code>static/startup/restart-required</code></td><td>public</td><td>The path of the log file (default: omnicore.log)</td><td><code>src/init.cpp:616</code>, <code>src/omnicore/log.cpp:104</code></td></tr>
+<tr><td><code>-omniprogressfrequency</code></td><td><code>integer</code></td><td><code>30</code></td><td><code>static/startup/restart-required</code></td><td>public</td><td>Time in seconds after which the initial scanning progress is reported (default: 30)</td><td><code>src/init.cpp:613</code>, <code>src/omnicore/validationinterface.cpp:228</code></td></tr>
+<tr><td><code>-omnisafeaddresses</code></td><td><code>boolean</code></td><td><code>1 (mainnet), 0 (other)</code></td><td><code>static/startup/restart-required</code></td><td>public</td><td>Enforce using of Omni safe address over segwit and taproot (default: 1)</td><td><code>src/init.cpp:628</code>, <code>src/omnicore/omnicore.cpp:1787</code></td></tr>
+<tr><td><code>-omniseedblockfilter</code></td><td><code>boolean</code></td><td><code>1 (mainnet), 0 (other)</code></td><td><code>static/startup/restart-required</code></td><td>public</td><td>Set skipping of blocks without Omni transactions during initial scan (default: 1)</td><td><code>src/init.cpp:614</code>, <code>src/omnicore/validationinterface.cpp:252</code></td></tr>
+<tr><td><code>-omnishowblockconsensushash</code></td><td><code>multi_string</code></td><td><code>[]</code></td><td><code>static/startup/restart-required</code></td><td>public</td><td>Calculate and log the consensus hash for the specified block</td><td><code>src/init.cpp:626</code>, <code>src/omnicore/consensushash.cpp:42</code></td></tr>
+<tr><td><code>-omniskipstoringstate</code></td><td><code>integer</code></td><td><code>770000 (mainnet), 0 (other)</code></td><td><code>static/startup/restart-required</code></td><td>public</td><td>Don't store state during initial synchronization until block n (faster, but may have to restart syncing after a shutdown)(default: 770000)</td><td><code>src/init.cpp:615</code>, <code>src/omnicore/persistence.cpp:690</code></td></tr>
+<tr><td><code>-omnisnapshot=&lt;dir&gt;</code></td><td><code>string</code></td><td>``</td><td><code>static/startup/restart-required</code></td><td>public</td><td>Import a verified Omni state snapshot from &lt;dir&gt; at startup instead of reparsing (rejected snapshots fall back to a full reparse)</td><td><code>src/init.cpp:609</code>, <code>src/omnicore/omnicore.cpp:1637</code></td></tr>
+<tr><td><code>-omnisnapshotcutover=&lt;n&gt;</code></td><td><code>integer</code></td><td><code>-1</code></td><td><code>static/startup/restart-required</code></td><td>public</td><td>Expected cutover height of the -omnisnapshot snapshot; a snapshot at any other height is rejected (default: -1, any height with a trust anchor)</td><td><code>src/init.cpp:610</code>, <code>src/omnicore/omnicore.cpp:1646</code></td></tr>
+<tr><td><code>-omnisnapshotoraclehash=&lt;hash&gt;</code></td><td><code>string</code></td><td>``</td><td><code>static/startup/restart-required</code></td><td>public</td><td>Replay-oracle snapshot state hash at the snapshot cutover height (the statehash omni_exportsnapshot reports on a fully replayed node); the snapshot is rejected unless its state hash matches</td><td><code>src/init.cpp:611</code>, <code>src/omnicore/omnicore.cpp:1644</code>, <code>src/omnicore/omnicore.cpp:1645</code></td></tr>
+<tr><td><code>-omniuiwalletscope</code></td><td><code>integer</code></td><td><code>65535</code></td><td><code>static/startup/restart-required</code></td><td>public</td><td>Max. transactions to show in trade and transaction history (default: 65535)</td><td><code>src/init.cpp:625</code>, <code>src/qt/tradehistorydialog.cpp:300</code>, <code>src/qt/txhistorydialog.cpp:199</code></td></tr>
+<tr><td><code>-omniuseragent</code></td><td><code>boolean</code></td><td><code>true</code></td><td><code>static/startup/restart-required</code></td><td>public</td><td>Show Omni and Omni version in user agent string (default: 1)</td><td><code>src/init.cpp:627</code>, <code>src/init.cpp:1302</code></td></tr></tbody></table></div>
+<h2 id="3-rust-service-configuration-structs">3. Rust Service Configuration Structs <a class="doc-h-anchor" href="#3-rust-service-configuration-structs" aria-label="Permalink to 3. Rust Service Configuration Structs">#</a></h2>
+<h3 id="mastercoin-mcp-mcpconfig-rustcratesmastercoin-mcpsrclibrs173"><code>mastercoin-mcp</code> — <code>McpConfig</code> (<code>rust/crates/mastercoin-mcp/src/lib.rs:173</code>) <a class="doc-h-anchor" href="#mastercoin-mcp-mcpconfig-rustcratesmastercoin-mcpsrclibrs173" aria-label="Permalink to mastercoin-mcp — McpConfig (rust/crates/mastercoin-mcp/src/lib.rs:173)">#</a></h3>
+<p>Configuration for the local <code>mastercoin-mcp</code> stdio server.</p>
+<div class="table-scroll"><table><thead><tr><th>Field</th><th>Type</th><th>Default</th><th>Lifecycle Scope</th><th>Sensitivity</th><th>MCP Redaction Guard</th><th>Description</th><th>Source</th></tr></thead><tbody><tr><td><code>network</code></td><td><code>String</code></td><td><code>&quot;signet&quot;</code></td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>—</td><td><code>rust/crates/mastercoin-mcp/src/lib.rs:174</code></td></tr>
+<tr><td><code>allow_mainnet</code></td><td><code>bool</code></td><td><code>false</code></td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>—</td><td><code>rust/crates/mastercoin-mcp/src/lib.rs:175</code></td></tr>
+<tr><td><code>rpc_addr</code></td><td><code>SocketAddr</code></td><td><code>&quot;127.0.0.1:38332&quot;</code></td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>—</td><td><code>rust/crates/mastercoin-mcp/src/lib.rs:176</code></td></tr>
+<tr><td><code>rpc_wallet</code></td><td><code>Option&lt;String&gt;</code></td><td><code>None</code></td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>—</td><td><code>rust/crates/mastercoin-mcp/src/lib.rs:177</code></td></tr>
+<tr><td><code>rpc_user</code></td><td><code>Option&lt;String&gt;</code></td><td><code>None</code></td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>—</td><td><code>rust/crates/mastercoin-mcp/src/lib.rs:178</code></td></tr>
+<tr><td><code>rpc_pass</code></td><td><code>Option&lt;String&gt;</code></td><td><code>&lt;REDACTED&gt;</code></td><td><code>static/startup/restart-required</code></td><td><strong>SECRET</strong></td><td>COVERED (<code>rpc_pass</code>)</td><td>—</td><td><code>rust/crates/mastercoin-mcp/src/lib.rs:179</code></td></tr>
+<tr><td><code>proxy_api_key</code></td><td><code>Option&lt;String&gt;</code></td><td><code>&lt;REDACTED&gt;</code></td><td><code>static/startup/restart-required</code></td><td><strong>SECRET</strong></td><td>COVERED (<code>api_key</code>)</td><td>—</td><td><code>rust/crates/mastercoin-mcp/src/lib.rs:180</code></td></tr>
+<tr><td><code>shielded_addr</code></td><td><code>SocketAddr</code></td><td><code>&quot;127.0.0.1:18710&quot;</code></td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>—</td><td><code>rust/crates/mastercoin-mcp/src/lib.rs:181</code></td></tr>
+<tr><td><code>shielded_token_hex</code></td><td><code>Option&lt;String&gt;</code></td><td><code>&lt;REDACTED&gt;</code></td><td><code>static/startup/restart-required</code></td><td><strong>SECRET</strong></td><td>COVERED (<code>token_hex</code>)</td><td>—</td><td><code>rust/crates/mastercoin-mcp/src/lib.rs:182</code></td></tr>
+<tr><td><code>shielded_pad_ms</code></td><td><code>u64</code></td><td><code>50</code></td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>Minimum response duration (ms) for <code>shielded_get_wallet</code> relay calls (0 = disabled).</td><td><code>rust/crates/mastercoin-mcp/src/lib.rs:184</code></td></tr>
+<tr><td><code>shielded_sync_pad_ms</code></td><td><code>u64</code></td><td><code>100</code></td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>Minimum response duration (ms) for <code>shielded_sync_pool</code> relay calls (0 = disabled).</td><td><code>rust/crates/mastercoin-mcp/src/lib.rs:186</code></td></tr>
+<tr><td><code>shielded_send_pad_ms</code></td><td><code>u64</code></td><td><code>1_200</code></td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>Minimum response duration (ms) for confirmed <code>shielded_send_private</code> relay calls (0 = disabled).</td><td><code>rust/crates/mastercoin-mcp/src/lib.rs:188</code></td></tr>
+<tr><td><code>shielded_tick_ms</code></td><td><code>u64</code></td><td><code>0</code></td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>Optional fixed-tick release grid (ms) for shielded MCP relay calls (0 = fixed-minimum only).</td><td><code>rust/crates/mastercoin-mcp/src/lib.rs:190</code></td></tr>
+<tr><td><code>sponsor_addr</code></td><td><code>SocketAddr</code></td><td><code>&quot;127.0.0.1:8090&quot;</code></td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>—</td><td><code>rust/crates/mastercoin-mcp/src/lib.rs:191</code></td></tr>
+<tr><td><code>perps_addr</code></td><td><code>SocketAddr</code></td><td><code>&quot;127.0.0.1:8890&quot;</code></td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>—</td><td><code>rust/crates/mastercoin-mcp/src/lib.rs:192</code></td></tr>
+<tr><td><code>wot_store</code></td><td><code>Option&lt;PathBuf&gt;</code></td><td><code>None</code></td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>—</td><td><code>rust/crates/mastercoin-mcp/src/lib.rs:193</code></td></tr>
+<tr><td><code>socks5_proxy</code></td><td><code>Option&lt;SocketAddr&gt;</code></td><td><code>None</code></td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>—</td><td><code>rust/crates/mastercoin-mcp/src/lib.rs:194</code></td></tr>
+<tr><td><code>wot_mirrors</code></td><td><code>Vec&lt;String&gt;</code></td><td><code>[]</code></td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>—</td><td><code>rust/crates/mastercoin-mcp/src/lib.rs:195</code></td></tr>
+<tr><td><code>approval_audit_log</code></td><td><code>Option&lt;PathBuf&gt;</code></td><td><code>None</code></td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>—</td><td><code>rust/crates/mastercoin-mcp/src/lib.rs:196</code></td></tr>
+<tr><td><code>actor_id</code></td><td><code>String</code></td><td><code>&quot;local-mcp-operator&quot;</code></td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>—</td><td><code>rust/crates/mastercoin-mcp/src/lib.rs:197</code></td></tr>
+<tr><td><code>actor_roles</code></td><td><code>Vec&lt;String&gt;</code></td><td><code>vec![&quot;operator&quot;]</code></td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>—</td><td><code>rust/crates/mastercoin-mcp/src/lib.rs:198</code></td></tr></tbody></table></div>
+<h3 id="mastercoin-sponsor-sponsorpolicy-rustcratesmastercoin-sponsorsrcpolicyrs27"><code>mastercoin-sponsor</code> — <code>SponsorPolicy</code> (<code>rust/crates/mastercoin-sponsor/src/policy.rs:27</code>) <a class="doc-h-anchor" href="#mastercoin-sponsor-sponsorpolicy-rustcratesmastercoin-sponsorsrcpolicyrs27" aria-label="Permalink to mastercoin-sponsor — SponsorPolicy (rust/crates/mastercoin-sponsor/src/policy.rs:27)">#</a></h3>
+<p>Security and budget rules enforced by the gasless fee-sponsor relay.</p>
+<div class="table-scroll"><table><thead><tr><th>Field</th><th>Type</th><th>Default</th><th>Lifecycle Scope</th><th>Sensitivity</th><th>MCP Redaction Guard</th><th>Description</th><th>Source</th></tr></thead><tbody><tr><td><code>allowed_properties</code></td><td><code>Vec&lt;u32&gt;</code></td><td><code>vec![1, 3]</code></td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>Whitelisted Omni property IDs eligible for fee sponsorship (e.g. community stablecoin #3).</td><td><code>rust/crates/mastercoin-sponsor/src/policy.rs:29</code></td></tr>
+<tr><td><code>fee_rate_sat_vb</code></td><td><code>u64</code></td><td><code>5</code></td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>Controlled miner fee rate in sat/vB applied to sponsored transactions.</td><td><code>rust/crates/mastercoin-sponsor/src/policy.rs:31</code></td></tr>
+<tr><td><code>max_sponsor_cost_sats</code></td><td><code>u64</code></td><td><code>5_000</code></td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>Hard ceiling on net satoshis spent by the sponsor per transaction (<code>sponsor_input_sats - sponsor_change_sats</code>). Prevents dust-drain attacks.</td><td><code>rust/crates/mastercoin-sponsor/src/policy.rs:34</code></td></tr>
+<tr><td><code>max_txs_per_sender</code></td><td><code>u32</code></td><td><code>20</code></td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>Maximum sponsored transactions per sender address within <code>window_secs</code>.</td><td><code>rust/crates/mastercoin-sponsor/src/policy.rs:36</code></td></tr>
+<tr><td><code>window_secs</code></td><td><code>u64</code></td><td><code>3_600</code></td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>Sliding rate-limit window duration in seconds.</td><td><code>rust/crates/mastercoin-sponsor/src/policy.rs:38</code></td></tr>
+<tr><td><code>lease_ttl_secs</code></td><td><code>u64</code></td><td><code>120</code></td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>Lease TTL in seconds for two-phase <code>prepare</code> -&gt; <code>finalize</code> handshakes.</td><td><code>rust/crates/mastercoin-sponsor/src/policy.rs:40</code></td></tr>
+<tr><td><code>max_epoch_budget_sats</code></td><td><code>u64</code></td><td><code>500_000</code></td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>Hard pool-wide satoshi budget across all senders within each <code>epoch_secs</code> epoch. Bounds total sponsor drain even under &gt;<code>MAX_TRACKED_SENDERS</code> Sybil address rotation.</td><td><code>rust/crates/mastercoin-sponsor/src/policy.rs:43</code></td></tr>
+<tr><td><code>epoch_secs</code></td><td><code>u64</code></td><td><code>86_400</code></td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>Duration in seconds of each global pool budget epoch.</td><td><code>rust/crates/mastercoin-sponsor/src/policy.rs:45</code></td></tr></tbody></table></div>
+<h3 id="mastercoin-proxy-proxyconfig-rustcratesmastercoin-proxysrcconfigrs114"><code>mastercoin-proxy</code> — <code>ProxyConfig</code> (<code>rust/crates/mastercoin-proxy/src/config.rs:114</code>) <a class="doc-h-anchor" href="#mastercoin-proxy-proxyconfig-rustcratesmastercoin-proxysrcconfigrs114" aria-label="Permalink to mastercoin-proxy — ProxyConfig (rust/crates/mastercoin-proxy/src/config.rs:114)">#</a></h3>
+<div class="table-scroll"><table><thead><tr><th>Field</th><th>Type</th><th>Default</th><th>Lifecycle Scope</th><th>Sensitivity</th><th>MCP Redaction Guard</th><th>Description</th><th>Source</th></tr></thead><tbody><tr><td><code>listen_addr</code></td><td><code>SocketAddr</code></td><td>— (required)</td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>—</td><td><code>rust/crates/mastercoin-proxy/src/config.rs:115</code></td></tr>
+<tr><td><code>behind_tls_proxy</code></td><td><code>bool</code></td><td>— (required)</td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>Must be true to bind a non-loopback address (confirms TLS 1.2+ reverse proxy in front).</td><td><code>rust/crates/mastercoin-proxy/src/config.rs:117</code></td></tr>
+<tr><td><code>backend_addr</code></td><td><code>SocketAddr</code></td><td>— (required)</td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>—</td><td><code>rust/crates/mastercoin-proxy/src/config.rs:118</code></td></tr>
+<tr><td><code>backend_rpc_auth</code></td><td><code>String</code></td><td>— (required; <strong>SECRET</strong>)</td><td><code>static/startup/restart-required</code></td><td><strong>SECRET</strong></td><td>COVERED (<code>rpc_auth</code>)</td><td>Backend RPC credentials (<code>user:pass</code>), loaded from file or env — never defaulted.</td><td><code>rust/crates/mastercoin-proxy/src/config.rs:120</code></td></tr>
+<tr><td><code>keys</code></td><td><code>Vec&lt;KeyEntry&gt;</code></td><td>— (required)</td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>—</td><td><code>rust/crates/mastercoin-proxy/src/config.rs:121</code></td></tr>
+<tr><td><code>limits</code></td><td><code>LimitsConfig</code></td><td>— (required)</td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>—</td><td><code>rust/crates/mastercoin-proxy/src/config.rs:122</code></td></tr>
+<tr><td><code>broadcast</code></td><td><code>BroadcastConfig</code></td><td>— (required)</td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>—</td><td><code>rust/crates/mastercoin-proxy/src/config.rs:123</code></td></tr>
+<tr><td><code>zmq</code></td><td><code>Option&lt;ZmqConfig&gt;</code></td><td>— (required)</td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>—</td><td><code>rust/crates/mastercoin-proxy/src/config.rs:124</code></td></tr></tbody></table></div>
+<h3 id="mastercoin-proxy-limitsconfig-rustcratesmastercoin-proxysrcconfigrs59"><code>mastercoin-proxy</code> — <code>LimitsConfig</code> (<code>rust/crates/mastercoin-proxy/src/config.rs:59</code>) <a class="doc-h-anchor" href="#mastercoin-proxy-limitsconfig-rustcratesmastercoin-proxysrcconfigrs59" aria-label="Permalink to mastercoin-proxy — LimitsConfig (rust/crates/mastercoin-proxy/src/config.rs:59)">#</a></h3>
+<div class="table-scroll"><table><thead><tr><th>Field</th><th>Type</th><th>Default</th><th>Lifecycle Scope</th><th>Sensitivity</th><th>MCP Redaction Guard</th><th>Description</th><th>Source</th></tr></thead><tbody><tr><td><code>request_bytes</code></td><td><code>usize</code></td><td><code>1_048_576</code></td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>Max HTTP request body size in bytes (default 1 MB per OMNILAB-EVAL.md §2(a)).</td><td><code>rust/crates/mastercoin-proxy/src/config.rs:61</code></td></tr>
+<tr><td><code>response_bytes</code></td><td><code>usize</code></td><td><code>8_388_608</code></td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>Max upstream HTTP response body size in bytes (default 8 MB).</td><td><code>rust/crates/mastercoin-proxy/src/config.rs:63</code></td></tr>
+<tr><td><code>deadline_ms</code></td><td><code>u64</code></td><td><code>10_000</code></td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>Per-request read/write deadline in milliseconds (default 10,000 ms).</td><td><code>rust/crates/mastercoin-proxy/src/config.rs:65</code></td></tr>
+<tr><td><code>max_inflight</code></td><td><code>usize</code></td><td><code>64</code></td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>Global concurrent in-flight request cap (default 64).</td><td><code>rust/crates/mastercoin-proxy/src/config.rs:67</code></td></tr>
+<tr><td><code>ip_read_per_min</code></td><td><code>u32</code></td><td><code>600</code></td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>Per-source-IP read quota per minute (default 600).</td><td><code>rust/crates/mastercoin-proxy/src/config.rs:69</code></td></tr>
+<tr><td><code>ip_broadcast_per_min</code></td><td><code>u32</code></td><td><code>60</code></td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>Per-source-IP broadcast quota per minute (default 60).</td><td><code>rust/crates/mastercoin-proxy/src/config.rs:71</code></td></tr></tbody></table></div>
+<h3 id="mastercoin-proxy-broadcastconfig-rustcratesmastercoin-proxysrcconfigrs88"><code>mastercoin-proxy</code> — <code>BroadcastConfig</code> (<code>rust/crates/mastercoin-proxy/src/config.rs:88</code>) <a class="doc-h-anchor" href="#mastercoin-proxy-broadcastconfig-rustcratesmastercoin-proxysrcconfigrs88" aria-label="Permalink to mastercoin-proxy — BroadcastConfig (rust/crates/mastercoin-proxy/src/config.rs:88)">#</a></h3>
+<div class="table-scroll"><table><thead><tr><th>Field</th><th>Type</th><th>Default</th><th>Lifecycle Scope</th><th>Sensitivity</th><th>MCP Redaction Guard</th><th>Description</th><th>Source</th></tr></thead><tbody><tr><td><code>min_fee_rate_sat_vb</code></td><td><code>u64</code></td><td><code>1</code></td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>Minimum fee rate sanity floor in sat/vB (default 1).</td><td><code>rust/crates/mastercoin-proxy/src/config.rs:90</code></td></tr>
+<tr><td><code>max_tx_bytes</code></td><td><code>usize</code></td><td><code>100_000</code></td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>Maximum raw transaction size in bytes (default 100,000).</td><td><code>rust/crates/mastercoin-proxy/src/config.rs:92</code></td></tr></tbody></table></div>
+<h3 id="mastercoin-proxy-zmqconfig-rustcratesmastercoin-proxysrcconfigrs105"><code>mastercoin-proxy</code> — <code>ZmqConfig</code> (<code>rust/crates/mastercoin-proxy/src/config.rs:105</code>) <a class="doc-h-anchor" href="#mastercoin-proxy-zmqconfig-rustcratesmastercoin-proxysrcconfigrs105" aria-label="Permalink to mastercoin-proxy — ZmqConfig (rust/crates/mastercoin-proxy/src/config.rs:105)">#</a></h3>
+<div class="table-scroll"><table><thead><tr><th>Field</th><th>Type</th><th>Default</th><th>Lifecycle Scope</th><th>Sensitivity</th><th>MCP Redaction Guard</th><th>Description</th><th>Source</th></tr></thead><tbody><tr><td><code>upstream_addr</code></td><td><code>SocketAddr</code></td><td>— (required)</td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>—</td><td><code>rust/crates/mastercoin-proxy/src/config.rs:106</code></td></tr>
+<tr><td><code>bind_addr</code></td><td><code>SocketAddr</code></td><td>— (required)</td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>—</td><td><code>rust/crates/mastercoin-proxy/src/config.rs:107</code></td></tr>
+<tr><td><code>max_msg_per_sec</code></td><td><code>u32</code></td><td>— (required)</td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>—</td><td><code>rust/crates/mastercoin-proxy/src/config.rs:108</code></td></tr>
+<tr><td><code>allow_private_non_loopback</code></td><td><code>bool</code></td><td>— (required)</td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>Allow non-loopback bind (e.g. WireGuard interface); never expose on public internet.</td><td><code>rust/crates/mastercoin-proxy/src/config.rs:110</code></td></tr></tbody></table></div>
+<h3 id="mastercoin-proxy-keyentry-rustcratesmastercoin-proxysrcconfigrs15"><code>mastercoin-proxy</code> — <code>KeyEntry</code> (<code>rust/crates/mastercoin-proxy/src/config.rs:15</code>) <a class="doc-h-anchor" href="#mastercoin-proxy-keyentry-rustcratesmastercoin-proxysrcconfigrs15" aria-label="Permalink to mastercoin-proxy — KeyEntry (rust/crates/mastercoin-proxy/src/config.rs:15)">#</a></h3>
+<div class="table-scroll"><table><thead><tr><th>Field</th><th>Type</th><th>Default</th><th>Lifecycle Scope</th><th>Sensitivity</th><th>MCP Redaction Guard</th><th>Description</th><th>Source</th></tr></thead><tbody><tr><td><code>id</code></td><td><code>String</code></td><td>— (required)</td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>—</td><td><code>rust/crates/mastercoin-proxy/src/config.rs:16</code></td></tr>
+<tr><td><code>key_hash</code></td><td><code>[u8; 32]</code></td><td>— (required)</td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>SHA-256 digest of the raw API key (stored hashed at rest).</td><td><code>rust/crates/mastercoin-proxy/src/config.rs:18</code></td></tr>
+<tr><td><code>allow_read</code></td><td><code>bool</code></td><td>— (required)</td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>—</td><td><code>rust/crates/mastercoin-proxy/src/config.rs:19</code></td></tr>
+<tr><td><code>allow_broadcast</code></td><td><code>bool</code></td><td>— (required)</td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>—</td><td><code>rust/crates/mastercoin-proxy/src/config.rs:20</code></td></tr>
+<tr><td><code>read_per_min</code></td><td><code>u32</code></td><td>— (required)</td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>—</td><td><code>rust/crates/mastercoin-proxy/src/config.rs:21</code></td></tr>
+<tr><td><code>broadcast_per_min</code></td><td><code>u32</code></td><td>— (required)</td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>—</td><td><code>rust/crates/mastercoin-proxy/src/config.rs:22</code></td></tr></tbody></table></div>
+<h3 id="mastercoin-shielded-epochflushpolicy-rustcratesmastercoin-shieldedsrcpoolserverrs1699"><code>mastercoin-shielded</code> — <code>EpochFlushPolicy</code> (<code>rust/crates/mastercoin-shielded/src/pool_server.rs:1699</code>) <a class="doc-h-anchor" href="#mastercoin-shielded-epochflushpolicy-rustcratesmastercoin-shieldedsrcpoolserverrs1699" aria-label="Permalink to mastercoin-shielded — EpochFlushPolicy (rust/crates/mastercoin-shielded/src/poolserver.rs:1699)">#</a></h3>
+<p>Privacy-hardening policy governing shuffled epoch batching on [<code>ShieldedPoolServer</code>].</p>
+<div class="table-scroll"><table><thead><tr><th>Field</th><th>Type</th><th>Default</th><th>Lifecycle Scope</th><th>Sensitivity</th><th>MCP Redaction Guard</th><th>Description</th><th>Source</th></tr></thead><tbody><tr><td><code>min_batch_size</code></td><td><code>usize</code></td><td><code>0</code></td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>Minimum number of queued transfers required before an epoch flush proceeds (unless <code>{&quot;force&quot;:true}</code> is explicitly passed by the admin). <code>0</code> disables the floor.</td><td><code>rust/crates/mastercoin-shielded/src/pool_server.rs:1702</code></td></tr>
+<tr><td><code>flush_interval_secs</code></td><td><code>u64</code></td><td><code>0</code></td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>If <code>&gt; 0</code>, automatically flush the epoch every <code>flush_interval_secs</code> seconds whenever at least <code>min_batch_size.max(1)</code> transfers are queued. <code>0</code> disables auto-flushing.</td><td><code>rust/crates/mastercoin-shielded/src/pool_server.rs:1705</code></td></tr>
+<tr><td><code>batch_only</code></td><td><code>bool</code></td><td><code>false</code></td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>When <code>true</code>, <code>POST /v2/transfer</code> (immediate unbatched transfers) is rejected with HTTP 403 so every transfer must enter the shuffled epoch anonymity set via <code>POST /v2/epoch/submit</code>.</td><td><code>rust/crates/mastercoin-shielded/src/pool_server.rs:1708</code></td></tr></tbody></table></div>
+<h3 id="mastercoin-shielded-operatorendpoint-rustcratesmastercoin-shieldedsrcoperatorrs1166"><code>mastercoin-shielded</code> — <code>OperatorEndpoint</code> (<code>rust/crates/mastercoin-shielded/src/operator.rs:1166</code>) <a class="doc-h-anchor" href="#mastercoin-shielded-operatorendpoint-rustcratesmastercoin-shieldedsrcoperatorrs1166" aria-label="Permalink to mastercoin-shielded — OperatorEndpoint (rust/crates/mastercoin-shielded/src/operator.rs:1166)">#</a></h3>
+<p>Endpoint descriptor used by [<code>QuorumCoordinator</code>].</p>
+<div class="table-scroll"><table><thead><tr><th>Field</th><th>Type</th><th>Default</th><th>Lifecycle Scope</th><th>Sensitivity</th><th>MCP Redaction Guard</th><th>Description</th><th>Source</th></tr></thead><tbody><tr><td><code>operator_id</code></td><td><code>String</code></td><td>— (required)</td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>—</td><td><code>rust/crates/mastercoin-shielded/src/operator.rs:1167</code></td></tr>
+<tr><td><code>addr</code></td><td><code>String</code></td><td>— (required)</td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>—</td><td><code>rust/crates/mastercoin-shielded/src/operator.rs:1168</code></td></tr>
+<tr><td><code>pubkey_bytes</code></td><td><code>[u8; 33]</code></td><td>— (required)</td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>—</td><td><code>rust/crates/mastercoin-shielded/src/operator.rs:1169</code></td></tr>
+<tr><td><code>bearer_token_hex</code></td><td><code>String</code></td><td>— (required; <strong>SECRET</strong>)</td><td><code>static/startup/restart-required</code></td><td><strong>SECRET</strong></td><td>COVERED (<code>token_hex</code>)</td><td>—</td><td><code>rust/crates/mastercoin-shielded/src/operator.rs:1170</code></td></tr></tbody></table></div>
+<h3 id="mastercoin-shielded-quorumcoordinator-rustcratesmastercoin-shieldedsrcoperatorrs1175"><code>mastercoin-shielded</code> — <code>QuorumCoordinator</code> (<code>rust/crates/mastercoin-shielded/src/operator.rs:1175</code>) <a class="doc-h-anchor" href="#mastercoin-shielded-quorumcoordinator-rustcratesmastercoin-shieldedsrcoperatorrs1175" aria-label="Permalink to mastercoin-shielded — QuorumCoordinator (rust/crates/mastercoin-shielded/src/operator.rs:1175)">#</a></h3>
+<p>Collects and verifies M-of-N checkpoint signatures from isolated Rust operator daemons (optionally routed over an RFC 1928 SOCKS5/Tor proxy for <code>.onion</code> hidden operators).</p>
+<div class="table-scroll"><table><thead><tr><th>Field</th><th>Type</th><th>Default</th><th>Lifecycle Scope</th><th>Sensitivity</th><th>MCP Redaction Guard</th><th>Description</th><th>Source</th></tr></thead><tbody><tr><td><code>endpoints</code></td><td><code>Vec&lt;OperatorEndpoint&gt;</code></td><td>— (required)</td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>—</td><td><code>rust/crates/mastercoin-shielded/src/operator.rs:1176</code></td></tr>
+<tr><td><code>quorum</code></td><td><code>usize</code></td><td>— (required)</td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>—</td><td><code>rust/crates/mastercoin-shielded/src/operator.rs:1177</code></td></tr>
+<tr><td><code>timeout_ms</code></td><td><code>u64</code></td><td>— (required)</td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>—</td><td><code>rust/crates/mastercoin-shielded/src/operator.rs:1178</code></td></tr>
+<tr><td><code>socks5_proxy</code></td><td><code>Option&lt;String&gt;</code></td><td>— (required)</td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>—</td><td><code>rust/crates/mastercoin-shielded/src/operator.rs:1179</code></td></tr></tbody></table></div>
+<h3 id="mastercoin-shielded-omnirpcclient-rustcratesmastercoin-shieldedsrcl1bridgers99"><code>mastercoin-shielded</code> — <code>OmniRpcClient</code> (<code>rust/crates/mastercoin-shielded/src/l1_bridge.rs:99</code>) <a class="doc-h-anchor" href="#mastercoin-shielded-omnirpcclient-rustcratesmastercoin-shieldedsrcl1bridgers99" aria-label="Permalink to mastercoin-shielded — OmniRpcClient (rust/crates/mastercoin-shielded/src/l1bridge.rs:99)">#</a></h3>
+<p>Zero-dependency HTTP/1.1 JSON-RPC client for <code>omnicored</code> (with optional SOCKS5/Tor).</p>
+<div class="table-scroll"><table><thead><tr><th>Field</th><th>Type</th><th>Default</th><th>Lifecycle Scope</th><th>Sensitivity</th><th>MCP Redaction Guard</th><th>Description</th><th>Source</th></tr></thead><tbody><tr><td><code>endpoint</code></td><td><code>String</code></td><td>— (required)</td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>—</td><td><code>rust/crates/mastercoin-shielded/src/l1_bridge.rs:100</code></td></tr>
+<tr><td><code>basic_auth</code></td><td><code>Option&lt;(String, String)&gt;</code></td><td>— (required; <strong>SECRET</strong>)</td><td><code>static/startup/restart-required</code></td><td><strong>SECRET</strong></td><td>COVERED (<code>basic_auth</code>)</td><td>—</td><td><code>rust/crates/mastercoin-shielded/src/l1_bridge.rs:101</code></td></tr>
+<tr><td><code>socks5_proxy</code></td><td><code>Option&lt;String&gt;</code></td><td>— (required)</td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>—</td><td><code>rust/crates/mastercoin-shielded/src/l1_bridge.rs:102</code></td></tr>
+<tr><td><code>timeout_secs</code></td><td><code>u64</code></td><td>— (required)</td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>—</td><td><code>rust/crates/mastercoin-shielded/src/l1_bridge.rs:103</code></td></tr></tbody></table></div>
+<h3 id="mastercoin-shielded-btcmultisigvaultconfig-rustcratesmastercoin-shieldedsrcl1bridgers4590"><code>mastercoin-shielded</code> — <code>BtcMultisigVaultConfig</code> (<code>rust/crates/mastercoin-shielded/src/l1_bridge.rs:4590</code>) <a class="doc-h-anchor" href="#mastercoin-shielded-btcmultisigvaultconfig-rustcratesmastercoin-shieldedsrcl1bridgers4590" aria-label="Permalink to mastercoin-shielded — BtcMultisigVaultConfig (rust/crates/mastercoin-shielded/src/l1bridge.rs:4590)">#</a></h3>
+<p>Canonical BIP-67 <code>m-of-n</code> (<code>2 &lt;= m &lt;= n &lt;= 15</code>) P2WSH multisig vault holding native Bitcoin (<code>BTC_ASSET_ID = 0</code>) L2 reserves on L1.</p>
+<div class="table-scroll"><table><thead><tr><th>Field</th><th>Type</th><th>Default</th><th>Lifecycle Scope</th><th>Sensitivity</th><th>MCP Redaction Guard</th><th>Description</th><th>Source</th></tr></thead><tbody><tr><td><code>threshold</code></td><td><code>u8</code></td><td>— (required)</td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>—</td><td><code>rust/crates/mastercoin-shielded/src/l1_bridge.rs:4591</code></td></tr>
+<tr><td><code>pubkeys</code></td><td><code>Vec&lt;[u8; 33]&gt;</code></td><td>— (required)</td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>Lexicographically sorted (BIP-67), deduplicated 33-byte compressed SEC1 pubkeys.</td><td><code>rust/crates/mastercoin-shielded/src/l1_bridge.rs:4593</code></td></tr>
+<tr><td><code>network</code></td><td><code>Network</code></td><td>— (required)</td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>—</td><td><code>rust/crates/mastercoin-shielded/src/l1_bridge.rs:4594</code></td></tr></tbody></table></div>
+<h3 id="mastercoin-indexer-serverconfig-rustcratesmastercoin-indexersrcserverrs51"><code>mastercoin-indexer</code> — <code>ServerConfig</code> (<code>rust/crates/mastercoin-indexer/src/server.rs:51</code>) <a class="doc-h-anchor" href="#mastercoin-indexer-serverconfig-rustcratesmastercoin-indexersrcserverrs51" aria-label="Permalink to mastercoin-indexer — ServerConfig (rust/crates/mastercoin-indexer/src/server.rs:51)">#</a></h3>
+<div class="table-scroll"><table><thead><tr><th>Field</th><th>Type</th><th>Default</th><th>Lifecycle Scope</th><th>Sensitivity</th><th>MCP Redaction Guard</th><th>Description</th><th>Source</th></tr></thead><tbody><tr><td><code>listen</code></td><td><code>SocketAddr</code></td><td>— (required)</td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>—</td><td><code>rust/crates/mastercoin-indexer/src/server.rs:52</code></td></tr>
+<tr><td><code>expected_auth</code></td><td><code>Option&lt;String&gt;</code></td><td>— (required; <strong>SECRET</strong>)</td><td><code>static/startup/restart-required</code></td><td><strong>SECRET</strong></td><td>COVERED (<code>expected_auth</code>)</td><td>—</td><td><code>rust/crates/mastercoin-indexer/src/server.rs:53</code></td></tr>
+<tr><td><code>upstream</code></td><td><code>Option&lt;BitcoinRpcClient&gt;</code></td><td>— (required)</td><td><code>static/startup/restart-required</code></td><td>public</td><td>—</td><td>—</td><td><code>rust/crates/mastercoin-indexer/src/server.rs:54</code></td></tr></tbody></table></div>
+<h2 id="4-mcp-secret-redaction-parity-forbiddensecretsubstrings">4. MCP Secret-Redaction Parity (<code>FORBIDDEN_SECRET_SUBSTRINGS</code>) <a class="doc-h-anchor" href="#4-mcp-secret-redaction-parity-forbiddensecretsubstrings" aria-label="Permalink to 4. MCP Secret-Redaction Parity (FORBIDDENSECRETSUBSTRINGS)">#</a></h2>
+<ul><li>Guard source: <code>rust/crates/mastercoin-mcp/src/lib.rs:51</code></li><li><code>FORBIDDEN_SECRET_SUBSTRINGS</code>: <code>preimage</code>, <code>privkey</code>, <code>private_key</code>, <code>secret</code>, <code>mnemonic</code>, <code>seed</code>, <code>wif</code>, <code>xprv</code>, <code>passphrase</code>, <code>password</code>, <code>hors_sk</code>, <code>spend_sk</code>, <code>rpc_pass</code>, <code>api_key</code>, <code>token_hex</code>, <code>rpc_auth</code>, <code>basic_auth</code>, <code>expected_auth</code></li><li><code>ALLOWED_PUBLIC_PREIMAGE_KEYS</code>: <code>txin0_preimage_hex</code>, <code>contains_preimages</code></li></ul>
+<p>All <code>SECRET</code> Rust configuration fields are covered by <code>FORBIDDEN_SECRET_SUBSTRINGS</code>.</p>
+<h2 id="unparsed">UNPARSED <a class="doc-h-anchor" href="#unparsed" aria-label="Permalink to UNPARSED">#</a></h2>
+<p>None. Every C++ <code>-omni*</code> flag and Rust operator configuration struct field was parsed confidently.</p>
+          </div>
+<nav class="doc-pager" aria-label="Adjacent documents">
+      <a class="doc-pager-link" href="/docs/explorer-integration.html"><span class="doc-pager-label">← Previous</span><span class="doc-pager-title">Explorer Integration Guide</span></a>
+      <a class="doc-pager-link doc-pager-next" href="/docs/signet-pq-try-it.html"><span class="doc-pager-label">Next →</span><span class="doc-pager-title">Try Post-Quantum Signet</span></a>
+    </nav>
+        </article>
+<aside class="doc-toc" aria-label="On this page"><p class="doc-toc-title">On this page</p><ul><li><a href="#1-c-consensus-authority-override-flags-omni">1. C++ Consensus-Authority Override Flags (-omni)</a></li>
+<li><a href="#2-c-general-daemon-flags-omni">2. C++ General Daemon Flags (-omni)</a></li>
+<li><a href="#3-rust-service-configuration-structs">3. Rust Service Configuration Structs</a></li>
+<li><a href="#mastercoin-mcp-mcpconfig-rustcratesmastercoin-mcpsrclibrs173" class="doc-toc-h3">mastercoin-mcp — McpConfig (rust/crates/mastercoin-mcp/src/lib.rs:173)</a></li>
+<li><a href="#mastercoin-sponsor-sponsorpolicy-rustcratesmastercoin-sponsorsrcpolicyrs27" class="doc-toc-h3">mastercoin-sponsor — SponsorPolicy (rust/crates/mastercoin-sponsor/src/policy.rs:27)</a></li>
+<li><a href="#mastercoin-proxy-proxyconfig-rustcratesmastercoin-proxysrcconfigrs114" class="doc-toc-h3">mastercoin-proxy — ProxyConfig (rust/crates/mastercoin-proxy/src/config.rs:114)</a></li>
+<li><a href="#mastercoin-proxy-limitsconfig-rustcratesmastercoin-proxysrcconfigrs59" class="doc-toc-h3">mastercoin-proxy — LimitsConfig (rust/crates/mastercoin-proxy/src/config.rs:59)</a></li>
+<li><a href="#mastercoin-proxy-broadcastconfig-rustcratesmastercoin-proxysrcconfigrs88" class="doc-toc-h3">mastercoin-proxy — BroadcastConfig (rust/crates/mastercoin-proxy/src/config.rs:88)</a></li>
+<li><a href="#mastercoin-proxy-zmqconfig-rustcratesmastercoin-proxysrcconfigrs105" class="doc-toc-h3">mastercoin-proxy — ZmqConfig (rust/crates/mastercoin-proxy/src/config.rs:105)</a></li>
+<li><a href="#mastercoin-proxy-keyentry-rustcratesmastercoin-proxysrcconfigrs15" class="doc-toc-h3">mastercoin-proxy — KeyEntry (rust/crates/mastercoin-proxy/src/config.rs:15)</a></li>
+<li><a href="#mastercoin-shielded-epochflushpolicy-rustcratesmastercoin-shieldedsrcpoolserverrs1699" class="doc-toc-h3">mastercoin-shielded — EpochFlushPolicy (rust/crates/mastercoin-shielded/src/poolserver.rs:1699)</a></li>
+<li><a href="#mastercoin-shielded-operatorendpoint-rustcratesmastercoin-shieldedsrcoperatorrs1166" class="doc-toc-h3">mastercoin-shielded — OperatorEndpoint (rust/crates/mastercoin-shielded/src/operator.rs:1166)</a></li>
+<li><a href="#mastercoin-shielded-quorumcoordinator-rustcratesmastercoin-shieldedsrcoperatorrs1175" class="doc-toc-h3">mastercoin-shielded — QuorumCoordinator (rust/crates/mastercoin-shielded/src/operator.rs:1175)</a></li>
+<li><a href="#mastercoin-shielded-omnirpcclient-rustcratesmastercoin-shieldedsrcl1bridgers99" class="doc-toc-h3">mastercoin-shielded — OmniRpcClient (rust/crates/mastercoin-shielded/src/l1bridge.rs:99)</a></li>
+<li><a href="#mastercoin-shielded-btcmultisigvaultconfig-rustcratesmastercoin-shieldedsrcl1bridgers4590" class="doc-toc-h3">mastercoin-shielded — BtcMultisigVaultConfig (rust/crates/mastercoin-shielded/src/l1bridge.rs:4590)</a></li>
+<li><a href="#mastercoin-indexer-serverconfig-rustcratesmastercoin-indexersrcserverrs51" class="doc-toc-h3">mastercoin-indexer — ServerConfig (rust/crates/mastercoin-indexer/src/server.rs:51)</a></li>
+<li><a href="#4-mcp-secret-redaction-parity-forbiddensecretsubstrings">4. MCP Secret-Redaction Parity (FORBIDDENSECRETSUBSTRINGS)</a></li>
+<li><a href="#unparsed">UNPARSED</a></li></ul></aside>
+      </div>
+    </div>
+  </main>
+<footer>
+    <div class="container">
+      <div class="footer-grid">
+        <div>
+          <div class="brand footer-brand">
+            <span class="brand-mark"><img src="/logo.svg" alt="Mastercoin emblem" width="28" height="28" /></span>
+            <span>Mastercoin</span>
+          </div>
+          <p class="footer-copy">
+            Bitcoin's original token protocol (founded 2013, formerly Omni Layer). Maintained in the open with MIT-licensed C++ consensus and zero-dependency Rust tooling.
+          </p>
+          <div class="footer-social">
+            <a class="footer-social-link" href="https://github.com/mastercoin-MSC" target="_blank" rel="noopener" aria-label="Mastercoin on GitHub">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M12 .5a12 12 0 0 0-3.79 23.39c.6.11.82-.26.82-.58v-2.04c-3.34.73-4.04-1.61-4.04-1.61-.55-1.39-1.34-1.76-1.34-1.76-1.09-.75.08-.73.08-.73 1.2.09 1.84 1.24 1.84 1.24 1.07 1.84 2.81 1.31 3.5 1 .11-.78.42-1.31.76-1.61-2.66-.3-5.47-1.33-5.47-5.93 0-1.31.47-2.38 1.24-3.22-.13-.3-.54-1.52.12-3.18 0 0 1.01-.32 3.3 1.23a11.5 11.5 0 0 1 6 0c2.29-1.55 3.3-1.23 3.3-1.23.66 1.66.25 2.88.12 3.18.77.84 1.24 1.91 1.24 3.22 0 4.61-2.81 5.63-5.48 5.92.43.37.81 1.1.81 2.22v3.29c0 .32.22.7.82.58A12 12 0 0 0 12 .5z"/></svg>
+            </a>
+            <a class="footer-social-link" href="https://discord.gg/MDj3gHpMA9" target="_blank" rel="noopener" aria-label="Mastercoin Discord">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M20.32 4.37A19.8 19.8 0 0 0 15.43 2.85a.07.07 0 0 0-.08.04c-.21.38-.44.87-.61 1.25a18.3 18.3 0 0 0-5.49 0 12.6 12.6 0 0 0-.62-1.25.08.08 0 0 0-.08-.04A19.7 19.7 0 0 0 3.68 4.37a.07.07 0 0 0-.03.03C.53 9.05-.32 13.58.1 18.06a.08.08 0 0 0 .03.06 19.9 19.9 0 0 0 5.99 3.03.08.08 0 0 0 .08-.03c.46-.63.87-1.3 1.23-1.99a.08.08 0 0 0-.04-.11 13.1 13.1 0 0 1-1.87-.89.08.08 0 0 1-.01-.13c.13-.09.25-.19.37-.29a.07.07 0 0 1 .08-.01c3.93 1.79 8.18 1.79 12.06 0a.07.07 0 0 1 .08.01c.12.1.25.2.37.29a.08.08 0 0 1-.01.13c-.6.35-1.22.64-1.87.89a.08.08 0 0 0-.04.11c.36.7.77 1.36 1.22 1.99a.08.08 0 0 0 .08.03 19.8 19.8 0 0 0 6-3.03.08.08 0 0 0 .03-.06c.5-5.18-.84-9.68-3.55-13.66a.06.06 0 0 0-.03-.03zM8.02 15.33c-1.18 0-2.16-1.08-2.16-2.42 0-1.33.96-2.42 2.16-2.42 1.21 0 2.18 1.1 2.16 2.42 0 1.34-.96 2.42-2.16 2.42zm7.97 0c-1.18 0-2.16-1.08-2.16-2.42 0-1.33.96-2.42 2.16-2.42 1.21 0 2.18 1.1 2.16 2.42 0 1.34-.95 2.42-2.16 2.42z"/></svg>
+            </a>
+          </div>
+        </div>
+        <div class="footer-cols">
+          <div class="footer-col">
+            <h4>Site</h4>
+            <a href="/docs/">Docs &amp; Specs</a>
+            <a href="/updates/">Updates</a>
+            <a href="/download.html">Download</a>
+            <a href="/security.html">Security &amp; PGP</a>
+            <a href="/status.html">Live Status</a>
+          </div>
+          <div class="footer-col">
+            <h4>Build</h4>
+            <a href="/contribute.html">Contribute</a>
+            <a href="/integrate.html">Integrate</a>
+            <a href="/contributors.html">Hall of Contributors</a>
+            <a href="https://github.com/mastercoin-MSC/mastercoin-core" target="_blank" rel="noopener">GitHub</a>
+            <a href="https://github.com/mastercoin-MSC/mastercoin-core/releases" target="_blank" rel="noopener">Releases</a>
+          </div>
+          <div class="footer-col">
+            <h4>Live Apps</h4>
+            <a href="https://wallet.mastercoin.org/">Web Wallet</a>
+            <a href="https://signet.mastercoin.org/">Signet Verifier</a>
+            <a href="https://faucet.mastercoin.org/">Signet Faucet</a>
+            <a href="https://records-demo.mastercoin.org/">Records Demo</a>
+            <a href="/updates/feed.xml">Atom Feed</a>
+          </div>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span>© 2013–2027 Mastercoin Core contributors · MIT License · Zero analytics or trackers.</span>
+        <a href="#top">Back to top ↑</a>
+      </div>
+    </div>
+  </footer>
+  <script src="/updates/theme.js?v=20270102c"></script>
+  <script src="/ux.js?v=20270102d"></script>
+  <script src="/docs/docs.js?v=20270102d"></script>
+</body>
+</html>

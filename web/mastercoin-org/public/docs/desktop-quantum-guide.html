@@ -1,0 +1,301 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Desktop, Privacy &amp; QSB Guide — Mastercoin Docs</title>
+  <meta name="description" content="User guide for Mastercoin-Qt, 0-Download Light Mode, shielded tabs, and quantum-safe vaults." />
+  <meta name="theme-color" content="#005b99" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="referrer" content="no-referrer" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'" />
+  <script src="/theme-init.js"></script>
+  <link rel="canonical" href="https://mastercoin.org/docs/desktop-quantum-guide.html" />
+  <meta property="og:type" content="article" />
+  <meta property="og:site_name" content="Mastercoin" />
+  <meta property="og:title" content="Desktop, Privacy &amp; QSB Guide — Mastercoin Docs" />
+  <meta property="og:description" content="User guide for Mastercoin-Qt, 0-Download Light Mode, shielded tabs, and quantum-safe vaults." />
+  <meta property="og:url" content="https://mastercoin.org/docs/desktop-quantum-guide.html" />
+  <meta property="og:image" content="https://mastercoin.org/og/docs.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Desktop, Privacy &amp; QSB Guide — Mastercoin Docs" />
+  <meta name="twitter:description" content="User guide for Mastercoin-Qt, 0-Download Light Mode, shielded tabs, and quantum-safe vaults." />
+  <meta name="twitter:image" content="https://mastercoin.org/og/docs.png" />
+  <link rel="alternate" type="application/atom+xml" title="Mastercoin Updates" href="/updates/feed.xml" />
+  <link rel="apple-touch-icon" href="/logo-256.png" />
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="/styles.css?v=20270102c" />
+  <link rel="stylesheet" href="/docs/docs.css?v=20270102d" />
+</head>
+<body>
+<header class="nav-wrap">
+    <div class="container">
+      <nav class="nav" aria-label="Primary navigation">
+        <a class="brand" href="/">
+          <span class="brand-mark"><img src="/logo.svg" alt="Mastercoin emblem" width="32" height="32" /></span>
+          <span>Mastercoin</span>
+        </a>
+        <div class="nav-links">
+          <a href="/docs/" aria-current="page">Docs</a>
+          <a href="/updates/">Updates</a>
+          <a href="/download.html">Download</a>
+          <a href="/security.html">Security</a>
+          <a href="/contribute.html">Contribute</a>
+          <a href="https://signet.mastercoin.org/">Signet</a>
+        </div>
+        <div class="nav-actions">
+          <button type="button" class="icon-btn" id="btn-theme" aria-label="Switch color theme" title="Switch color theme">
+            <svg class="icon-sun" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4"></circle>
+              <path d="M12 2.5v2M12 19.5v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2.5 12h2M19.5 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+            </svg>
+            <svg class="icon-moon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true">
+              <path d="M15.2 3.2A8.8 8.8 0 1 0 20.8 15 7 7 0 0 1 15.2 3.2z"></path>
+            </svg>
+          </button>
+          <a class="btn btn-primary btn-wallet-nav" href="https://wallet.mastercoin.org/">Open Wallet</a>
+          <button type="button" class="icon-btn menu-toggle" id="btn-menu" aria-label="Toggle menu" aria-expanded="false" aria-controls="mobile-drawer">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+              <path d="M4 7h16M4 12h16M4 17h16"></path>
+            </svg>
+          </button>
+        </div>
+      </nav>
+    </div>
+    <div class="mobile-drawer" id="mobile-drawer">
+      <a href="/">Overview</a>
+      <a href="/docs/">Docs &amp; Specs</a>
+      <a href="/updates/">Updates</a>
+      <a href="/download.html">Download</a>
+      <a href="/security.html">Security &amp; PGP</a>
+      <a href="/integrate.html">Integrate</a>
+      <a href="/contribute.html">Contribute</a>
+      <a href="/contributors.html">Hall of Contributors</a>
+      <a href="/status.html">Live Status</a>
+      <span class="mobile-drawer-sep">Apps &amp; Live Networks</span>
+      <a href="https://wallet.mastercoin.org/">Web Wallet →</a>
+      <a href="https://faucet.mastercoin.org/">Signet Faucet →</a>
+      <a href="https://signet.mastercoin.org/">Signet Verifier →</a>
+      <a href="https://records-demo.mastercoin.org/">Record Vault Demo →</a>
+    </div>
+  </header>
+  <main id="top">
+    <div class="container doc-container">
+      <div class="doc-layout">
+<aside class="doc-sidebar" aria-label="All documentation"><p class="doc-toc-title">All Docs (27)</p><div class="doc-nav-group"><p class="doc-nav-cat">Protocol &amp; Consensus</p><ul><li><a href="/docs/mastercoin-spec.html">Mastercoin Protocol Specification</a></li>
+<li><a href="/docs/address-formats.html">Address Formats</a></li>
+<li><a href="/docs/unified-msc1.html">Unified msc1 Address Spec</a></li>
+<li><a href="/docs/fees.html">Fee Model &amp; Dust Physics</a></li>
+<li><a href="/docs/feature-gates.html">Feature Gate Inventory</a></li>
+<li><a href="/docs/whitepaper-audit.html">Whitepaper Audit</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Privacy &amp; Post-Quantum</p><ul><li><a href="/docs/privacy-foundation.html">Privacy Foundation</a></li>
+<li><a href="/docs/stark-private-transfer.html">Plonky3 STARK Private Transfers</a></li>
+<li><a href="/docs/qsb-adoption.html">Quantum-Safe Bitcoin (QSB) Adoption</a></li>
+<li><a href="/docs/pqsb-segwit.html">PQSB-SegWit Design</a></li>
+<li><a href="/docs/hash-only-crypto.html">Hash-Only Crypto Resilience</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Roadmap, Pegs &amp; Commerce</p><ul><li><a href="/docs/revival-roadmap.html">Revival Roadmap</a></li>
+<li><a href="/docs/commerce-primitives.html">Commerce Primitives</a></li>
+<li><a href="/docs/peg-design.html">Pegged Currencies Design</a></li>
+<li><a href="/docs/l1-anchor-spec.html">L1 Anchor Specification</a></li>
+<li><a href="/docs/bitvm-bridge.html">BitVM Bridge Profile</a></li>
+<li><a href="/docs/clearinghouse-private-link.html">Clearinghouse &amp; Private Linking</a></li>
+<li><a href="/docs/cost-model.html">Transfer Cost Model</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Guides &amp; Security</p><ul><li><a href="/docs/issuer-quickstart.html">Issuer Quickstart</a></li>
+<li><a href="/docs/desktop-quantum-guide.html" aria-current="page">Desktop, Privacy &amp; QSB Guide</a></li>
+<li><a href="/docs/explorer-integration.html">Explorer Integration Guide</a></li>
+<li><a href="/docs/operator-config.html">Operator Configuration Inventory</a></li>
+<li><a href="/docs/signet-pq-try-it.html">Try Post-Quantum Signet</a></li>
+<li><a href="/docs/verify-milestones.html">Verify Milestones</a></li>
+<li><a href="/docs/reproducible-build.html">Reproducible Builds (Guix)</a></li>
+<li><a href="/docs/security-review-checklist.html">Security Review Checklist</a></li>
+<li><a href="/docs/first-pr.html">Your First PR</a></li></ul></div></aside>
+        <article class="doc-article">
+          <nav class="doc-crumb" aria-label="Breadcrumb">
+            <a href="/">mastercoin.org</a><span>/</span><a href="/docs/">Docs</a><span>/</span><span>Guides &amp; Security</span>
+          </nav>
+          <div class="doc-meta-bar">
+            <span><strong>Guides &amp; Security</strong></span>
+            <span>~6 min read</span>
+            <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/DESKTOP-AND-QUANTUM-GUIDE.md" target="_blank" rel="noopener">Source on GitHub →</a>
+          </div>
+<div class="doc-mobile-controls"><details class="doc-mobile-drawer doc-mobile-toc"><summary>On this page (11)</summary><div class="doc-mobile-panel"><ul><li><a href="#1-choose-your-setup-full-node-vs-zero-sync-light-mode">1. Choose Your Setup (Full Node vs. Zero-Sync Light Mode)</a></li>
+<li><a href="#one-click-start-zero-terminal-config" class="doc-toc-h3">One-Click Start (Zero Terminal Config)</a></li>
+<li><a href="#2-unified-contact-book-no-more-address-juggling">2. Unified Contact Book (No More Address Juggling)</a></li>
+<li><a href="#3-public-vs-private-programmable-sends">3. Public vs. Private &amp; Programmable Sends</a></li>
+<li><a href="#built-in-safety-guardrails" class="doc-toc-h3">Built-In Safety Guardrails</a></li>
+<li><a href="#4-step-by-step-how-to-make-a-quantum-safe-bitcoin-qsb-spend">4. Step-by-Step: How to Make a Quantum-Safe Bitcoin (QSB) Spend</a></li>
+<li><a href="#step-1-pick-your-gpu-option" class="doc-toc-h3">Step 1 — Pick Your GPU Option</a></li>
+<li><a href="#step-2-export-audit-your-public-only-grind-bundle" class="doc-toc-h3">Step 2 — Export &amp; Audit Your Public-Only Grind Bundle</a></li>
+<li><a href="#step-3-run-the-gpu-grind-single-provider-or-combined-mixed-fleet" class="doc-toc-h3">Step 3 — Run the GPU Grind (Single Provider OR Combined Mixed Fleet)</a></li>
+<li><a href="#step-4-verify-sign-locally" class="doc-toc-h3">Step 4 — Verify &amp; Sign Locally</a></li>
+<li><a href="#5-mainnet-today-at-rest-quantum-hygiene-hash-only-recovery-binding-mcqr">5. Mainnet Today: At-Rest Quantum Hygiene &amp; Hash-Only Recovery Binding (MCQR)</a></li></ul></div></details><details class="doc-mobile-drawer doc-mobile-browse"><summary>Browse all 27 docs</summary><div class="doc-mobile-panel"><div class="doc-nav-group"><p class="doc-nav-cat">Protocol &amp; Consensus</p><ul><li><a href="/docs/mastercoin-spec.html">Mastercoin Protocol Specification</a></li>
+<li><a href="/docs/address-formats.html">Address Formats</a></li>
+<li><a href="/docs/unified-msc1.html">Unified msc1 Address Spec</a></li>
+<li><a href="/docs/fees.html">Fee Model &amp; Dust Physics</a></li>
+<li><a href="/docs/feature-gates.html">Feature Gate Inventory</a></li>
+<li><a href="/docs/whitepaper-audit.html">Whitepaper Audit</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Privacy &amp; Post-Quantum</p><ul><li><a href="/docs/privacy-foundation.html">Privacy Foundation</a></li>
+<li><a href="/docs/stark-private-transfer.html">Plonky3 STARK Private Transfers</a></li>
+<li><a href="/docs/qsb-adoption.html">Quantum-Safe Bitcoin (QSB) Adoption</a></li>
+<li><a href="/docs/pqsb-segwit.html">PQSB-SegWit Design</a></li>
+<li><a href="/docs/hash-only-crypto.html">Hash-Only Crypto Resilience</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Roadmap, Pegs &amp; Commerce</p><ul><li><a href="/docs/revival-roadmap.html">Revival Roadmap</a></li>
+<li><a href="/docs/commerce-primitives.html">Commerce Primitives</a></li>
+<li><a href="/docs/peg-design.html">Pegged Currencies Design</a></li>
+<li><a href="/docs/l1-anchor-spec.html">L1 Anchor Specification</a></li>
+<li><a href="/docs/bitvm-bridge.html">BitVM Bridge Profile</a></li>
+<li><a href="/docs/clearinghouse-private-link.html">Clearinghouse &amp; Private Linking</a></li>
+<li><a href="/docs/cost-model.html">Transfer Cost Model</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Guides &amp; Security</p><ul><li><a href="/docs/issuer-quickstart.html">Issuer Quickstart</a></li>
+<li><a href="/docs/desktop-quantum-guide.html" aria-current="page">Desktop, Privacy &amp; QSB Guide</a></li>
+<li><a href="/docs/explorer-integration.html">Explorer Integration Guide</a></li>
+<li><a href="/docs/operator-config.html">Operator Configuration Inventory</a></li>
+<li><a href="/docs/signet-pq-try-it.html">Try Post-Quantum Signet</a></li>
+<li><a href="/docs/verify-milestones.html">Verify Milestones</a></li>
+<li><a href="/docs/reproducible-build.html">Reproducible Builds (Guix)</a></li>
+<li><a href="/docs/security-review-checklist.html">Security Review Checklist</a></li>
+<li><a href="/docs/first-pr.html">Your First PR</a></li></ul></div></div></details></div>
+          <div class="doc-body">
+<h1 id="mastercoin-desktop-privacy-quantum-safe-bitcoin-qsb-user-guide">Mastercoin Desktop, Privacy &amp; Quantum-Safe Bitcoin (QSB) User Guide</h1>
+<p>Mastercoin Core gives you full control over <strong>privacy</strong>, <strong>fees</strong>, and <strong>quantum safety</strong> on every transaction — without forcing you to download 600+ GB of blockchain data unless you want to run a full node.</p>
+<hr />
+<h2 id="1-choose-your-setup-full-node-vs-zero-sync-light-mode">1. Choose Your Setup (Full Node vs. Zero-Sync Light Mode) <a class="doc-h-anchor" href="#1-choose-your-setup-full-node-vs-zero-sync-light-mode" aria-label="Permalink to 1. Choose Your Setup (Full Node vs. Zero-Sync Light Mode)">#</a></h2>
+<div class="table-scroll"><table><thead><tr><th>Setup</th><th>Full Blockchain Required?</th><th>Best For</th></tr></thead><tbody><tr><td><strong>Mastercoin-Qt (<code>mastercoin-qt</code>)</strong></td><td>Yes (<code>-prune=2000</code> caps disk to ~2 GB)</td><td>Sovereign verification, token issuers, auditors, and local QSB wallet RPCs</td></tr>
+<tr><td><strong>Mastercoin Desktop (<code>mastercoin-desktop --managed --open</code>)</strong></td><td><strong>No (0 GB sync, instant start)</strong></td><td>Everyday users who want a modern dark-mode UI, 1-click Shielded daemon startup, and non-custodial light mode via <code>mastercoin-proxy</code></td></tr></tbody></table></div>
+<h3 id="one-click-start-zero-terminal-config">One-Click Start (Zero Terminal Config) <a class="doc-h-anchor" href="#one-click-start-zero-terminal-config" aria-label="Permalink to One-Click Start (Zero Terminal Config)">#</a></h3>
+<ul><li><strong>Mastercoin Desktop:</strong> Run <code>mastercoin-desktop --managed --open</code> (auto-generates a 256-bit loopback Bearer token, launches <code>mastercoin-shielded-wallet</code> locally, and opens the UI at <code>http://127.0.0.1:8080</code>).</li><li><strong>Mastercoin-Qt:</strong> Run <code>./mastercoin-qt</code> (backward-compatible alias: <code>omnicore-qt</code>), open the <strong>Shielded</strong> tab (<code>Alt+8</code>), and click <strong>Start Local Daemon</strong> — it locates the sibling <code>mastercoin-shielded-wallet</code> binary, auto-generates a 256-bit loopback token, and connects automatically.</li></ul>
+<hr />
+<h2 id="2-unified-contact-book-no-more-address-juggling">2. Unified Contact Book (No More Address Juggling) <a class="doc-h-anchor" href="#2-unified-contact-book-no-more-address-juggling" aria-label="Permalink to 2. Unified Contact Book (No More Address Juggling)">#</a></h2>
+<p>Every person in Mastercoin can have up to three single-string address rails (no JSON needed):</p>
+<ol><li><strong>Public L1 (<code>1...</code> / <code>3...</code> / <code>bc1...</code>)</strong> — standard Bitcoin/Mastercoin address.</li><li><strong>Shielded Hybrid-PQ (<code>msc1...</code>)</strong> — universal single-string checksummed unified address encoding <code>(spend_pk, x25519_pk, mlkem768_ek)</code> for private, post-quantum encrypted transfers across Mastercoin Desktop, Mastercoin-Qt, and CLI.</li><li><strong>Quantum-Safe L1 (<code>qs1...</code> / <code>qst1...</code> + shareable <code>qsb1...</code> / <code>qsbt1...</code> payment code)</strong> — QSB Config A bare-script address &amp; checksummed payment code.</li></ol>
+<p>In <strong>Mastercoin Desktop → Contacts</strong>, save all three rails under one name (e.g. <em>Alice</em> or <em>David</em>). When you pick that contact in <strong>Send Studio</strong>, the app automatically fills the right address for whichever rail you choose — and you can copy/share a <code>.msc-contact.json</code> card in one click.</p>
+<hr />
+<h2 id="3-public-vs-private-programmable-sends">3. Public vs. Private &amp; Programmable Sends <a class="doc-h-anchor" href="#3-public-vs-private-programmable-sends" aria-label="Permalink to 3. Public vs. Private &amp; Programmable Sends">#</a></h2>
+<p>Open <strong>Mastercoin Desktop → Send Studio</strong> to choose your rail and inspect the <strong>Live Pre-Send Security &amp; Cost Receipt</strong> before signing:</p>
+<div class="table-scroll"><table><thead><tr><th>Rail</th><th>Visibility</th><th>Quantum Protection</th><th>Typical User Cost</th></tr></thead><tbody><tr><td><strong>Private &amp; Post-Quantum</strong> <em>(Default)</em></td><td>Hidden (sender, receiver, amount, asset &amp; memo)</td><td><strong>ML-KEM-768 + X25519</strong> (harvest-now-decrypt-later safe, <strong>no GPU needed</strong>)</td><td><strong>0 sat on L1</strong> (<code>0 vB</code>)</td></tr>
+<tr><td><strong>Quantum-Safe L1 (QSB)</strong> <em>(Signet/Testnet)</em></td><td>Public on Bitcoin L1</td><td><strong>QSB Config A HORS</strong> (quantum-safe L1 spend authorization)</td><td>L1 fee + ~\$0.15–\$5 GPU grind</td></tr>
+<tr><td><strong>Gasless Community Dollar</strong></td><td>Public on Bitcoin L1</td><td>Classical ECDSA</td><td><strong>0 sat user BTC</strong> (paid by <code>mastercoin-sponsor</code>)</td></tr>
+<tr><td><strong>Public L1 Mastercoin</strong></td><td>Public on Bitcoin L1</td><td>Classical ECDSA</td><td>~197 vB × fee rate + 1,638 sat dust</td></tr></tbody></table></div>
+<h3 id="built-in-safety-guardrails">Built-In Safety Guardrails <a class="doc-h-anchor" href="#built-in-safety-guardrails" aria-label="Permalink to Built-In Safety Guardrails">#</a></h3>
+<ul><li><strong>Require Quantum-Safe toggle:</strong> Locks out classical ECDSA rails automatically so you can't accidentally send an unprotected transfer.</li><li><strong>Privacy Downgrade Warning:</strong> Warns you automatically whenever you move funds from a Shielded note onto a Public L1 rail.</li><li><strong>Selective Disclosure:</strong> Keep Shielded transfers <strong>Fully Private</strong>, or export a <strong>Read-Only Incoming Auditor View Key</strong> (lets an auditor verify incoming amounts/memos without any spend authority).</li></ul>
+<hr />
+<h2 id="4-step-by-step-how-to-make-a-quantum-safe-bitcoin-qsb-spend">4. Step-by-Step: How to Make a Quantum-Safe Bitcoin (QSB) Spend <a class="doc-h-anchor" href="#4-step-by-step-how-to-make-a-quantum-safe-bitcoin-qsb-spend" aria-label="Permalink to 4. Step-by-Step: How to Make a Quantum-Safe Bitcoin (QSB) Spend">#</a></h2>
+<blockquote><p><strong>Receiving</strong> to a <code>qs1...</code> / <code>qst1...</code> QSB address is <strong>instant (0 GPU)</strong>. You only need a GPU when <strong>spending</strong> a QSB UTXO, and <strong>no cloud GPU ever sees your private keys</strong> — it only searches for a public <code>nLockTime</code> nonce over the unsigned transaction template.</p></blockquote>
+<p>Open <strong>Mastercoin Desktop → Quantum Wizard</strong> and follow the 4 guided steps:</p>
+<h3 id="step-1-pick-your-gpu-option">Step 1 — Pick Your GPU Option <a class="doc-h-anchor" href="#step-1-pick-your-gpu-option" aria-label="Permalink to Step 1 — Pick Your GPU Option">#</a></h3>
+<div class="table-scroll"><table><thead><tr><th>GPU Option</th><th>Estimated Time (Config A, ~6.1×10¹³ hashes)</th><th>Est. Cost</th><th>Privacy</th></tr></thead><tbody><tr><td><strong>Local RTX 4060</strong></td><td>~1 – 3 days</td><td>\$0.00</td><td><strong>Maximum</strong> (100% offline)</td></tr>
+<tr><td><strong>Local RTX 4090</strong></td><td>~6 – 12 hours</td><td>\$0.00</td><td><strong>Maximum</strong> (100% offline)</td></tr>
+<tr><td><strong>Morpheus / Lumerin</strong></td><td>~45 min – 2 hours</td><td>~\$0.15 – \$2.00</td><td><strong>High</strong> (decentralized, no Google login)</td></tr>
+<tr><td><strong>RunPod / Vast.ai (8× 4090 / 4× H100)</strong></td><td>~45 min – 2 hours</td><td>~\$2.00 – \$5.00</td><td><strong>Medium-High</strong> (ephemeral pod, no Google login)</td></tr>
+<tr><td><strong>Google Colab</strong></td><td>Free T4: test-only (disconnects) · Pro L4: ~14–34h · Pro+ A100: ~7–17h</td><td>Free – Colab Pro+</td><td><strong>Standard</strong> (zero private keys ever touch Google)</td></tr>
+<tr><td><strong>Mixed Fleet (Combine Any of the Above + Friends)</strong></td><td>Linear speedup across all GPUs + parallel Round 1 &amp; Round 2</td><td>Mix &amp; match</td><td><strong>Zero private keys leave your wallet</strong> (<code>fleet plan</code> + <code>checkpoint merge</code>)</td></tr></tbody></table></div>
+<h3 id="step-2-export-audit-your-public-only-grind-bundle">Step 2 — Export &amp; Audit Your Public-Only Grind Bundle <a class="doc-h-anchor" href="#step-2-export-audit-your-public-only-grind-bundle" aria-label="Permalink to Step 2 — Export &amp; Audit Your Public-Only Grind Bundle">#</a></h3>
+<p>Export the public-only job from your local node:</p>
+<div class="doc-code-wrap"><div class="doc-code-lang">sh</div><pre><code>python3 contrib/mastercoin/qsb/qsb_signet_grind.py prepare \
+  --txid &lt;FUNDING_TXID&gt; --vout &lt;VOUT&gt; --destination &lt;DEST_ADDR&gt; \
+  --out grind_bundle.json</code></pre></div>
+<p>Paste <code>grind_bundle.json</code> into <strong>Quantum Wizard → Step 2</strong> and click <strong>Audit Bundle</strong>. Mastercoin Desktop scans every key and displays a green <strong>SAFE: ZERO PRIVATE KEYS DETECTED</strong> badge (or triggers a hard <strong>SECURITY STOP</strong> if any secret key is present).</p>
+<h3 id="step-3-run-the-gpu-grind-single-provider-or-combined-mixed-fleet">Step 3 — Run the GPU Grind (Single Provider OR Combined Mixed Fleet) <a class="doc-h-anchor" href="#step-3-run-the-gpu-grind-single-provider-or-combined-mixed-fleet" aria-label="Permalink to Step 3 — Run the GPU Grind (Single Provider OR Combined Mixed Fleet)">#</a></h3>
+<p>Generate your compact <code>QSB1:...</code> token, 1-liner, or a <strong>1-command mixed-GPU fleet plan</strong> spanning local GPUs, RunPod/Vast.ai, Colab, Morpheus, and collaborators:</p>
+<div class="doc-code-wrap"><div class="doc-code-lang">sh</div><pre><code># Combine multiple GPUs/providers/people on ONE grind (non-overlapping ranges + parallel Round 1/2):
+python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py fleet plan \
+  --bundle grind_bundle.json \
+  --workers &quot;local:rtx4090:2,runpod:8x4090:8,colab:a100:2,peer:friend-4060:1&quot;
+
+# Or pick a single provider:
+python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py export-paste --bundle grind_bundle.json --provider colab
+python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py export-paste --bundle grind_bundle.json --provider runpod
+python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py export-paste --bundle grind_bundle.json --provider morpheus</code></pre></div>
+<p>For Google Colab, click <strong>Open in Colab</strong> inside the Quantum Wizard (or in <code>contrib/mastercoin/qsb/README.md</code>) and paste your <code>QSB1:...</code> token. If different machines produce separate <code>grind_checkpoint.json</code> files, combine them safely with <code>qsb_cloud_gpu.py checkpoint merge --out grind_checkpoint.json &lt;files...&gt;</code>.</p>
+<h3 id="step-4-verify-sign-locally">Step 4 — Verify &amp; Sign Locally <a class="doc-h-anchor" href="#step-4-verify-sign-locally" aria-label="Permalink to Step 4 — Verify &amp; Sign Locally">#</a></h3>
+<p>Export a Mastercoin-Qt compatible <code>gpu_solution.json</code> (<code>qsb_cloud_gpu.py checkpoint export-solution --checkpoint grind_checkpoint.json --out gpu_solution.json</code>) and click <strong>Load GPU Solution JSON...</strong> in <strong>Mastercoin-Qt → Quantum tab <code>Alt+0</code></strong> (or paste the values into <strong>Mastercoin Desktop → Quantum Wizard → Step 3</strong>). Your local wallet cryptographically verifies the solution (<code>verify_solution</code>) before signing with your private HORS preimages and broadcasting:</p>
+<div class="doc-code-wrap"><div class="doc-code-lang">sh</div><pre><code>python3 contrib/mastercoin/qsb/qsb_signet_grind.py assemble \
+  --bundle grind_bundle.json \
+  --sequence &lt;SEQUENCE&gt; --locktime &lt;LOCKTIME&gt; \
+  --round1-indices '[...]' --round2-indices '[...]' \
+  --test-accept</code></pre></div>
+<blockquote><p><strong>Network Note:</strong> QSB is active for public testing on <strong>Signet/Testnet</strong> (<code>QSB_BLOCK = 0</code>). On Bitcoin mainnet, <code>QSB_BLOCK</code> remains <code>NEVER_ACTIVATED_BLOCK</code> until a separate maintainer activation decision.</p></blockquote>
+<hr />
+<h2 id="5-mainnet-today-at-rest-quantum-hygiene-hash-only-recovery-binding-mcqr">5. Mainnet Today: At-Rest Quantum Hygiene &amp; Hash-Only Recovery Binding (<code>MCQR</code>) <a class="doc-h-anchor" href="#5-mainnet-today-at-rest-quantum-hygiene-hash-only-recovery-binding-mcqr" aria-label="Permalink to 5. Mainnet Today: At-Rest Quantum Hygiene &amp; Hash-Only Recovery Binding (MCQR)">#</a></h2>
+<p>Even before <code>QSB_BLOCK</code> activates on mainnet — and even under a conservative post-algebraic threat model where <strong>ECC, RSA, and structured lattices</strong> are all treated with caution (<a href="/docs/hash-only-crypto.html">HASH-ONLY-CRYPTO-RESILIENCE.md</a>) — you can protect mainnet <code>MSC</code> and Smart Property holdings today using <code>mastercoin-tx</code>:</p>
+<ol><li><strong>Enforce At-Rest Key Hygiene (<code>--quantum-safe-hygiene</code>):</strong> - Never park long-term treasury or reserve balances in Taproot (<code>bc1p...</code>, which exposes a raw 32-byte elliptic-curve public key on-chain at rest) or reuse a spent address as <code>--change</code>. - Pass <code>--quantum-safe-hygiene</code> to <code>mastercoin-tx build-send</code> / <code>build-send-to-many</code> to hard-reject <code>P2TR</code> raw-key-at-rest outputs and sender-to-change address reuse, and audit any raw transaction offline with: ``<code>sh mastercoin-tx audit-quantum --tx &lt;RAW_TX_HEX&gt; </code>``</li><li><strong>Pre-Bind a Pure-SHA256 <code>HashMerkle</code> Recovery Root on L1 (<code>MCQR</code> v1):</strong> - Generate a <code>100%</code> hash-based <code>WOTS+-SHA256</code> Merkle keypair (zero ECC, zero RSA, zero lattice assumptions) and bind your L1 address (<code>vin[0]</code>) to its 32-byte public root via mainnet-live Type 200 <code>AnyData</code>: ``<code>sh mastercoin-tx pq-keygen --seed-file /path/to/pq_master_seed.key --height 6 --create-leaf-registry # Re-running keygen without --create-leaf-registry only prints the root. # Creating a registry for a key that has already signed resurrects its leaves. mastercoin-tx build-pq-recovery-bind \ --pq-root &lt;64_HEX_MERKLE_ROOT&gt; \ --utxo &lt;TXID:VOUT:SATS:KIND:WIF&gt; \ --change &lt;FRESH_P2PKH_OR_P2SH_ADDRESS&gt; \ --rate 2 </code>``</li></ol>
+          </div>
+<nav class="doc-pager" aria-label="Adjacent documents">
+      <a class="doc-pager-link" href="/docs/issuer-quickstart.html"><span class="doc-pager-label">← Previous</span><span class="doc-pager-title">Issuer Quickstart</span></a>
+      <a class="doc-pager-link doc-pager-next" href="/docs/explorer-integration.html"><span class="doc-pager-label">Next →</span><span class="doc-pager-title">Explorer Integration Guide</span></a>
+    </nav>
+        </article>
+<aside class="doc-toc" aria-label="On this page"><p class="doc-toc-title">On this page</p><ul><li><a href="#1-choose-your-setup-full-node-vs-zero-sync-light-mode">1. Choose Your Setup (Full Node vs. Zero-Sync Light Mode)</a></li>
+<li><a href="#one-click-start-zero-terminal-config" class="doc-toc-h3">One-Click Start (Zero Terminal Config)</a></li>
+<li><a href="#2-unified-contact-book-no-more-address-juggling">2. Unified Contact Book (No More Address Juggling)</a></li>
+<li><a href="#3-public-vs-private-programmable-sends">3. Public vs. Private &amp; Programmable Sends</a></li>
+<li><a href="#built-in-safety-guardrails" class="doc-toc-h3">Built-In Safety Guardrails</a></li>
+<li><a href="#4-step-by-step-how-to-make-a-quantum-safe-bitcoin-qsb-spend">4. Step-by-Step: How to Make a Quantum-Safe Bitcoin (QSB) Spend</a></li>
+<li><a href="#step-1-pick-your-gpu-option" class="doc-toc-h3">Step 1 — Pick Your GPU Option</a></li>
+<li><a href="#step-2-export-audit-your-public-only-grind-bundle" class="doc-toc-h3">Step 2 — Export &amp; Audit Your Public-Only Grind Bundle</a></li>
+<li><a href="#step-3-run-the-gpu-grind-single-provider-or-combined-mixed-fleet" class="doc-toc-h3">Step 3 — Run the GPU Grind (Single Provider OR Combined Mixed Fleet)</a></li>
+<li><a href="#step-4-verify-sign-locally" class="doc-toc-h3">Step 4 — Verify &amp; Sign Locally</a></li>
+<li><a href="#5-mainnet-today-at-rest-quantum-hygiene-hash-only-recovery-binding-mcqr">5. Mainnet Today: At-Rest Quantum Hygiene &amp; Hash-Only Recovery Binding (MCQR)</a></li></ul></aside>
+      </div>
+    </div>
+  </main>
+<footer>
+    <div class="container">
+      <div class="footer-grid">
+        <div>
+          <div class="brand footer-brand">
+            <span class="brand-mark"><img src="/logo.svg" alt="Mastercoin emblem" width="28" height="28" /></span>
+            <span>Mastercoin</span>
+          </div>
+          <p class="footer-copy">
+            Bitcoin's original token protocol (founded 2013, formerly Omni Layer). Maintained in the open with MIT-licensed C++ consensus and zero-dependency Rust tooling.
+          </p>
+          <div class="footer-social">
+            <a class="footer-social-link" href="https://github.com/mastercoin-MSC" target="_blank" rel="noopener" aria-label="Mastercoin on GitHub">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M12 .5a12 12 0 0 0-3.79 23.39c.6.11.82-.26.82-.58v-2.04c-3.34.73-4.04-1.61-4.04-1.61-.55-1.39-1.34-1.76-1.34-1.76-1.09-.75.08-.73.08-.73 1.2.09 1.84 1.24 1.84 1.24 1.07 1.84 2.81 1.31 3.5 1 .11-.78.42-1.31.76-1.61-2.66-.3-5.47-1.33-5.47-5.93 0-1.31.47-2.38 1.24-3.22-.13-.3-.54-1.52.12-3.18 0 0 1.01-.32 3.3 1.23a11.5 11.5 0 0 1 6 0c2.29-1.55 3.3-1.23 3.3-1.23.66 1.66.25 2.88.12 3.18.77.84 1.24 1.91 1.24 3.22 0 4.61-2.81 5.63-5.48 5.92.43.37.81 1.1.81 2.22v3.29c0 .32.22.7.82.58A12 12 0 0 0 12 .5z"/></svg>
+            </a>
+            <a class="footer-social-link" href="https://discord.gg/MDj3gHpMA9" target="_blank" rel="noopener" aria-label="Mastercoin Discord">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M20.32 4.37A19.8 19.8 0 0 0 15.43 2.85a.07.07 0 0 0-.08.04c-.21.38-.44.87-.61 1.25a18.3 18.3 0 0 0-5.49 0 12.6 12.6 0 0 0-.62-1.25.08.08 0 0 0-.08-.04A19.7 19.7 0 0 0 3.68 4.37a.07.07 0 0 0-.03.03C.53 9.05-.32 13.58.1 18.06a.08.08 0 0 0 .03.06 19.9 19.9 0 0 0 5.99 3.03.08.08 0 0 0 .08-.03c.46-.63.87-1.3 1.23-1.99a.08.08 0 0 0-.04-.11 13.1 13.1 0 0 1-1.87-.89.08.08 0 0 1-.01-.13c.13-.09.25-.19.37-.29a.07.07 0 0 1 .08-.01c3.93 1.79 8.18 1.79 12.06 0a.07.07 0 0 1 .08.01c.12.1.25.2.37.29a.08.08 0 0 1-.01.13c-.6.35-1.22.64-1.87.89a.08.08 0 0 0-.04.11c.36.7.77 1.36 1.22 1.99a.08.08 0 0 0 .08.03 19.8 19.8 0 0 0 6-3.03.08.08 0 0 0 .03-.06c.5-5.18-.84-9.68-3.55-13.66a.06.06 0 0 0-.03-.03zM8.02 15.33c-1.18 0-2.16-1.08-2.16-2.42 0-1.33.96-2.42 2.16-2.42 1.21 0 2.18 1.1 2.16 2.42 0 1.34-.96 2.42-2.16 2.42zm7.97 0c-1.18 0-2.16-1.08-2.16-2.42 0-1.33.96-2.42 2.16-2.42 1.21 0 2.18 1.1 2.16 2.42 0 1.34-.95 2.42-2.16 2.42z"/></svg>
+            </a>
+          </div>
+        </div>
+        <div class="footer-cols">
+          <div class="footer-col">
+            <h4>Site</h4>
+            <a href="/docs/">Docs &amp; Specs</a>
+            <a href="/updates/">Updates</a>
+            <a href="/download.html">Download</a>
+            <a href="/security.html">Security &amp; PGP</a>
+            <a href="/status.html">Live Status</a>
+          </div>
+          <div class="footer-col">
+            <h4>Build</h4>
+            <a href="/contribute.html">Contribute</a>
+            <a href="/integrate.html">Integrate</a>
+            <a href="/contributors.html">Hall of Contributors</a>
+            <a href="https://github.com/mastercoin-MSC/mastercoin-core" target="_blank" rel="noopener">GitHub</a>
+            <a href="https://github.com/mastercoin-MSC/mastercoin-core/releases" target="_blank" rel="noopener">Releases</a>
+          </div>
+          <div class="footer-col">
+            <h4>Live Apps</h4>
+            <a href="https://wallet.mastercoin.org/">Web Wallet</a>
+            <a href="https://signet.mastercoin.org/">Signet Verifier</a>
+            <a href="https://faucet.mastercoin.org/">Signet Faucet</a>
+            <a href="https://records-demo.mastercoin.org/">Records Demo</a>
+            <a href="/updates/feed.xml">Atom Feed</a>
+          </div>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span>© 2013–2027 Mastercoin Core contributors · MIT License · Zero analytics or trackers.</span>
+        <a href="#top">Back to top ↑</a>
+      </div>
+    </div>
+  </footer>
+  <script src="/updates/theme.js?v=20270102c"></script>
+  <script src="/ux.js?v=20270102d"></script>
+  <script src="/docs/docs.js?v=20270102d"></script>
+</body>
+</html>

@@ -23,10 +23,11 @@
   <meta name="twitter:title" content="Quantum-Safe Bitcoin (QSB) Adoption — Mastercoin Docs" />
   <meta name="twitter:description" content="Hash-based post-quantum spending on unmodified Bitcoin L1 using QSB Config A." />
   <meta name="twitter:image" content="https://mastercoin.org/og/docs.png" />
+  <link rel="alternate" type="application/atom+xml" title="Mastercoin Updates" href="/updates/feed.xml" />
   <link rel="apple-touch-icon" href="/logo-256.png" />
   <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
   <link rel="stylesheet" href="/styles.css?v=20270102c" />
-  <link rel="stylesheet" href="/docs/docs.css?v=20270102c" />
+  <link rel="stylesheet" href="/docs/docs.css?v=20270102d" />
 </head>
 <body>
 <header class="nav-wrap">
@@ -81,8 +82,35 @@
     </div>
   </header>
   <main id="top">
-    <div class="container">
+    <div class="container doc-container">
       <div class="doc-layout">
+<aside class="doc-sidebar" aria-label="All documentation"><p class="doc-toc-title">All Docs (27)</p><div class="doc-nav-group"><p class="doc-nav-cat">Protocol &amp; Consensus</p><ul><li><a href="/docs/mastercoin-spec.html">Mastercoin Protocol Specification</a></li>
+<li><a href="/docs/address-formats.html">Address Formats</a></li>
+<li><a href="/docs/unified-msc1.html">Unified msc1 Address Spec</a></li>
+<li><a href="/docs/fees.html">Fee Model &amp; Dust Physics</a></li>
+<li><a href="/docs/feature-gates.html">Feature Gate Inventory</a></li>
+<li><a href="/docs/whitepaper-audit.html">Whitepaper Audit</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Privacy &amp; Post-Quantum</p><ul><li><a href="/docs/privacy-foundation.html">Privacy Foundation</a></li>
+<li><a href="/docs/stark-private-transfer.html">Plonky3 STARK Private Transfers</a></li>
+<li><a href="/docs/qsb-adoption.html" aria-current="page">Quantum-Safe Bitcoin (QSB) Adoption</a></li>
+<li><a href="/docs/pqsb-segwit.html">PQSB-SegWit Design</a></li>
+<li><a href="/docs/hash-only-crypto.html">Hash-Only Crypto Resilience</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Roadmap, Pegs &amp; Commerce</p><ul><li><a href="/docs/revival-roadmap.html">Revival Roadmap</a></li>
+<li><a href="/docs/commerce-primitives.html">Commerce Primitives</a></li>
+<li><a href="/docs/peg-design.html">Pegged Currencies Design</a></li>
+<li><a href="/docs/l1-anchor-spec.html">L1 Anchor Specification</a></li>
+<li><a href="/docs/bitvm-bridge.html">BitVM Bridge Profile</a></li>
+<li><a href="/docs/clearinghouse-private-link.html">Clearinghouse &amp; Private Linking</a></li>
+<li><a href="/docs/cost-model.html">Transfer Cost Model</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Guides &amp; Security</p><ul><li><a href="/docs/issuer-quickstart.html">Issuer Quickstart</a></li>
+<li><a href="/docs/desktop-quantum-guide.html">Desktop, Privacy &amp; QSB Guide</a></li>
+<li><a href="/docs/explorer-integration.html">Explorer Integration Guide</a></li>
+<li><a href="/docs/operator-config.html">Operator Configuration Inventory</a></li>
+<li><a href="/docs/signet-pq-try-it.html">Try Post-Quantum Signet</a></li>
+<li><a href="/docs/verify-milestones.html">Verify Milestones</a></li>
+<li><a href="/docs/reproducible-build.html">Reproducible Builds (Guix)</a></li>
+<li><a href="/docs/security-review-checklist.html">Security Review Checklist</a></li>
+<li><a href="/docs/first-pr.html">Your First PR</a></li></ul></div></aside>
         <article class="doc-article">
           <nav class="doc-crumb" aria-label="Breadcrumb">
             <a href="/">mastercoin.org</a><span>/</span><a href="/docs/">Docs</a><span>/</span><span>Privacy &amp; Post-Quantum</span>
@@ -92,19 +120,56 @@
             <span>~11 min read</span>
             <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/QSB-ADOPTION.md" target="_blank" rel="noopener">Source on GitHub →</a>
           </div>
+<div class="doc-mobile-controls"><details class="doc-mobile-drawer doc-mobile-toc"><summary>On this page (11)</summary><div class="doc-mobile-panel"><ul><li><a href="#credit">Credit</a></li>
+<li><a href="#1-what-qsb-is">1. What QSB is</a></li>
+<li><a href="#2-how-qsb-composes-with-mastercoins-privacy-layer">2. How QSB composes with Mastercoin's privacy layer</a></li>
+<li><a href="#3-the-pr-sequence-and-what-green-looks-like">3. The PR sequence and what green looks like</a></li>
+<li><a href="#pr-1-consensus-recognition-issue-41-pr-52" class="doc-toc-h3">PR-1 — Consensus recognition (issue #41, PR #52)</a></li>
+<li><a href="#pr-2-bech32-address-formats-qs1qst1qsrt1" class="doc-toc-h3">PR-2 — Bech32 address formats (qs1/qst1/qsrt1)</a></li>
+<li><a href="#pr-3-rpc-tooling-fundqsbaddress-raw-tx-paths" class="doc-toc-h3">PR-3 — RPC tooling (fundqsbaddress + raw-tx paths)</a></li>
+<li><a href="#pr-4-material-storage-bridge" class="doc-toc-h3">PR-4 — Material storage bridge</a></li>
+<li><a href="#4-qsbblock-gated-class-c-sender-attribution-issue-162">4. QSBBLOCK-gated Class C sender attribution (Issue #162)</a></li>
+<li><a href="#5-standing-constraints">5. Standing constraints</a></li>
+<li><a href="#6-wots-one-time-leaf-enforcement-is-signer-side-only-issue-482">6. WOTS+ one-time-leaf enforcement is signer-side only (issue #482)</a></li></ul></div></details><details class="doc-mobile-drawer doc-mobile-browse"><summary>Browse all 27 docs</summary><div class="doc-mobile-panel"><div class="doc-nav-group"><p class="doc-nav-cat">Protocol &amp; Consensus</p><ul><li><a href="/docs/mastercoin-spec.html">Mastercoin Protocol Specification</a></li>
+<li><a href="/docs/address-formats.html">Address Formats</a></li>
+<li><a href="/docs/unified-msc1.html">Unified msc1 Address Spec</a></li>
+<li><a href="/docs/fees.html">Fee Model &amp; Dust Physics</a></li>
+<li><a href="/docs/feature-gates.html">Feature Gate Inventory</a></li>
+<li><a href="/docs/whitepaper-audit.html">Whitepaper Audit</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Privacy &amp; Post-Quantum</p><ul><li><a href="/docs/privacy-foundation.html">Privacy Foundation</a></li>
+<li><a href="/docs/stark-private-transfer.html">Plonky3 STARK Private Transfers</a></li>
+<li><a href="/docs/qsb-adoption.html" aria-current="page">Quantum-Safe Bitcoin (QSB) Adoption</a></li>
+<li><a href="/docs/pqsb-segwit.html">PQSB-SegWit Design</a></li>
+<li><a href="/docs/hash-only-crypto.html">Hash-Only Crypto Resilience</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Roadmap, Pegs &amp; Commerce</p><ul><li><a href="/docs/revival-roadmap.html">Revival Roadmap</a></li>
+<li><a href="/docs/commerce-primitives.html">Commerce Primitives</a></li>
+<li><a href="/docs/peg-design.html">Pegged Currencies Design</a></li>
+<li><a href="/docs/l1-anchor-spec.html">L1 Anchor Specification</a></li>
+<li><a href="/docs/bitvm-bridge.html">BitVM Bridge Profile</a></li>
+<li><a href="/docs/clearinghouse-private-link.html">Clearinghouse &amp; Private Linking</a></li>
+<li><a href="/docs/cost-model.html">Transfer Cost Model</a></li></ul></div>
+<div class="doc-nav-group"><p class="doc-nav-cat">Guides &amp; Security</p><ul><li><a href="/docs/issuer-quickstart.html">Issuer Quickstart</a></li>
+<li><a href="/docs/desktop-quantum-guide.html">Desktop, Privacy &amp; QSB Guide</a></li>
+<li><a href="/docs/explorer-integration.html">Explorer Integration Guide</a></li>
+<li><a href="/docs/operator-config.html">Operator Configuration Inventory</a></li>
+<li><a href="/docs/signet-pq-try-it.html">Try Post-Quantum Signet</a></li>
+<li><a href="/docs/verify-milestones.html">Verify Milestones</a></li>
+<li><a href="/docs/reproducible-build.html">Reproducible Builds (Guix)</a></li>
+<li><a href="/docs/security-review-checklist.html">Security Review Checklist</a></li>
+<li><a href="/docs/first-pr.html">Your First PR</a></li></ul></div></div></details></div>
           <div class="doc-body">
 <h1 id="qsb-adoption-fit-analysis-review-checklist-and-credit">QSB Adoption: Fit Analysis, Review Checklist, and Credit</h1>
 <p>Status: adoption in progress. Discussion issue: mastercoin-MSC/mastercoin-core#41 (opened by profbernardoj, 2026-12-12; maintainer confirmed the design questions and accepted the PR sequence the same day). First PR of the sequence: #52 (PR-1, consensus recognition).</p>
 <p>This document is the fit analysis Muse owes under Fast Lane job 20261211-2316: what QSB is, how it composes with Mastercoin's own privacy layer, what &quot;green&quot; looks like for each PR in David Johnston's sequence, and the credit block that must travel with the work wherever it is described.</p>
-<h2 id="credit">Credit</h2>
+<h2 id="credit">Credit <a class="doc-h-anchor" href="#credit" aria-label="Permalink to Credit">#</a></h2>
 <blockquote><p>QSB designed and led by David Johnston (OmniLayer/Omni-QSB), implemented<br />by Bernardo, based on Config A from the QSB paper by Avihu Levy, MIT<br />licence, adopted into mastercoin-core with attribution.</p></blockquote>
 <p>The staging tree is OmniLayer/Omni-QSB, branch <code>feature/qsb-ole</code> (25+ commits, ~8,400 lines at adoption filing; the tree has since grown — issue #41 reports 27 commits / 49 files / 9,518 insertions, with 54/54 QSB unit tests passing on regtest per the author's report). The adoption does NOT re-implement QSB: David's side contributes it as a PR sequence into mastercoin-MSC/mastercoin-core, and Muse's role is review, QA, and this fit analysis. Two competing ports is the failure mode this structure exists to avoid.</p>
-<h2 id="1-what-qsb-is">1. What QSB is</h2>
+<h2 id="1-what-qsb-is">1. What QSB is <a class="doc-h-anchor" href="#1-what-qsb-is" aria-label="Permalink to 1. What QSB is">#</a></h2>
 <p>QSB (Quantum-Safe Bitcoin) is Avihu Levy's construction from <em>Quantum-Safe Bitcoin Transactions Without Softforks</em> (April 2026), building on Robin Linus's Binohash. It gives Bitcoin transaction authorization that does not depend on ECDSA — and therefore does not fall to a quantum adversary running Shor's algorithm — using only hash functions and Bitcoin's existing script system. No soft fork, no new opcodes.</p>
 <p>The pieces, as implemented in the staging tree (<code>doc/release-notes/release-notes-qsb.md</code> in Omni-QSB is the primary source; read it first):</p>
 <ul><li><strong>HORS one-time signatures.</strong> The signer pregenerates a pool of secret values and publishes their hashes as <em>commitments</em> inside the spending script. A signature reveals a subset of the secrets selected by a hash of the message (Hash to Obtain Random Subsets); verification checks each revealed value against its commitment. Security rests on preimage resistance of the hash function, which degrades only quadratically under Grover — hence &quot;quantum-safe&quot; authorization. HORS keys are one-time: the staging tree therefore carries a <strong>pregen pool</strong> (<code>qsb_pregen_pool</code>) that generates and tracks unused commitment sets, and wallet tooling (<code>qsb_wallet</code>, <code>qsb_spend_builder</code>, <code>qsb_script_assembler</code>) that manages the lifecycle.</li><li><strong>Pool consumption and identity.</strong> Each signature consumes one pool entry: a key signing ~400 times a year consumes ~400 entries a year. PR-3 adds a <em>committed-root</em> profile — a Merkle root over the pool's per-entry <code>Hash160</code> commitments — whose value is <strong>identity stability</strong>: one stable identifier across thousands of one-time keys (~2,048 keys ≈ 5 years at ~400 signatures/year), with refill-as-rotation (the successor-root attestation doubles as a key-handover signature, re-anchored in the operator's public ledger where one exists). Two usage profiles are adopted over Config A unchanged: <em>vault</em> (value-holding) and <em>operational</em> (service keys holding no value — watchers, attesters, bridge operators). QSB spend proving is not provider-blind (the solver needs the secret material), so key operations stay on operator-controlled infrastructure. All three points resolved on issue #41, 12 Dec 2026.</li><li><strong>RIPEMD-160 hash-to-signature puzzles.</strong> The bare script's pinning section binds the spend to an ECDSA signature whose <em>hash</em> satisfies a puzzle: the sequence <code>OP_OVER OP_CHECKSIGVERIFY OP_RIPEMD160 OP_SWAP OP_CHECKSIGVERIFY</code> (a SHA256 pinning mode also exists). This is the Binohash trick — it recovers a public key from a signature constrained by a hash puzzle, letting hash-based authorization ride on legacy script verification. QSB scripts use legacy <code>FindAndDelete</code> sighash semantics and are incompatible with SegWit/BIP143.</li><li><strong>Config A.</strong> The paper's baseline parameter set: bare scripts of ~9,650 bytes carrying the HORS commitment set (known pinned result in the staging tree: sequence=151205, locktime=656535577). Because the script far exceeds the 520-byte P2SH push limit, a QSB output is a <strong>bare</strong> script output, not P2SH — this is why consensus recognition (below) is needed at all.</li><li><strong>TX_QSB_BARE.</strong> A first-class input/output type in the Omni consensus layer. Recognition is heuristic-but-deterministic: size 5,000–10,000 bytes, the pinning-section fingerprint within the first 200 bytes, and ≥20 pushes of exactly 20 bytes (the HORS commitments). The output's identity is <code>Hash160(serialized commitments)</code>.</li><li><strong>QSB_BLOCK activation.</strong> A new <code>CConsensusParams</code> field in the same family as <code>WITNESS_V0_BLOCK</code>/<code>WITNESS_V1_BLOCK</code>: mainnet stays <code>NEVER_ACTIVATED_BLOCK</code> (INT_MAX, deliberately not the retired 999999 sentinel) until a separate activation decision; testnet and regtest activate at 0. <code>IsAllowedInputType()</code>/<code>IsAllowedOutputType()</code> accept <code>TX_QSB_BARE</code> only at or after <code>QSB_BLOCK</code>.</li><li><strong>qs1 addresses.</strong> Bech32 (plain Bech32, not Bech32m) with network-specific HRPs — <code>qs1</code> mainnet, <code>qst1</code> testnet, <code>qsrt1</code> regtest — version byte 0, payload = the 20-byte Hash160 of the serialized HORS commitments. The address names the commitment set, not a reconstructable script: the bare script cannot be rebuilt from the hash, so funding uses the original on-chain script and the material-storage bridge (PR-4) connects funding to spending.</li></ul>
 <p>QSB achieved its first mainnet spend on 26 August 2026 (block 964,199, via MARA Slipstream) per issue #41 — the construction is field-proven as a Bitcoin spend; what is new here is recognizing it inside Omni.</p>
-<h2 id="2-how-qsb-composes-with-mastercoins-privacy-layer">2. How QSB composes with Mastercoin's privacy layer</h2>
+<h2 id="2-how-qsb-composes-with-mastercoins-privacy-layer">2. How QSB composes with Mastercoin's privacy layer <a class="doc-h-anchor" href="#2-how-qsb-composes-with-mastercoins-privacy-layer" aria-label="Permalink to 2. How QSB composes with Mastercoin's privacy layer">#</a></h2>
 <p>The two systems protect different things and do not overlap:</p>
 <div class="table-scroll"><table><thead><tr><th></th><th>QSB</th><th>Mastercoin privacy foundation</th></tr></thead><tbody><tr><td>Protects</td><td><strong>Authorization</strong> — who may spend</td><td><strong>Confidentiality</strong> — what is visible</td></tr>
 <tr><td>Mechanism</td><td>HORS one-time signatures + RIPEMD-160 puzzles</td><td>ML-KEM-768 + X25519 hybrid key exchange, Pedersen commitments, ring/Triptych proofs, Bulletproofs (see PRIVACY-FOUNDATION.md)</td></tr>
@@ -112,28 +177,28 @@
 <tr><td>Layer</td><td>Bitcoin script / Omni input-output types</td><td>Omni Class C anchors + off-consensus shielded pool</td></tr></tbody></table></div>
 <p>Composition rules that follow from that split:</p>
 <ol><li><strong>QSB is the quantum-safe authorization leg; the hybrid ML-KEM-768 + X25519 layer is the quantum-safe confidentiality leg.</strong> Neither substitutes for the other. A shielded-pool peg-in authorized by a QSB spend gets quantum-resistant authorization for the L1 leg and quantum-resistant confidentiality inside the pool; a QSB spend of a plain Omni output gets the first and not the second.</li><li><strong>No consensus coupling.</strong> QSB recognition lives in <code>IsAllowedInputType/OutputType</code> and the solver; the privacy foundation deliberately keeps its L1 footprint to standard Type-0 SimpleSend and OP_RETURN anchors. QSB must not become a dependency of the shielded pool's consensus path (or vice versa) — either must be disable-able by its activation/feature gates without breaking the other.</li><li><strong>One-time-key hygiene vs. address reuse.</strong> HORS keys are single-use by construction; the pregen pool is the QSB analogue of the privacy layer's stealth-envelope discipline (never reuse receiving material). Wallet UX must present qs1 addresses as single-purpose funding targets for a specific commitment set, never as reusable deposit addresses.</li></ol>
-<h2 id="3-the-pr-sequence-and-what-green-looks-like">3. The PR sequence and what green looks like</h2>
+<h2 id="3-the-pr-sequence-and-what-green-looks-like">3. The PR sequence and what green looks like <a class="doc-h-anchor" href="#3-the-pr-sequence-and-what-green-looks-like" aria-label="Permalink to 3. The PR sequence and what green looks like">#</a></h2>
 <p>David's side contributes the sequence in dependency order (issue #41). Muse reviews and QAs each PR on its head; <strong>no QSB PR is merged by the lane</strong> — consensus changes need Antony's tap, and the maintainer buy-in conversation is his.</p>
-<h3 id="pr-1-consensus-recognition-issue-41-pr-52">PR-1 — Consensus recognition (issue #41, PR #52)</h3>
+<h3 id="pr-1-consensus-recognition-issue-41-pr-52">PR-1 — Consensus recognition (issue #41, PR #52) <a class="doc-h-anchor" href="#pr-1-consensus-recognition-issue-41-pr-52" aria-label="Permalink to PR-1 — Consensus recognition (issue #41, PR #52)">#</a></h3>
 <p>Scope: <code>TX_QSB_BARE</code> first-class type, <code>QSB_BLOCK</code>, solver/SafeSolver recognition, qs1 decode/encode groundwork, standardness by template match.</p>
 <p>Green =</p>
 <ul><li>[ ] QSB unit tests pass on OUR 24.1 tree (the PR's <code>qsb_recognition_tests</code>, 10 cases) — not just in the staging tree.</li><li>[ ] Regtest roundtrip from the staging tree (<code>test/functional/qsb_regtest_roundtrip.sh</code>) passes against a node built from the PR head, or an equivalent in-tree roundtrip is added.</li><li>[ ] Full omni unit suite shows no regressions vs. the maintained baseline at the PR's base (the known pre-existing failures — funded_send_tests / sender_firstin_tests, 17 failures at base 19d903c0f per the PR's own baseline note — must be identical, not increased).</li><li>[ ] <code>QSB_BLOCK</code> mainnet = <code>NEVER_ACTIVATED_BLOCK</code> (INT_MAX); testnet and regtest = 0; signet inherits mainnet params in this tree and therefore stays disabled (fail-closed) — verified in <code>rules.cpp</code>.</li><li>[ ] Solver parity: core <code>Solver()</code> and Omni <code>SafeSolver()</code> classify the same scripts identically, including negative gates (size, commitment count, fingerprint).</li></ul>
-<h3 id="pr-2-bech32-address-formats-qs1qst1qsrt1">PR-2 — Bech32 address formats (qs1/qst1/qsrt1)</h3>
+<h3 id="pr-2-bech32-address-formats-qs1qst1qsrt1">PR-2 — Bech32 address formats (qs1/qst1/qsrt1) <a class="doc-h-anchor" href="#pr-2-bech32-address-formats-qs1qst1qsrt1" aria-label="Permalink to PR-2 — Bech32 address formats (qs1/qst1/qsrt1)">#</a></h3>
 <p>Green =</p>
 <ul><li>[ ] Encode/decode roundtrips on all three networks, including rejection of cross-network HRPs and of malformed payloads (wrong length, non-zero version, empty data — decode must not read past the payload on a checksum-only string).</li><li>[ ] A qs1 destination is <strong>not silently payable</strong> before PR-3's tooling exists: any code path that turns a destination into a scriptPubKey must fail loudly for QSBHash rather than emit an empty (anyone-can- spend) script.</li><li>[ ] Address validation RPCs (<code>validateaddress</code>, Omni equivalents) report QSB addresses consistently with <code>DescribeAddress</code>'s <code>isqsb</code> output.</li></ul>
-<h3 id="pr-3-rpc-tooling-fundqsbaddress-raw-tx-paths">PR-3 — RPC tooling (fundqsbaddress + raw-tx paths)</h3>
+<h3 id="pr-3-rpc-tooling-fundqsbaddress-raw-tx-paths">PR-3 — RPC tooling (fundqsbaddress + raw-tx paths) <a class="doc-h-anchor" href="#pr-3-rpc-tooling-fundqsbaddress-raw-tx-paths" aria-label="Permalink to PR-3 — RPC tooling (fundqsbaddress + raw-tx paths)">#</a></h3>
 <p>Green =</p>
 <ul><li>[ ] <code>fundqsbaddress</code> coin selection + fee estimation covered by functional tests on regtest, including insufficient-funds and dust/commitment-size edge cases.</li><li>[ ] Raw-transaction paths (<code>createrawtransaction</code> et al.) handle the 20-byte QSB hash destinations explicitly — either correctly or with a hard error, never by silent truncation.</li><li>[ ] The standard signer keeps refusing QSB spends (<code>SignStep</code> returns false); spending goes through the QSB wallet tooling only.</li></ul>
-<h3 id="pr-4-material-storage-bridge">PR-4 — Material storage bridge</h3>
+<h3 id="pr-4-material-storage-bridge">PR-4 — Material storage bridge <a class="doc-h-anchor" href="#pr-4-material-storage-bridge" aria-label="Permalink to PR-4 — Material storage bridge">#</a></h3>
 <p>Green =</p>
 <ul><li>[ ] QSB material stored by ID and outpoint survives wallet restart and reload (functional test), and funding an outpoint connects to exactly one spendable material record.</li><li>[ ] Pregen-pool state (used/unused commitment sets) is part of the stored material; a used HORS key can never be re-issued after a restore from backup.</li><li>[ ] Backup/export paths treat QSB material with the same sensitivity as private keys (it is spend-authorizing material).</li></ul>
-<h2 id="4-qsbblock-gated-class-c-sender-attribution-issue-162">4. <code>QSB_BLOCK</code>-gated Class C sender attribution (Issue #162)</h2>
+<h2 id="4-qsbblock-gated-class-c-sender-attribution-issue-162">4. <code>QSB_BLOCK</code>-gated Class C sender attribution (Issue #162) <a class="doc-h-anchor" href="#4-qsbblock-gated-class-c-sender-attribution-issue-162" aria-label="Permalink to 4. QSBBLOCK-gated Class C sender attribution (Issue #162)">#</a></h2>
 <p>Config A QSB spends place classical helper UTXOs in the early inputs (<code>vin[0..qsb_idx-1]</code>) so the QSB input sits at <code>qsb_idx &gt;= tx.vout.size()</code>, triggering Bitcoin Core's legacy <code>SIGHASH_SINGLE</code> <code>z = uint256::ONE</code> precondition for dummy-signature verification. Under unmodified Omni Core v0.12.0.1 (<code>FIRST_VIN_IS_SENDER</code>), a Class C (<code>OP_RETURN &quot;omni&quot;</code>) transaction attributes <code>strSender</code> unconditionally to <code>vin[0]</code>, which would misattribute QSB Class C spends to classical <code>helper0</code>.</p>
 <p>Behind <code>QSB_BLOCK</code> (<code>NEVER_ACTIVATED_BLOCK</code> on mainnet; <code>0</code> on signet, testnet, and regtest), <code>parseTransaction</code> (<code>src/omnicore/omnicore.cpp</code>) applies the single-QSB Class C sender rule:</p>
 <ol><li><strong>Inactive gate (<code>!IsAllowedInputType(TxoutType::QSB_BARE, nBlock)</code>):</strong> Byte-for-byte unmodified v0.12.0.1 behavior (<code>vin[0]</code> is sender; <code>QSB_BLOCK == NEVER_ACTIVATED_BLOCK</code> never activates even at <code>nBlock == INT_MAX</code> mempool height). <code>QSBSpendBuilder</code>, <code>QSBWallet</code>, and <code>QsbDialog</code> reject <code>&quot;omni&quot;</code>-prefixed <code>OP_RETURN</code> payloads fail-closed while <code>QSB_BLOCK</code> is inactive.</li><li><strong>Active gate (<code>IsAllowedInputType(TxoutType::QSB_BARE, nBlock)</code>):</strong> - <strong>0 <code>QSB_BARE</code> inputs:</strong> <code>vin[0]</code> remains the Class C sender (unchanged for all non-QSB transactions). - <strong>&gt;= 2 <code>QSB_BARE</code> inputs:</strong> Rejected fail-closed (<code>-111</code>) so multi-QSB sender attribution is never ambiguous. - <strong>Exactly 1 <code>QSB_BARE</code> input at <code>qsb_idx</code>:</strong> Requires <code>qsb_idx &gt;= tx.vout.size()</code> (<code>-112</code> if violated, matching Config A's <code>SIGHASH_SINGLE</code> <code>z = 1</code> invariant) and attributes <code>strSender</code> to <code>vin[qsb_idx]</code> (<code>qs1...</code> / <code>qst1...</code> / <code>qsrt1...</code>).</li></ol>
-<h2 id="5-standing-constraints">5. Standing constraints</h2>
-<ul><li>Mainnet <code>QSB_BLOCK</code> stays disabled until Antony makes a separate activation decision; no PR in this sequence may set a mainnet height.</li><li>QSB PRs are David-facing collaboration artifacts: review comments stay technical and specific; QA verdicts are posted on the PR; merges are Antony's alone.</li><li>If a PR's head moves during QA, QA restarts on the new head — verdicts name the exact head SHA they cover.</li><li><strong>Post-algebraic / hash-only companion architecture:</strong> QSB's pure-hash (<code>HORS</code> + <code>RIPEMD-160</code>/<code>SHA-256</code>) spend authorization is complemented on mainnet today (prior to <code>QSB_BLOCK</code> activation) by strict at-rest key-hygiene guardrails (<code>mastercoin-tx --quantum-safe-hygiene</code>) and <code>MCQR</code> v1 Type 200 <code>AnyData</code> <code>WOTS+-SHA256</code> Merkle recovery bindings — see <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/HASH-ONLY-CRYPTO-RESILIENCE.md" target="_blank" rel="noopener">HASH-ONLY-CRYPTO-RESILIENCE.md</a>.</li></ul>
-<h2 id="6-wots-one-time-leaf-enforcement-is-signer-side-only-issue-482">6. WOTS+ one-time-leaf enforcement is signer-side only (issue #482)</h2>
+<h2 id="5-standing-constraints">5. Standing constraints <a class="doc-h-anchor" href="#5-standing-constraints" aria-label="Permalink to 5. Standing constraints">#</a></h2>
+<ul><li>Mainnet <code>QSB_BLOCK</code> stays disabled until Antony makes a separate activation decision; no PR in this sequence may set a mainnet height.</li><li>QSB PRs are David-facing collaboration artifacts: review comments stay technical and specific; QA verdicts are posted on the PR; merges are Antony's alone.</li><li>If a PR's head moves during QA, QA restarts on the new head — verdicts name the exact head SHA they cover.</li><li><strong>Post-algebraic / hash-only companion architecture:</strong> QSB's pure-hash (<code>HORS</code> + <code>RIPEMD-160</code>/<code>SHA-256</code>) spend authorization is complemented on mainnet today (prior to <code>QSB_BLOCK</code> activation) by strict at-rest key-hygiene guardrails (<code>mastercoin-tx --quantum-safe-hygiene</code>) and <code>MCQR</code> v1 Type 200 <code>AnyData</code> <code>WOTS+-SHA256</code> Merkle recovery bindings — see <a href="/docs/hash-only-crypto.html">HASH-ONLY-CRYPTO-RESILIENCE.md</a>.</li></ul>
+<h2 id="6-wots-one-time-leaf-enforcement-is-signer-side-only-issue-482">6. WOTS+ one-time-leaf enforcement is signer-side only (issue #482) <a class="doc-h-anchor" href="#6-wots-one-time-leaf-enforcement-is-signer-side-only-issue-482" aria-label="Permalink to 6. WOTS+ one-time-leaf enforcement is signer-side only (issue #482)">#</a></h2>
 <p>A WOTS+ leaf key must sign exactly one digest: signing two different digests at one leaf leaks enough chain values for an observer to forge further signatures under that leaf. The obvious-looking fix — a node-level burned-leaf set checked during bundle acceptance — is <strong>prohibited</strong> (maintainer ruling, 20 Dec 2026), because it breaks reorg determinism:</p>
 <ul><li>Bundle acceptance must be a pure function of the surviving chain and journal, so every honest node replaying the same history reaches the same verdict. A burned-leaf set that persists across a reorg makes acceptance depend on orphaned history and on when each node happened to see it, so two honest nodes can diverge on the same bundle.</li><li>A burned-leaf set that rolls back with the reorg is equally useless: the rollback resurrects the leaf, which is exactly the failure it was meant to prevent.</li></ul>
 <p>Enforcement therefore lives strictly on the signer/wallet side. Every shipped WOTS+ signer pins <code>leaf -&gt; digest</code> in an OS-locked, hash-chained <code>SingleUseStore</code> (<code>rust/crates/mastercoin-wire/src/single_use.rs:claim_pin_digest</code>) <strong>before</strong> it calls <code>sign_at_leaf</code>, and the pin survives process restarts and chain reorgs because the signer's WAL is never rolled back with the chain. The supporting rules (SR-2, issues #482/#714):</p>
@@ -212,7 +277,7 @@
     </div>
   </footer>
   <script src="/updates/theme.js?v=20270102c"></script>
-  <script src="/ux.js?v=20270102c"></script>
-  <script src="/docs/docs.js?v=20270102c"></script>
+  <script src="/ux.js?v=20270102d"></script>
+  <script src="/docs/docs.js?v=20270102d"></script>
 </body>
 </html>

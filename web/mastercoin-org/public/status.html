@@ -8,21 +8,22 @@
   <meta name="theme-color" content="#005b99" />
   <meta name="color-scheme" content="light dark" />
   <meta name="referrer" content="no-referrer" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self' https://signet-api.mastercoin.org; object-src 'none'; base-uri 'none'; form-action 'none'" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self' https://signet-api.mastercoin.org https://faucet.mastercoin.org; object-src 'none'; base-uri 'none'; form-action 'none'" />
   <script src="/theme-init.js"></script>
   <link rel="canonical" href="https://mastercoin.org/status.html" />
   <meta property="og:type" content="website" />
   <meta property="og:site_name" content="Mastercoin" />
   <meta property="og:title" content="Live Network Status — Mastercoin" />
-  <meta property="og:description" content="Live public Bitcoin Signet block height, Mastercoin Core #767 sync status, shielded MCPT transfers, and ecosystem health." />
+  <meta property="og:description" content="Live public Bitcoin Signet block height, Mastercoin Core #767 sync status, shielded MCPT transfers, faucet balance, and ecosystem health." />
   <meta property="og:url" content="https://mastercoin.org/status.html" />
   <meta property="og:image" content="https://mastercoin.org/og/status.png" />
   <meta property="og:image:width" content="1200" />
   <meta property="og:image:height" content="630" />
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="Live Network Status — Mastercoin" />
-  <meta name="twitter:description" content="Live public Bitcoin Signet block height, Mastercoin Core #767 sync status, shielded MCPT transfers, and ecosystem health." />
+  <meta name="twitter:description" content="Live public Bitcoin Signet block height, Mastercoin Core #767 sync status, shielded MCPT transfers, faucet balance, and ecosystem health." />
   <meta name="twitter:image" content="https://mastercoin.org/og/status.png" />
+  <link rel="alternate" type="application/atom+xml" title="Mastercoin Updates" href="/updates/feed.xml" />
   <link rel="apple-touch-icon" href="/logo-256.png" />
   <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
   <link rel="stylesheet" href="/styles.css?v=20270102c" />
@@ -91,6 +92,7 @@
         <div class="dl-actions">
           <a class="btn btn-primary" href="https://signet.mastercoin.org/">Open Signet Verifier</a>
           <a class="btn btn-ghost" href="https://faucet.mastercoin.org/">Open Signet Faucet</a>
+          <button type="button" class="btn btn-ghost" id="st-refresh">Refresh</button>
           <a class="btn btn-ghost" href="https://signet-api.mastercoin.org/summary" target="_blank" rel="noopener">Raw JSON →</a>
         </div>
       </div>
@@ -105,6 +107,32 @@
           <div class="kpi-card"><div class="kpi-label">Shielded Supply (MSC #1)</div><div class="kpi-val" id="st-supply">—</div><div class="kpi-sub">Property #1 Turnstile</div></div>
         </div>
         <p class="footer-copy" id="st-note">Querying <code>https://signet-api.mastercoin.org/summary</code>…</p>
+
+        <div class="faucet-status-panel" id="faucet-health">
+          <div class="faucet-status-head">
+            <div>
+              <p class="kicker">Public Signet Faucet · faucet.mastercoin.org/status</p>
+              <h2>Signet Faucet Health</h2>
+            </div>
+            <div class="faucet-refill-actions">
+              <a class="btn btn-primary" href="https://faucet.mastercoin.org/">Claim test sats →</a>
+              <a class="btn btn-ghost" href="https://faucet.mastercoin.org/#refill">Refill instructions →</a>
+            </div>
+          </div>
+          <div class="status-kpis">
+            <div class="kpi-card"><div class="kpi-label">Status</div><div class="kpi-val" id="ft-avail">—</div><div class="kpi-sub" id="ft-limit">Checking faucet…</div></div>
+            <div class="kpi-card"><div class="kpi-label">Wallet Balance</div><div class="kpi-val" id="ft-bal">—</div><div class="kpi-sub" id="ft-bal-sats">Public Signet coins (no value)</div></div>
+            <div class="kpi-card"><div class="kpi-label">Dispensed (24h)</div><div class="kpi-val" id="ft-24h">—</div><div class="kpi-sub" id="ft-cap">Daily cap loading…</div></div>
+            <div class="kpi-card"><div class="kpi-label">Drip Amount</div><div class="kpi-val" id="ft-drip">—</div><div class="kpi-sub">Per claim</div></div>
+          </div>
+          <div class="faucet-refill-row">
+            <div><strong>Refill address:</strong> <code id="ft-refill">—</code></div>
+            <div class="faucet-refill-actions">
+              <button type="button" class="btn btn-ghost" id="ft-copy-refill" disabled>Copy address</button>
+            </div>
+          </div>
+          <p class="footer-copy" id="ft-note">Querying <code>https://faucet.mastercoin.org/status</code>…</p>
+        </div>
       </div>
     </section>
 

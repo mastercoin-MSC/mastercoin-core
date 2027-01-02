@@ -377,4 +377,15 @@ test("wow-upgrade assets, telemetry, local SHA verifier, same-tab doors, and dri
   );
   const walletCss = fs.readFileSync(path.join(SITE_DIR, "..", "mastercoin-wallet", "styles.css"), "utf8");
   assert.match(walletCss, /\.brand-link[\s\S]*?text-decoration:\s*none/i, "wallet .brand-link must remove underline");
+
+  assert.ok(fs.existsSync(path.join(PUBLIC_DIR, "llms.txt")), "missing public/llms.txt");
+  const sitemap = fs.readFileSync(path.join(PUBLIC_DIR, "sitemap.xml"), "utf8");
+  const renderedDocs = fs.readdirSync(path.join(PUBLIC_DIR, "docs")).filter((f) => f.endsWith(".html") && f !== "index.html");
+  assert.equal(renderedDocs.length, 27, "expected 27 rendered doc pages");
+  for (const docFile of renderedDocs) {
+    assert.ok(sitemap.includes("https://mastercoin.org/docs/" + docFile), "sitemap missing docs/" + docFile);
+  }
+  const statusJs = fs.readFileSync(path.join(PUBLIC_DIR, "status.js"), "utf8");
+  assert.doesNotMatch(statusJs, /\.innerHTML\s*=/, "status.js must not use innerHTML");
+  assert.ok(statusJs.includes("faucet.mastercoin.org/status"), "status.js must poll faucet status");
 });

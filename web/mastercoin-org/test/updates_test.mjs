@@ -187,11 +187,12 @@ test("updates pages use strict CSP and the current site theme", () => {
     const csp = html.match(/<meta http-equiv="Content-Security-Policy" content="([^"]+)">/);
     assert.ok(csp, name + ": missing CSP");
     const rules = csp[1].split(";").map((rule) => rule.trim());
-    assert.ok(rules.includes("style-src 'self'"), name);
     const isPost = name !== "updates/index.html";
     if (isPost) {
+      assert.ok(rules.includes("style-src 'self' https://giscus.app"), name + ": post pages may load the giscus stylesheet");
       assert.ok(rules.includes("script-src 'self' https://giscus.app"), name + ": post pages may load the giscus comment script");
     } else {
+      assert.ok(rules.includes("style-src 'self'"), name);
       assert.ok(rules.includes("script-src 'self'"), name);
     }
     assert.doesNotMatch(csp[1], /unsafe-inline|unsafe-eval/);
