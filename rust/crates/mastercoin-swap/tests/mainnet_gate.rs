@@ -2710,3 +2710,576 @@ fn shielded_pool_leg_refuses_mainnet_unknown_address_and_mainnet_wallet() {
     assert_eq!(calls.load(Ordering::SeqCst), 0, "no pool traffic allowed");
 }
 
+#[test]
+fn recovery_only_persist_does_not_bleed_btc_refund_sk_across_swaps() {
+    use mastercoin_swap::dleq::generate_adaptor_secret;
+    use mastercoin_swap::secp340::{
+        bip340_adaptor_complete, bip340_adaptor_presign, tapleaf_hash, taproot_tweak_seckey,
+    };
+
+    let dir = unique_temp_dir("mc-mg-d1-refund-sk-bleed");
+    let _ = std::fs::create_dir_all(&dir);
+    let journal = SwapJournal::open(&dir).expect("open journal");
+
+    // Swap 1 carries refund key r1_sk; Swap 2 carries refund pubkey for r2_sk with no persisted secret.
+    let s1_id = [0x11u8; 32];
+    let s1_internal_sk = Scalar::from_be_bytes_mod_n(&sha256(b"d1-s1-internal"));
+    let r1_sk = Scalar::from_be_bytes_mod_n(&sha256(b"d1-s1-refund-sk"));
+    let mut s1 = claim_issued_btc_record(s1_id, p2tr_spk(0x11));
+    s1.btc_network = TaprootNetwork::Signet;
+    s1.xmr_network = MoneroNetwork::Stagenet;
+    s1.btc_internal_xonly = mul_g_ct(s1_internal_sk).x_only_bytes();
+    s1.btc_refund_xonly = mul_g_ct(r1_sk).x_only_bytes();
+    s1.secrets.btc_internal_sk_be = Some(s1_internal_sk.to_be_bytes());
+    s1.secrets.btc_refund_sk_be = Some(r1_sk.to_be_bytes());
+    journal.save(&s1).expect("save s1");
+
+    let s2_id = [0x22u8; 32];
+    let s2_internal_sk = Scalar::from_be_bytes_mod_n(&sha256(b"d1-s2-internal"));
+    let r2_sk = Scalar::from_be_bytes_mod_n(&sha256(b"d1-s2-refund-sk"));
+    let s2_desc = TaprootLockDescriptor::derive(
+        TaprootNetwork::Signet,
+        mul_g_ct(s2_internal_sk).x_only_bytes(),
+        mul_g_ct(r2_sk).x_only_bytes(),
+        144,
+    )
+    .expect("s2 desc");
+    let s2_leaf = tapleaf_hash(&s2_desc.refund_script);
+    let (s2_q_sk, _) = taproot_tweak_seckey(s2_internal_sk, Some(&s2_leaf)).expect("tweak");
+    let (s2_secret, s2_t_secp, s2_t_ed) = generate_adaptor_secret();
+    let s2_sighash = sha256(b"d1-s2-sighash");
+    let s2_presig = bip340_adaptor_presign(
+        s2_q_sk,
+        mul_g_ct(s2_secret.to_secp_scalar()),
+        &s2_sighash,
+        &sha256(b"d1-s2-aux"),
+    )
+    .expect("s2 presig");
+    let s2_sig = bip340_adaptor_complete(
+        &s2_presig,
+        s2_secret.to_secp_scalar(),
+        mul_g_ct(s2_secret.to_secp_scalar()),
+    )
+    .expect("s2 sig");
+    let mut s2 = claim_issued_btc_record(s2_id, p2tr_spk(0x22));
+    s2.btc_network = TaprootNetwork::Signet;
+    s2.xmr_network = MoneroNetwork::Stagenet;
+    s2.agg_internal_claim = false;
+    s2.btc_internal_xonly = mul_g_ct(s2_internal_sk).x_only_bytes();
+    s2.btc_refund_xonly = mul_g_ct(r2_sk).x_only_bytes();
+    s2.btc_output_xonly = s2_desc.output_xonly;
+    s2.btc_p2tr_address = s2_desc.address.clone();
+    s2.claim_sighash = s2_sighash;
+    s2.t_secp = s2_t_secp;
+    s2.t_ed = s2_t_ed;
+    s2.presig = Some(s2_presig);
+    s2.secrets.btc_internal_sk_be = Some(s2_internal_sk.to_be_bytes());
+    s2.secrets.btc_refund_sk_be = None;
+    s2.phase = SwapPhase::XmrFunded;
+    s2.xmr_claim_dest_address = None;
+    journal.save(&s2).expect("save s2");
+
+    // (a) Direct persist_record guard: even when live.refund_sk holds r1_sk, settling s2 must NOT
+    //     stamp r1_sk onto s2's journal record.
+    let mut srv = MakerSwapServer::start_with_mode(
+        "127.0.0.1:0",
+        maker_config(TaprootNetwork::Signet, MoneroNetwork::Stagenet),
+        SwapAssetMode::L1Btc,
+        Some(MakerLiveBackend {
+            journal: Some(journal.clone()),
+            btc_rpc: None,
+            xmr_rpc: None,
+            refund_sk: Some(r1_sk),
+            xmr_view_sk_le: None,
+            xmr_claim_dest_address: None,
+            btc_min_confs: 1,
+            xmr_min_confs: 10,
+            btc_fee_sats: 500,
+        }),
+        None,
+    )
+    .expect("start srv");
+    let settle_resp = post_operator(
+        &srv.bind_addr,
+        "/swap/settle",
+        &format!(
+            r#"{{"swap_id":"{}","bip340_sig":"{}"}}"#,
+            hex::encode(&s2_id),
+            hex::encode(&s2_sig)
+        ),
+    );
+    srv.stop();
+    assert!(
+        settle_resp.contains("200 OK"),
+        "settle without xmr_rpc must persist BtcClaimed and return 200 OK: {settle_resp}"
+    );
+    let s2_after = journal.load(&s2_id).expect("reload s2");
+    assert_eq!(s2_after.phase, SwapPhase::BtcClaimed);
+    assert_eq!(
+        s2_after.secrets.btc_refund_sk_be, None,
+        "mismatched live.refund_sk (r1_sk) must never bleed onto s2"
+    );
+
+    // (b) CLI maker-serve --recovery-only must likewise never promote r1_sk onto s2.
+    journal.save(&s2).expect("reset s2 before cli recovery-only");
+    let token_path = dir.join("op.tok");
+    std::fs::write(&token_path, OPERATOR_TOKEN).expect("write token");
+    let probe = TcpListener::bind("127.0.0.1:0").expect("pick port");
+    let bind_addr = probe.local_addr().unwrap().to_string();
+    drop(probe);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_mastercoin-swap"))
+        .args([
+            "maker-serve",
+            "--recovery-only",
+            "--journal-dir",
+            dir.to_str().unwrap(),
+            "--bind",
+            &bind_addr,
+            "--operator-token-file",
+            token_path.to_str().unwrap(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn maker-serve --recovery-only");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut ready = false;
+    while Instant::now() < deadline {
+        if let Ok(Some(status)) = child.try_wait() {
+            let out = child.wait_with_output().unwrap();
+            panic!(
+                "maker-serve --recovery-only exited early ({status}): {} {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        if TcpStream::connect(&bind_addr).is_ok() {
+            ready = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(ready, "maker-serve --recovery-only never bound {bind_addr}");
+    let cli_resp = post_operator(
+        &bind_addr,
+        "/swap/settle",
+        &format!(
+            r#"{{"swap_id":"{}","bip340_sig":"{}"}}"#,
+            hex::encode(&s2_id),
+            hex::encode(&s2_sig)
+        ),
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(
+        cli_resp.contains("503 Service Unavailable"),
+        "recovery-only settle without xmr_rpc must return 503 Service Unavailable: {cli_resp}"
+    );
+    let s2_cli_after = journal.load(&s2_id).expect("reload s2 after cli");
+    assert_eq!(s2_cli_after.phase, SwapPhase::BtcClaimed);
+    assert_eq!(
+        s2_cli_after.secrets.btc_refund_sk_be, None,
+        "recovery-only CLI must never bleed s1's refund key onto s2"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn resume_swap_from_journal_shielded_refuses_unlocked_and_reuses_persisted_secret() {
+    use mastercoin_swap::dleq::generate_adaptor_secret;
+    use mastercoin_swap::live::resume_swap_from_journal;
+    use mastercoin_swap::monero_leg::{combine_monero_spend_keys, monero_public_from_secret_le};
+    use std::sync::atomic::AtomicUsize;
+
+    let dir = unique_temp_dir("mc-mg-d2-shielded-resume");
+    let _ = std::fs::create_dir_all(&dir);
+    let journal = SwapJournal::open(&dir).expect("open journal");
+    let btc_rpc = BitcoinRpcClient::new("127.0.0.1:1");
+
+    // (a) Unlocked shielded proposal (!is_locked()) must fail closed for both claim & refund resume.
+    let unlocked_id = sha256(b"d2-unlocked-shielded");
+    let mut unlocked = shielded_journal_record(unlocked_id);
+    unlocked.btc_network = TaprootNetwork::Signet;
+    unlocked.xmr_network = MoneroNetwork::Stagenet;
+    unlocked.phase = SwapPhase::Proposed;
+    unlocked.shielded_swap = Some(ShieldedJournalMeta {
+        pool_addr: "127.0.0.1:1".to_string(),
+        expected_pool_id: [0u8; 32],
+        shielded_swap_id: [0u8; 32],
+        asset_id: 31,
+        shielded_amount: 500_000,
+        refund_epoch: 5,
+        taker_msc1_address: "smsc1unlocked".to_string(),
+    });
+    journal.save(&unlocked).expect("save unlocked");
+    for force_refund in [false, true] {
+        let err = resume_swap_from_journal(
+            &journal,
+            &unlocked_id,
+            &btc_rpc,
+            None,
+            force_refund,
+            Duration::from_millis(10),
+            Duration::from_millis(50),
+        )
+        .expect_err("unlocked shielded proposal must refuse resume")
+        .to_string();
+        assert!(
+            err.contains("only proposed"),
+            "unexpected error for unlocked shielded resume (force_refund={force_refund}): {err}"
+        );
+    }
+
+    // (b) Locked BtcClaimed shielded record with persisted valid adaptor_secret_be sweeps XMR
+    //     directly even when pool_addr is unreachable (127.0.0.1:1).
+    let locked_id = sha256(b"d2-locked-shielded");
+    let (secret, t_secp, t_ed) = generate_adaptor_secret();
+    let secret_be = secret.to_secp_scalar().to_be_bytes();
+    let maker_share_le =
+        ed_reduce_mod_l(U256::from_be_bytes(&sha256(b"d2-maker-xmr-share"))).to_le_bytes();
+    let combined_le =
+        combine_monero_spend_keys(Some(&maker_share_le), &secret_be).expect("combine");
+    let lock_spend_pk = monero_public_from_secret_le(&combined_le);
+    let view_sk = ed_reduce_mod_l(U256::from_be_bytes(&sha256(b"d2-view-sk")));
+    let view_sk_le = view_sk.to_le_bytes();
+    let view_pk = ed_point_to_bytes(ed_mul_g_ct(view_sk));
+    let lock_addr =
+        encode_monero_standard_address(MoneroNetwork::Stagenet, &lock_spend_pk, &view_pk);
+    let dest_addr =
+        encode_monero_standard_address(MoneroNetwork::Stagenet, &[0x51u8; 32], &[0x52u8; 32]);
+
+    let mut locked = shielded_journal_record(locked_id);
+    locked.btc_network = TaprootNetwork::Signet;
+    locked.xmr_network = MoneroNetwork::Stagenet;
+    locked.phase = SwapPhase::BtcClaimed;
+    locked.t_secp = t_secp;
+    locked.t_ed = t_ed;
+    locked.secrets.adaptor_secret_be = Some(secret_be);
+    locked.secrets.xmr_spend_share_le = Some(maker_share_le);
+    locked.secrets.xmr_view_sk_le = Some(view_sk_le);
+    locked.xmr_lock_spend_pk = lock_spend_pk;
+    locked.xmr_lock_view_pk = view_pk;
+    locked.xmr_lock_address = lock_addr.clone();
+    locked.xmr_claim_dest_address = Some(dest_addr);
+    journal.save(&locked).expect("save locked");
+
+    let sweep_calls = Arc::new(AtomicUsize::new(0));
+    let sweep_calls_bg = sweep_calls.clone();
+    let xmr_mock = MockHttpServer::start(move |req| {
+        if req.contains(r#""method":"generate_from_keys""#)
+            || req.contains(r#""method":"open_wallet""#)
+        {
+            format!(
+                r#"{{"jsonrpc":"2.0","id":"0","result":{{"address":"{lock_addr}","info":"ok"}}}}"#
+            )
+        } else if req.contains(r#""method":"refresh""#) {
+            r#"{"jsonrpc":"2.0","id":"0","result":{"blocks_fetched":1}}"#.to_string()
+        } else if req.contains(r#""method":"get_balance""#) {
+            r#"{"jsonrpc":"2.0","id":"0","result":{"balance":100000000000,"unlocked_balance":100000000000}}"#.to_string()
+        } else if req.contains(r#""method":"sweep_all""#) {
+            sweep_calls_bg.fetch_add(1, Ordering::SeqCst);
+            format!(
+                r#"{{"jsonrpc":"2.0","id":"0","result":{{"tx_hash_list":["{}"]}}}}"#,
+                "e".repeat(64)
+            )
+        } else if req.contains(r#""method":"get_transfers""#) {
+            format!(
+                r#"{{"jsonrpc":"2.0","id":"0","result":{{"in":[{{"txid":"{}","amount":100000000000,"confirmations":12,"address":"{lock_addr}","unlock_time":0,"locked":false,"double_spend_seen":false}}]}}}}"#,
+                "b".repeat(64)
+            )
+        } else {
+            r#"{"jsonrpc":"2.0","id":"0","result":{"height":100}}"#.to_string()
+        }
+    });
+    let xmr_rpc = MoneroWalletRpcClient::new(xmr_mock.addr.clone());
+    let done = resume_swap_from_journal(
+        &journal,
+        &locked_id,
+        &btc_rpc,
+        Some(&xmr_rpc),
+        false,
+        Duration::from_millis(10),
+        Duration::from_secs(2),
+    )
+    .expect("resume locked shielded swap from persisted adaptor_secret_be");
+    assert_eq!(done.phase, SwapPhase::XmrSwept);
+    assert_eq!(done.secrets.adaptor_secret_be, None);
+    assert_eq!(sweep_calls.load(Ordering::SeqCst), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unlocked_shielded_proposals_do_not_collide_on_zero_swap_id_token_hash() {
+    use mastercoin_swap::daemon::maker_participant_token_hash;
+
+    let dir = unique_temp_dir("mc-mg-d3-zero-alias-tok");
+    let _ = std::fs::create_dir_all(&dir);
+    let journal = SwapJournal::open(&dir).expect("open journal");
+
+    let tok1 = "11".repeat(32);
+    let tok2 = "22".repeat(32);
+    let p1_id = sha256(b"d3-unlocked-p1");
+    let p2_id = sha256(b"d3-unlocked-p2");
+    for (id, tok_hex) in [(p1_id, &tok1), (p2_id, &tok2)] {
+        let mut rec = shielded_journal_record(id);
+        rec.btc_network = TaprootNetwork::Signet;
+        rec.xmr_network = MoneroNetwork::Stagenet;
+        rec.phase = SwapPhase::Proposed;
+        rec.t_secp = valid_compressed(if id == p1_id { b"d3-t1" } else { b"d3-t2" });
+        rec.participant_token_hash = maker_participant_token_hash(tok_hex);
+        rec.shielded_swap = Some(ShieldedJournalMeta {
+            pool_addr: "127.0.0.1:44444".to_string(),
+            expected_pool_id: [0u8; 32],
+            shielded_swap_id: [0u8; 32],
+            asset_id: 31,
+            shielded_amount: 500_000,
+            refund_epoch: 6,
+            taker_msc1_address: "smsc1alias".to_string(),
+        });
+        journal.save(&rec).expect("save unlocked proposal");
+    }
+
+    let mut srv = MakerSwapServer::start_recovery_only(
+        "127.0.0.1:0",
+        maker_config(TaprootNetwork::Signet, MoneroNetwork::Stagenet),
+        SwapAssetMode::L1Btc,
+        Some(MakerLiveBackend {
+            journal: Some(journal),
+            btc_rpc: None,
+            xmr_rpc: None,
+            refund_sk: None,
+            xmr_view_sk_le: None,
+            xmr_claim_dest_address: None,
+            btc_min_confs: 1,
+            xmr_min_confs: 10,
+            btc_fee_sats: 500,
+        }),
+        None,
+    )
+    .expect("start srv");
+    let post_tok = |path: &str, tok: &str, body: &str| {
+        raw_http(
+            &srv.bind_addr,
+            &format!(
+                "POST {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {tok}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                srv.bind_addr,
+                body.len()
+            ),
+        )
+    };
+
+    let p1_body = format!(r#"{{"proposal_id":"{}"}}"#, hex::encode(&p1_id));
+    let p2_body = format!(r#"{{"proposal_id":"{}"}}"#, hex::encode(&p2_id));
+    let zero_body = format!(r#"{{"swap_id":"{}"}}"#, "00".repeat(32));
+
+    assert!(
+        !post_tok("/swap/lock_shielded", &tok1, &p1_body).contains("401"),
+        "p1 must accept its own participant token"
+    );
+    assert!(
+        post_tok("/swap/lock_shielded", &tok2, &p1_body).contains("401"),
+        "p1 must reject p2's participant token"
+    );
+    assert!(
+        !post_tok("/swap/lock_shielded", &tok2, &p2_body).contains("401"),
+        "p2 must accept its own participant token"
+    );
+    assert!(
+        post_tok("/swap/lock_shielded", &tok1, &p2_body).contains("401"),
+        "p2 must reject p1's participant token"
+    );
+    assert!(
+        post_tok("/swap/settle_shielded", &tok1, &zero_body).contains("401"),
+        "zero placeholder swap_id must not alias tok1"
+    );
+    assert!(
+        post_tok("/swap/settle_shielded", &tok2, &zero_body).contains("401"),
+        "zero placeholder swap_id must not alias tok2"
+    );
+    srv.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reload_recovers_legacy_prelock_shielded_taker_and_persists_proposed_refund_delta() {
+    use mastercoin_shielded::subaddress::ShieldedNetwork;
+    use mastercoin_shielded::wallet_daemon::ShieldedWallet;
+    use mastercoin_swap::dleq::{generate_adaptor_secret, prove_cross_curve_dleq, DEFAULT_DLEQ_ROUNDS};
+    use mastercoin_swap::monero_leg::monero_public_from_secret_le;
+
+    let dir = unique_temp_dir("mc-mg-d4-legacy-and-delta");
+    let _ = std::fs::create_dir_all(&dir);
+    let journal = SwapJournal::open(&dir).expect("open journal");
+
+    let maker_view_sk = ed_reduce_mod_l(U256::from_be_bytes(&sha256(b"d4-maker-view-sk")));
+    let maker_view_pk = ed_point_to_bytes(ed_mul_g_ct(maker_view_sk));
+    let mut cfg = maker_config(TaprootNetwork::Signet, MoneroNetwork::Stagenet);
+    cfg.xmr_view_pk = maker_view_pk;
+    cfg.xmr_lock_view_sk_le = Some(maker_view_sk.to_le_bytes());
+
+    let taker_wallet =
+        ShieldedWallet::from_seed(&sha256(b"d4-taker-seed"), "127.0.0.1:1")
+            .with_network(ShieldedNetwork::Signet);
+    let taker_msc1 = taker_wallet
+        .address()
+        .encode_unified_for_network(ShieldedNetwork::Signet)
+        .expect("encode signet msc1");
+    let maker_wallet = Arc::new(std::sync::Mutex::new(
+        ShieldedWallet::from_seed(&sha256(b"d4-maker-seed"), "127.0.0.1:1")
+            .with_network(ShieldedNetwork::Signet),
+    ));
+
+    // (a) POST /swap/propose_shielded persists refund_epoch_delta=7 while remaining !is_locked().
+    let mut srv1 = MakerSwapServer::start_with_mode(
+        "127.0.0.1:0",
+        cfg.clone(),
+        SwapAssetMode::ShieldedPool {
+            pool_addr: "127.0.0.1:44444".to_string(),
+            asset_id: 31,
+            shielded_amount: 555_000,
+            refund_epoch_delta: 7,
+        },
+        Some(MakerLiveBackend {
+            journal: Some(journal.clone()),
+            btc_rpc: None,
+            xmr_rpc: None,
+            refund_sk: None,
+            xmr_view_sk_le: Some(maker_view_sk.to_le_bytes()),
+            xmr_claim_dest_address: None,
+            btc_min_confs: 1,
+            xmr_min_confs: 10,
+            btc_fee_sats: 500,
+        }),
+        Some(maker_wallet.clone()),
+    )
+    .expect("start srv1");
+    let (secret, _, _) = generate_adaptor_secret();
+    let (t_secp, t_ed, proof) =
+        prove_cross_curve_dleq(&secret, cfg.context.as_bytes(), DEFAULT_DLEQ_ROUNDS)
+            .expect("dleq");
+    let proof_bytes = mastercoin_swap::daemon::encode_dleq_proof(&proof).expect("encode dleq");
+    let propose_body = format!(
+        r#"{{"t_secp":"{}","t_ed":"{}","dleq_hex":"{}","taker_msc1_address":"{}"}}"#,
+        hex::encode(&t_secp),
+        hex::encode(&t_ed),
+        hex::encode(&proof_bytes),
+        taker_msc1
+    );
+    let prop_resp = raw_http(
+        &srv1.bind_addr,
+        &format!(
+            "POST /swap/propose_shielded HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{propose_body}",
+            srv1.bind_addr,
+            propose_body.len()
+        ),
+    );
+    assert!(prop_resp.contains("200 OK"), "propose_shielded failed: {prop_resp}");
+    let prop_id_key = r#""proposal_id":""#;
+    let pstart = prop_resp.find(prop_id_key).expect("proposal_id") + prop_id_key.len();
+    let proposal_id_hex = &prop_resp[pstart..pstart + 64];
+    let proposal_id: [u8; 32] = hex::decode(proposal_id_hex).unwrap().try_into().unwrap();
+    srv1.stop();
+
+    let saved = journal.load(&proposal_id).expect("load proposed");
+    let meta = saved.shielded_swap.expect("meta saved");
+    assert!(!meta.is_locked(), "unlocked proposal must keep is_locked() == false");
+    assert_eq!(meta.refund_epoch, 7, "proposed refund_epoch_delta must be persisted");
+
+    // (b) Legacy record with shielded_swap == None recovers taker_msc1_address from btc_p2tr_address.
+    let legacy_id = sha256(b"d4-legacy-prelock-shielded");
+    let mut legacy = mainnet_journal_record();
+    legacy.swap_id = legacy_id;
+    legacy.btc_network = TaprootNetwork::Signet;
+    legacy.xmr_network = MoneroNetwork::Stagenet;
+    legacy.phase = SwapPhase::Proposed;
+    legacy.omni_property = None;
+    legacy.agg_internal_claim = false;
+    legacy.btc_output_xonly = [0u8; 32];
+    legacy.btc_p2tr_address = taker_msc1.clone();
+    legacy.btc_funding_txid = None;
+    legacy.btc_funding_vout = None;
+    legacy.btc_funding_sats = None;
+    legacy.btc_funding_height = None;
+    legacy.btc_refund_txid = None;
+    legacy.xmr_lock_txid = None;
+    legacy.shielded_swap = None;
+    legacy.t_secp = valid_compressed(b"d4-legacy-t-secp");
+    legacy.secrets.btc_internal_sk_be =
+        Some(Scalar::from_be_bytes_mod_n(&sha256(b"mainnet-gate-maker-internal")).to_be_bytes());
+    legacy.secrets.xmr_view_sk_le = Some(maker_view_sk.to_le_bytes());
+    legacy.xmr_lock_view_pk = monero_public_from_secret_le(&maker_view_sk.to_le_bytes());
+    legacy.xmr_lock_address = encode_monero_standard_address(
+        MoneroNetwork::Stagenet,
+        &legacy.xmr_lock_spend_pk,
+        &legacy.xmr_lock_view_pk,
+    );
+    let legacy_lock_addr = legacy.xmr_lock_address.clone();
+    journal.save(&legacy).expect("save legacy");
+
+    let xmr_mock = MockHttpServer::start(move |req| {
+        if req.contains(r#""method":"generate_from_keys""#)
+            || req.contains(r#""method":"open_wallet""#)
+            || req.contains(r#""method":"get_address""#)
+        {
+            format!(
+                r#"{{"jsonrpc":"2.0","id":"0","result":{{"address":"{legacy_lock_addr}","info":"ok"}}}}"#
+            )
+        } else if req.contains(r#""method":"refresh""#) {
+            r#"{"jsonrpc":"2.0","id":"0","result":{"blocks_fetched":1}}"#.to_string()
+        } else if req.contains(r#""method":"get_transfers""#) {
+            format!(
+                r#"{{"jsonrpc":"2.0","id":"0","result":{{"in":[{{"txid":"{}","amount":500000000000,"confirmations":12,"address":"{legacy_lock_addr}","unlock_time":0,"locked":false,"double_spend_seen":false}}]}}}}"#,
+                "c".repeat(64)
+            )
+        } else {
+            r#"{"jsonrpc":"2.0","id":"0","result":{"height":100}}"#.to_string()
+        }
+    });
+    let pool_mock = MockHttpServer::start(move |req| {
+        if req.starts_with("GET /v2/status ") {
+            format!(r#"{{"pool_id":"{}","epoch":10}}"#, "ab".repeat(32))
+        } else {
+            r#"{"error":"mock stop after taker_msc1 check"}"#.to_string()
+        }
+    });
+
+    let mut cfg2 = maker_config(TaprootNetwork::Signet, MoneroNetwork::Stagenet);
+    cfg2.xmr_view_pk = maker_view_pk;
+    cfg2.xmr_lock_view_sk_le = Some(maker_view_sk.to_le_bytes());
+    let mut srv2 = MakerSwapServer::start_with_mode(
+        "127.0.0.1:0",
+        cfg2,
+        SwapAssetMode::ShieldedPool {
+            pool_addr: pool_mock.addr.clone(),
+            asset_id: 31,
+            shielded_amount: 555_000,
+            refund_epoch_delta: 4,
+        },
+        Some(MakerLiveBackend {
+            journal: Some(journal),
+            btc_rpc: None,
+            xmr_rpc: Some(MoneroWalletRpcClient::new(xmr_mock.addr.clone())),
+            refund_sk: None,
+            xmr_view_sk_le: Some(maker_view_sk.to_le_bytes()),
+            xmr_claim_dest_address: None,
+            btc_min_confs: 1,
+            xmr_min_confs: 10,
+            btc_fee_sats: 500,
+        }),
+        Some(maker_wallet),
+    )
+    .expect("start srv2");
+    let lock_legacy = post_operator(
+        &srv2.bind_addr,
+        "/swap/lock_shielded",
+        &format!(r#"{{"proposal_id":"{}"}}"#, hex::encode(&legacy_id)),
+    );
+    srv2.stop();
+    assert!(
+        !lock_legacy.contains("missing taker_msc1_address"),
+        "legacy pre-lock shielded record must recover taker_msc1_address: {lock_legacy}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+

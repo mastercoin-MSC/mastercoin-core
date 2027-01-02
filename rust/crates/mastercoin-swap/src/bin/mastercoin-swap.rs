@@ -745,10 +745,7 @@ fn run(args: &[String]) -> Result<(), String> {
                         }
                     }
                     let (refund_sk, refund_xonly) = match first_valid_refund {
-                        Some((sk, xonly)) => {
-                            live_refund_sk = Some(sk);
-                            (sk, xonly)
-                        }
+                        Some((sk, xonly)) => (sk, xonly),
                         None => {
                             let mut seed = [0u8; 32];
                             fill_os_random(&mut seed);

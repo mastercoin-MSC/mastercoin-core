@@ -1065,13 +1065,18 @@ impl MakerSwapRecord {
                 pool_addr: meta.pool_addr.clone(),
                 asset_id: meta.asset_id,
                 shielded_amount: meta.shielded_amount,
-                // The journal stores the absolute refund epoch, not a
-                // delta; completion routes never read the delta.
-                refund_epoch_delta: match daemon_mode {
-                    SwapAssetMode::ShieldedPool {
-                        refund_epoch_delta, ..
-                    } => *refund_epoch_delta,
-                    _ => 0,
+                // Unlocked proposals store the proposed refund_epoch_delta in
+                // `refund_epoch`; locked records store the absolute refund
+                // epoch (completion routes never read the delta).
+                refund_epoch_delta: if !meta.is_locked() && meta.refund_epoch > 0 {
+                    meta.refund_epoch
+                } else {
+                    match daemon_mode {
+                        SwapAssetMode::ShieldedPool {
+                            refund_epoch_delta, ..
+                        } => *refund_epoch_delta,
+                        _ => 0,
+                    }
                 },
             };
         }
@@ -1234,7 +1239,17 @@ impl MakerSwapState {
                         Some(meta.taker_msc1_address.clone()),
                     ),
                     Some(meta) => (None, None, None, Some(meta.taker_msc1_address.clone())),
-                    None => (None, None, None, None),
+                    None => {
+                        let legacy_taker = (rec.omni_property.is_none()
+                            && !rec.agg_internal_claim
+                            && rec.btc_output_xonly == [0u8; 32]
+                            && (rec.btc_p2tr_address.starts_with("msc1")
+                                || rec.btc_p2tr_address.starts_with("smsc1")
+                                || rec.btc_p2tr_address.starts_with("tmsc1")
+                                || rec.btc_p2tr_address.starts_with("rmsc1")))
+                        .then(|| rec.btc_p2tr_address.clone());
+                        (None, None, None, legacy_taker)
+                    }
                 };
             let seq = self.alloc_seq();
             self.records.insert(
@@ -1365,8 +1380,10 @@ impl MakerSwapState {
                 self.restored_participant_token_hashes
                     .insert(rec.swap_id, hash);
                 if let Some(sh) = &rec.shielded_swap {
-                    self.restored_participant_token_hashes
-                        .insert(sh.shielded_swap_id, hash);
+                    if sh.is_locked() {
+                        self.restored_participant_token_hashes
+                            .insert(sh.shielded_swap_id, hash);
+                    }
                 }
             }
             loaded += 1;
@@ -1695,14 +1712,19 @@ impl MakerSwapState {
                 btc_internal_sk_be: rec
                     .internal_sk_be
                     .or_else(|| Some(self.config.internal_sk.to_be_bytes())),
-                btc_refund_sk_be: rec
-                    .btc_refund_sk_be
-                    .or_else(|| live.refund_sk.map(|s| s.to_be_bytes()))
-                    .or_else(|| {
-                        existing
-                            .as_ref()
-                            .and_then(|e| e.secrets.btc_refund_sk_be)
-                    }),
+                btc_refund_sk_be: [
+                    rec.btc_refund_sk_be,
+                    existing
+                        .as_ref()
+                        .and_then(|e| e.secrets.btc_refund_sk_be),
+                    live.refund_sk.map(|s| s.to_be_bytes()),
+                ]
+                .into_iter()
+                .flatten()
+                .find(|sk_be| {
+                    Scalar::from_be_bytes_exact(sk_be)
+                        .is_some_and(|sk| mul_g_ct(sk).x_only_bytes() == rec.btc_refund_xonly)
+                }),
                 // Per-swap view secret (712-F4): journal the secret bound to
                 // this record's lock, never the daemon master secret. A
                 // recovery daemon may not hold the master secret the
@@ -4502,13 +4524,13 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         let addr_tag = sha256(taker_msc1.as_bytes());
         let proposal_id = compute_swap_id(&t_secp, &t_ed, &addr_tag);
 
-        let (context_bytes, pool_addr, asset_id, shielded_amount, xmr_net, maker_xmr_spend_pk, xmr_view_pk_opt) = {
+        let (context_bytes, pool_addr, asset_id, shielded_amount, refund_epoch_delta, xmr_net, maker_xmr_spend_pk, xmr_view_pk_opt) = {
             let st = state.lock().unwrap_or_else(|e| e.into_inner());
             let SwapAssetMode::ShieldedPool {
                 ref pool_addr,
                 asset_id,
                 shielded_amount,
-                ..
+                refund_epoch_delta,
             } = st.asset_mode
             else {
                 write_error(stream, "400 Bad Request", "maker is not in shielded swap mode");
@@ -4527,6 +4549,7 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                 pool_addr.clone(),
                 asset_id,
                 shielded_amount,
+                refund_epoch_delta,
                 st.config.xmr_network,
                 st.config.xmr_spend_pk_for_swap(&proposal_id),
                 st.per_swap_view_keys(&proposal_id).map(|(_, pk)| pk),
@@ -4660,7 +4683,7 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                 shielded_swap_id: [0u8; 32],
                 asset_id,
                 shielded_amount,
-                refund_epoch: 0,
+                refund_epoch: refund_epoch_delta.max(1),
                 taker_msc1_address: taker_msc1.clone(),
             }),
             btc_refund_txid: None,

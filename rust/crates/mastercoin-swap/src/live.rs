@@ -948,6 +948,12 @@ pub fn resume_swap_from_journal(
 
     // 1. Shielded Pool crash recovery (`sBTC`, `sMSC`, `sUSDT`, Smart Property <-> XMR)
     if let Some(sh) = rec.shielded_swap.clone() {
+        if !sh.is_locked() {
+            return Err(SwapError::InvalidState(
+                "shielded swap was only proposed (never locked); nothing to claim or refund on pool"
+                    .to_string(),
+            ));
+        }
         let leg = ShieldedPoolLeg {
             pool_addr: sh.pool_addr,
             expected_pool_id: sh.expected_pool_id,
@@ -969,11 +975,27 @@ pub fn resume_swap_from_journal(
             journal.save(&rec)?;
             return Ok(rec);
         }
-        let secret = extract_secret_from_shielded_pool_claim(&leg, poll_interval, timeout)?;
-        rec.btc_claim_txid = Some(hex::encode(&sh.shielded_swap_id));
-        rec.phase = SwapPhase::BtcClaimed;
-        rec.secrets.adaptor_secret_be = Some(secret.0);
-        journal.save(&rec)?;
+        let secret = if let Some(persisted_t) = rec.secrets.adaptor_secret_be {
+            let mut t_secp = Scalar::from_be_bytes_exact(&persisted_t).ok_or_else(|| {
+                SwapError::Crypto("invalid persisted adaptor_secret_be".to_string())
+            })?;
+            let cross_ok = extract_cross_curve_scalar(t_secp, &rec.t_secp, &rec.t_ed).is_some();
+            t_secp.zeroize();
+            if !cross_ok {
+                return Err(SwapError::InvalidProof(
+                    "persisted adaptor_secret_be failed cross-curve secp256k1 <-> Ed25519 verification"
+                        .to_string(),
+                ));
+            }
+            ZeroizingSecret(persisted_t)
+        } else {
+            let secret = extract_secret_from_shielded_pool_claim(&leg, poll_interval, timeout)?;
+            rec.btc_claim_txid = Some(hex::encode(&sh.shielded_swap_id));
+            rec.phase = SwapPhase::BtcClaimed;
+            rec.secrets.adaptor_secret_be = Some(secret.0);
+            journal.save(&rec)?;
+            secret
+        };
 
         if let (Some(xmr_rpc), Some(view_sk_le), Some(dest_addr)) = (
             xmr_rpc,

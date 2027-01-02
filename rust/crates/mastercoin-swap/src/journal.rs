@@ -247,6 +247,9 @@ pub struct ShieldedJournalMeta {
 
 impl ShieldedJournalMeta {
     /// True once the maker has locked the shielded swap on the pool (not merely proposed it).
+    /// Unlocked proposals keep `shielded_swap_id == [0u8; 32]` (and may store the proposed
+    /// `refund_epoch_delta` in `refund_epoch` until lock), while locked records hold a non-zero
+    /// `shielded_swap_id` and the absolute `refund_epoch > 0`.
     pub fn is_locked(&self) -> bool {
         self.shielded_swap_id != [0u8; 32] && self.refund_epoch > 0
     }
